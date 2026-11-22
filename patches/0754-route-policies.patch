@@ -1311,7 +1311,7 @@ diff --git a/apps/hosted/server/src/implementation/route-mirror-hints.ts b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-mirror-hints.ts
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,257 @@
 +/**
 + * What the pool learns about a credential's route when the tools service mirrors it, before any
 + * pool claims it. A wrong "has rules" would hold a person who never turned routing on, so it is
@@ -1319,6 +1319,7 @@ new file mode 100644
 + */
 +import {
 +  AccountAcquisitionHost,
++  AccountAcquisitionUnavailable,
 +  StorageError,
 +  type AccountAcquisitionAccountContext,
 +  type AccountAcquisitionContext,
@@ -1389,7 +1390,6 @@ new file mode 100644
 +  scope: {
 +    readonly account?: string | undefined;
 +    readonly pool?: string | undefined;
-+    readonly pools: ReadonlySet<string>;
 +  },
 +  routeId: RouteIdOf,
 +): Effect.Effect<RouteMirrorHints, StorageError> =>
@@ -1398,6 +1398,13 @@ new file mode 100644
 +    const rules = (yield* readRoutePolicies(sql, owner)).filter(
 +      (rule) => !rule.revoked && rule.workflow === undefined,
 +    );
++    // Someone with nothing that routes is answered without reading anything else.
++    if (!rules.some((rule) => rule.route !== "direct")) return { hasRules: false };
++    // The organization's pools matter only when the pool is unknown and an app rule exists.
++    const pools =
++      scope.pool === undefined && rules.some((rule) => rule.target.kind === "app")
++        ? yield* organizationPools(sql, owner.organization)
++        : new Set<string>();
 +    const forAccount = rules.filter(
 +      (rule) =>
 +        scope.account !== undefined &&
@@ -1407,9 +1414,7 @@ new file mode 100644
 +    const forPools = rules.filter(
 +      (rule) =>
 +        rule.target.kind === "app" &&
-+        (scope.pool === undefined
-+          ? scope.pools.has(rule.target.app)
-+          : rule.target.app === scope.pool),
++        (scope.pool === undefined ? pools.has(rule.target.app) : rule.target.app === scope.pool),
 +    );
 +    const everything = rules.filter((rule) => rule.target.kind === "everything");
 +    const routes = (rule: RoutePolicy) => rule.route !== "direct";
@@ -1448,28 +1453,32 @@ new file mode 100644
 +): Effect.Effect<RouteMirrorHints | undefined, StorageError> =>
 +  Effect.gen(function* () {
 +    if (!(yield* routeTablesPresent(sql))) return undefined;
-+    const found = yield* sql`select p.organization_id as organization,
-+        case when p.kind = 'personal' then p.personal_user_id else p.creator_id end as "user"
-+      from hosted_account_access p where p.account_id = ${account}`.pipe(
-+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Contributor))),
-+      Effect.mapError(() => new StorageError()),
-+    );
-+    const contributor = found[0];
++    const owner = yield* contributorOf(sql, account);
 +    // Nothing routes for an unowned credential, so the pool treats it as it always has.
-+    if (contributor === undefined || contributor.user === null) return { hasRules: false };
-+    const pools = yield* organizationPools(sql, contributor.organization);
-+    return yield* decide(
-+      sql,
-+      { organization: contributor.organization, user: contributor.user },
-+      { account, pools },
-+      routeId,
-+    );
++    if (owner === undefined) return { hasRules: false };
++    return yield* decide(sql, owner, { account }, routeId);
 +  });
 +
++/** Whose rules decide for a saved credential: its personal owner, else its creator. */
++const contributorOf = (sql: SqlClient.SqlClient, account: string) =>
++  sql`select p.organization_id as organization,
++      case when p.kind = 'personal' then p.personal_user_id else p.creator_id end as "user"
++    from hosted_account_access p where p.account_id = ${account}`.pipe(
++    Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Contributor))),
++    Effect.map((rows) => {
++      const row = rows[0];
++      return row === undefined || row.user === null
++        ? undefined
++        : { organization: row.organization, user: row.user };
++    }),
++    Effect.mapError(() => new StorageError()),
++  );
++
 +/**
-+ * The sign-in's answer, before any credential exists: the person signing in contributes it, so
-+ * their rules decide, scoped to the app the sign-in connects for. A reconnect also knows its
-+ * saved account. Without a person nothing is sent, which is main's behaviour.
++ * The sign-in's answer. A new sign-in has no credential yet: the person signing in contributes
++ * it, so their rules decide, scoped to the app it connects for. A reconnect renews a saved
++ * credential, so its contributor's rules decide, whoever reconnects it. Without a person nothing
++ * is sent, which is main's behaviour.
 + */
 +export const routeStartHints = (
 +  sql: SqlClient.SqlClient,
@@ -1484,13 +1493,12 @@ new file mode 100644
 +  Effect.gen(function* () {
 +    if (input.actor === undefined) return undefined;
 +    if (!(yield* routeTablesPresent(sql))) return undefined;
-+    const pools = yield* organizationPools(sql, input.organization);
-+    return yield* decide(
-+      sql,
-+      { organization: input.organization, user: input.actor },
-+      { account: input.account, pool: input.pool, pools },
-+      routeId,
-+    );
++    const owner =
++      input.account === undefined
++        ? { organization: input.organization, user: input.actor }
++        : yield* contributorOf(sql, input.account);
++    if (owner === undefined) return { hasRules: false };
++    return yield* decide(sql, owner, { account: input.account, pool: input.pool }, routeId);
 +  });
 +
 +/** A route account's route id, its host reference; null when it is gone or not a route. */
@@ -1527,7 +1535,7 @@ new file mode 100644
 +): AccountAcquisitionOptions => ({
 +  ...options,
 +  registrations: options.registrations.map((registration) => {
-+    const { mirror, start } = registration.driver;
++    const { mirror, start, importCredentials } = registration.driver;
 +    if (registration.driver.id !== "basalt-home") return registration;
 +    const carry = <C extends object>(context: C, found: RouteMirrorHints | undefined) =>
 +      found === undefined ? context : Object.assign(context, { [key]: found });
@@ -1546,6 +1554,16 @@ new file mode 100644
 +                hints
 +                  .mirror(context.binding.account)
 +                  .pipe(Effect.flatMap((found) => mirror(carry(context, found)))),
++            }),
++        // An imported login file reaches Home through the same mirror, so it carries the hints.
++        ...(importCredentials === undefined
++          ? {}
++          : {
++              importCredentials: (context: AccountAcquisitionMirrorContext) =>
++                hints.mirror(context.binding.account).pipe(
++                  Effect.mapError(() => new AccountAcquisitionUnavailable({ reason: "binding" })),
++                  Effect.flatMap((found) => importCredentials(carry(context, found))),
++                ),
 +            }),
 +      },
 +    };
@@ -1907,16 +1925,17 @@ diff --git a/apps/hosted/server/src/implementation/pool-acquisition-transport.ts
  
  /** Only read-only status requests repeat; mutation outcomes may be uncertain. */
  export async function acquisitionTransport(
-@@ -49,6 +60,8 @@
+@@ -49,6 +60,9 @@
        } else {
          // Decode only the endpoint's closed receipt; never retain or log its body.
          const value: unknown = await response.json().catch(() => undefined);
-+        if (response.status === 409 && Schema.is(routeRefusal)(value))
++        // Only a sign-in start can be refused for its route; any other step keeps its receipt.
++        if (action === "start" && response.status === 409 && Schema.is(routeRefusal)(value))
 +          throw new RouteSignInUnavailable(value.error);
          const decoded = Schema.decodeUnknownOption(failure)(value);
          receipt =
            decoded._tag === "Some"
-@@ -62,7 +75,8 @@
+@@ -62,7 +76,8 @@
                  retryable: response.status >= 500 || response.status === 429,
                };
        }
@@ -1929,7 +1948,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-acquisition-transport.ts
 diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b/apps/hosted/server/src/implementation/pool-account-acquisition.ts
 --- a/apps/hosted/server/src/implementation/pool-account-acquisition.ts
 +++ b/apps/hosted/server/src/implementation/pool-account-acquisition.ts
-@@ -4,6 +4,21 @@
+@@ -4,6 +4,29 @@
    PromiseAccountAcquisitionDriver,
  } from "@executor-js/sdk/core";
  import { InteractiveStart, InteractiveStatus } from "apps/contracts";
@@ -1948,10 +1967,18 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
 +const refusedSession = "route-refused:";
 +/** The pool's later answer when a routed sign-in's proxy stopped answering. */
 +const routeFailedStatus = "route_unavailable";
++/** A refused sign-in answers every later step itself, with the reason it was refused for. */
++const refusedStatus = (session: string) => ({
++  state: "failed" as const,
++  message:
++    session.slice(refusedSession.length).split(":")[0] === "route_unsupported"
++      ? routeSignInUnsupportedMessage
++      : routeSignInMessage,
++});
  import { Option, Redacted, Schema } from "effect";
  import type { ProviderCapability } from "./pool-provider-capabilities.ts";
  import { providerMirror } from "./pool-provider-mirror.ts";
-@@ -44,20 +59,43 @@
+@@ -44,20 +67,38 @@
    return {
      start: async (context, reconnect) => {
        if (!oauth) throw new Error("This account uses its saved API-key connection");
@@ -1978,14 +2005,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
 +      return Schema.decodeUnknownSync(InteractiveStart)(started);
 +    },
 +    status: async (context, input) => {
-+      if (input.session.startsWith(refusedSession)) {
-+        const reason = input.session.slice(refusedSession.length).split(":")[0];
-+        return {
-+          state: "failed",
-+          message:
-+            reason === "route_unsupported" ? routeSignInUnsupportedMessage : routeSignInMessage,
-+        };
-+      }
++      if (input.session.startsWith(refusedSession)) return refusedStatus(input.session);
 +      const status = Schema.decodeUnknownSync(InteractiveStatus)(
 +        await send(context, "status", input),
        );
@@ -1997,7 +2017,10 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
 -    status: async (context, input) =>
 -      Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "status", input)),
      submit: async (context, input) =>
-       Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "submit", input)),
+-      Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "submit", input)),
++      input.session.startsWith(refusedSession)
++        ? refusedStatus(input.session)
++        : Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "submit", input)),
      cancel: async (context, input) => {
 -      if (oauth) await send(context, "cancel", input);
 +      if (oauth && !input.session.startsWith(refusedSession)) await send(context, "cancel", input);

@@ -37,6 +37,9 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
       yield* sql`create table organization (id text primary key, metadata text)`;
       yield* sql`create table "user" (id text primary key, name text)`;
       yield* sql`create table executor_accounts (id text primary key)`;
+      yield* sql`create table hosted_account_access (account_id text primary key,
+        organization_id text not null, creator_id text, kind text not null, personal_user_id text)`;
+      yield* sql`insert into hosted_account_access values ('acc_shared', 'org-a', 'user-a', 'shared', null)`;
       yield* sql`insert into organization values ('org-a', ${JSON.stringify({
         basaltPools: { main: { app: "app_pool" }, other: { app: "app_other" } },
       })})`;
@@ -104,6 +107,27 @@ test("a teammate's sign-in in the same organization never takes this person's ro
       yield* rules(sql).switchOn({ ...device, exitId: "exit-1", whenDown: "stop" });
       assert.deepEqual(yield* start(sql), { hasRules: true, route: routed });
       assert.deepEqual(yield* start(sql, { actor: "user-b" }), { hasRules: false });
+    }),
+  ));
+
+test("a reconnect is decided under the credential's contributor, not whoever reconnects", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      yield* rules(sql).switchOn({ ...device, exitId: "exit-1", whenDown: "stop" });
+      const reconnect = (actor: string) =>
+        routeStartHints(
+          sql,
+          { organization: "org-a", actor, pool: "app_pool", account: "acc_shared" },
+          routeId,
+        );
+      assert.deepEqual(yield* reconnect("user-b"), { hasRules: true, route: routed });
+      yield* rules(sql).switchOff(device);
+      yield* rules(sql, { organization: "org-a", user: "user-b" }).switchOn({
+        ...device,
+        exitId: "exit-1",
+        whenDown: "stop",
+      });
+      assert.deepEqual(yield* reconnect("user-b"), { hasRules: false });
     }),
   ));
 
@@ -178,6 +202,43 @@ test("the Home sign-in start carries the hints, and only when the host supplied 
   assert.equal("hasRules" in seen[2]!, false);
 });
 
+test("an imported login file carries the hints too", async () => {
+  const seen: unknown[] = [];
+  const options = withRouteMirrorHints(
+    {
+      registrations: [
+        {
+          provider: "provider",
+          method: "claude",
+          current: true,
+          driver: {
+            id: "basalt-home",
+            revision: "oauth-v1",
+            start: () => Effect.die("unused"),
+            status: () => Effect.die("unused"),
+            cancel: () => Effect.void,
+            remove: () => Effect.void,
+            importCredentials: (context: Record<symbol, unknown>) =>
+              Effect.sync(() => void seen.push(context[routeMirrorHintsKey])),
+          },
+          fetch: globalThis.fetch,
+        },
+      ],
+    } as never,
+    {
+      mirror: () => Effect.succeed({ hasRules: true, route: routed }),
+      start: () => Effect.succeed(undefined),
+    },
+    routeMirrorHintsKey,
+  );
+  await Effect.runPromise(
+    options.registrations[0]!.driver.importCredentials!({
+      binding: { account: "acc_imported" },
+    } as never) as Effect.Effect<void, unknown>,
+  );
+  assert.deepEqual(seen, [{ hasRules: true, route: routed }]);
+});
+
 test("a pool refusing a routed sign-in ends it with the route message and sends nothing more", async () => {
   const { registration, context, seen } = await claude(() =>
     Response.json({ error: "route_unavailable" }, { status: 409 }),
@@ -193,6 +254,10 @@ test("a pool refusing a routed sign-in ends it with the route message and sends 
   );
   assert.deepEqual(status, { state: "failed", message: routeSignInMessage });
   await Effect.runPromise(registration.driver.cancel(context, { session: started.session }));
+  const submitted = await Effect.runPromise(
+    registration.driver.submit!(context, { session: started.session, value: "code" }),
+  );
+  assert.deepEqual(submitted, { state: "failed", message: routeSignInMessage });
   assert.equal(seen.length, 1);
 });
 
