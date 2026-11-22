@@ -1959,7 +1959,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
 +  "Your route isn't available, so this sign-in didn't start and nothing was sent. Check the route in the Tailscale app, then try again.";
 +/** This kind of subscription cannot sign in through a route yet; it was refused, never direct. */
 +export const routeSignInUnsupportedMessage =
-+  "This kind of subscription can't sign in through your route yet, so this sign-in didn't start and nothing was sent. To sign it in, turn routing off for it, then try again.";
++  "This kind of subscription can't sign in through your route yet, so this sign-in didn't start and nothing was sent. If you sign it in with this app set to direct in the Tailscale app, that sign-in leaves from Signalbox's own address, not your exit node.";
 +const refusals = {
 +  route_unavailable: routeSignInMessage,
 +  route_unsupported: routeSignInUnsupportedMessage,

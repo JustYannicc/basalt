@@ -267,6 +267,10 @@ test("a pool refusing a sign-in its route cannot carry ends it with the unsuppor
   );
   const started = await Effect.runPromise(registration.driver.start(context));
   assert.equal(started.message, routeSignInUnsupportedMessage);
+  assert.equal(
+    routeSignInUnsupportedMessage,
+    "This kind of subscription can't sign in through your route yet, so this sign-in didn't start and nothing was sent. If you sign it in with this app set to direct in the Tailscale app, that sign-in leaves from Signalbox's own address, not your exit node.",
+  );
   const status = await Effect.runPromise(
     registration.driver.status(context, { session: started.session }),
   );
