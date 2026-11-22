@@ -896,7 +896,7 @@ new file mode 100644
 + * The route gateway lives in the pool Worker, so it shares the pool backend's signing key and
 + * origin, which the cloud host injects; a self-hosted server reads the same settings.
 + */
-+const gatewayWire = Effect.gen(function* () {
++export const routeGatewayWire = Effect.gen(function* () {
 +  const supplied = yield* PoolUsageBackend;
 +  const backend =
 +    supplied ??
@@ -947,7 +947,7 @@ new file mode 100644
 +  const actor = yield* currentResourceAuthority;
 +  const sql = yield* policyDatabase;
 +  const executor = yield* Effect.flatten(HostedExecutor);
-+  const wire: RouteWire | undefined = yield* gatewayWire;
++  const wire: RouteWire | undefined = yield* routeGatewayWire;
 +  const groups = yield* GroupDatabase;
 +  const routed = (account: string) =>
 +    ownRoute(actor, account).pipe(
