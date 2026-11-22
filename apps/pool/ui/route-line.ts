@@ -20,8 +20,16 @@ export function routeLine(
     return { tone: "warn", lead: "Sign in again", rest: "Tailscale key expired" };
   if (route.state === "active")
     return { tone: "good", lead: `Models and tools via ${exit}`, rest: undefined };
+  // A gateway nobody could ask has no known exit or time; the line says only what is known.
   if (route.state === "down")
-    return { tone: "bad", lead: "Route down — paused", rest: `${exit} since ${since}` };
+    return {
+      tone: "bad",
+      lead: "Route down — paused",
+      rest:
+        route.reason === "route_gateway_unavailable"
+          ? "the route can't be reached"
+          : `${exit} since ${since}`,
+    };
   if (route.state === "direct_fallback")
     return { tone: "warn", lead: "Direct (route down)", rest: `${exit} since ${since}` };
   return { tone: "off", lead: "Route off", rest: undefined };

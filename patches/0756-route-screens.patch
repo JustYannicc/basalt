@@ -241,7 +241,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,241 @@
 +import type { ReactNode } from "react";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Button } from "@executor-js/ui/components/button";
@@ -250,6 +250,7 @@ new file mode 100644
 +import { cn } from "@executor-js/ui/lib/utils";
 +import {
 +  exitName,
++  gatewayAnswered,
 +  relayCity,
 +  routeCondition,
 +  routeTone,
@@ -258,6 +259,7 @@ new file mode 100644
 +
 +export {
 +  exitName,
++  gatewayAnswered,
 +  relayCity,
 +  routeCondition,
 +  routeTone,
@@ -375,7 +377,11 @@ new file mode 100644
 +        Active since {since} · last check <RouteMoment at={reading.checkedAt} />
 +      </>
 +    ) : condition === "paused" ? (
-+      <>Route down since {since} · models and tools paused</>
++      gatewayAnswered(reading) ? (
++        <>Route down since {since} · models and tools paused</>
++      ) : (
++        "Signalbox can't reach the route right now · models and tools paused"
++      )
 +    ) : condition === "fallback" ? (
 +      <>
 +        {exit} down since {since} · using the direct connection
@@ -451,9 +457,13 @@ new file mode 100644
 +      : condition === "paused"
 +        ? [
 +            "Route down — paused",
-+            <>
-+              {exit} since <RouteMoment at={reading.since} />
-+            </>,
++            gatewayAnswered(reading) ? (
++              <>
++                {exit} since <RouteMoment at={reading.since} />
++              </>
++            ) : (
++              "the route can't be reached"
++            ),
 +          ]
 +        : condition === "fallback"
 +          ? [
@@ -477,7 +487,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/a
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,66 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +/** Tailscale relay regions by their short code; an unknown code shows as itself. */
@@ -538,6 +548,12 @@ new file mode 100644
 +/** The exit the route is set to, by the gateway's name for it when it has one. */
 +export const exitName = (route: RouteOffer) =>
 +  route.reading.exitName ?? route.exit?.name ?? "your exit node";
++
++/**
++ * Whether the gateway answered. When it couldn't be asked, its state, exit and since are unknown,
++ * and the screens say so instead of showing a time or a name nobody read.
++ */
++export const gatewayAnswered = (reading: Reading) => reading.reason !== "route_gateway_unavailable";
 diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/hosted/web/src/implementation/pages/route-section.tsx
 new file mode 100644
 --- /dev/null
@@ -1514,7 +1530,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-blocker.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-blocker.tsx
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,266 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Option, Exit } from "effect";
@@ -1533,7 +1549,13 @@ new file mode 100644
 +  switchRouteOffAtom,
 +} from "../../contracts/route-policies.ts";
 +import { ExitPicker } from "./route-exit-picker.tsx";
-+import { RouteDay, RouteMoment, exitName, routeCondition } from "./route-reading.tsx";
++import {
++  RouteDay,
++  RouteMoment,
++  exitName,
++  gatewayAnswered,
++  routeCondition,
++} from "./route-reading.tsx";
 +
 +const isToday = (at: number) => new Date(at).toDateString() === new Date().toDateString();
 +const exitReasons = new Set(["route_exit_offline", "route_exit_unreachable", "route_exit_missing"]);
@@ -1670,8 +1692,14 @@ new file mode 100644
 +          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
 +            <Badge className="bg-destructive/10 text-destructive">Blocker</Badge>
 +            <span>
-+              {app?.name ?? "Tailscale"} · since <RouteMoment at={route.reading.since} />
-+              {isToday(route.reading.since) && (
++              {app?.name ?? "Tailscale"}
++              {gatewayAnswered(route.reading) && (
++                <>
++                  {" · since "}
++                  <RouteMoment at={route.reading.since} />
++                </>
++              )}
++              {gatewayAnswered(route.reading) && isToday(route.reading.since) && (
 +                <>
 +                  {" · "}
 +                  <RouteDay at={route.reading.since} />
@@ -1685,7 +1713,10 @@ new file mode 100644
 +              : "Your route is down. Models and tools are paused."}
 +          </h3>
 +          <p className="text-sm text-muted-foreground">
-+            {exit} stopped answering. Nothing leaves from Signalbox's own address.
++            {gatewayAnswered(route.reading)
++              ? `${exit} stopped answering.`
++              : "Signalbox can't reach the route right now."}{" "}
++            Nothing leaves from Signalbox's own address.
 +          </p>
 +        </div>
 +      </div>

@@ -55,3 +55,15 @@ test("an off route says so without naming an exit", () => {
     rest: undefined,
   });
 });
+
+test("a route nobody could ask shows no exit or time", () => {
+  const line = routeLine(
+    reading({ state: "down", reason: "route_gateway_unavailable", exitName: null }),
+    now,
+  );
+  assert.deepEqual(line, {
+    tone: "bad",
+    lead: "Route down — paused",
+    rest: "the route can't be reached",
+  });
+});
