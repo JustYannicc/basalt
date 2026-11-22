@@ -807,7 +807,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/host
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,296 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
 +import { AccountAcquisitionHost, AccountId, StorageError } from "@executor-js/sdk/core";
 +import { Config, Effect, Option, Redacted, Schema } from "effect";
@@ -833,7 +833,7 @@ new file mode 100644
 +  policyDatabase,
 +  type ResourceAuthority,
 +} from "./resource-policy.ts";
-+import { routeWire, type RouteWire } from "./route-acquisition.ts";
++import { routeStepTimeoutMs, routeWire, type RouteWire } from "./route-acquisition.ts";
 +import { routePolicyCommands, type RouteControl } from "./route-policy-commands.ts";
 +
 +const routeDriver = "basalt-route";
@@ -900,19 +900,58 @@ new file mode 100644
 +const call = <A>(run: () => Promise<A>) =>
 +  Effect.tryPromise({
 +    try: run,
-+    catch: (error) =>
-+      (error as { receipt?: { errorClass?: string } })?.receipt?.errorClass === "home_rejected"
-+        ? new RouteNotPermitted()
-+        : new RouteUnavailable(),
++    catch: (error) => (refused(error) ? new RouteNotPermitted() : new RouteUnavailable()),
 +  });
 +/** Each gateway step gets its own deadline, taken when the step starts. */
-+const step = () => ({ signal: AbortSignal.timeout(15_000), deadline: Date.now() + 15_000 });
++const within = (ms: number) => () => ({
++  signal: AbortSignal.timeout(ms),
++  deadline: Date.now() + ms,
++});
++/** Reads and switching off answer without starting anything. */
++const step = within(15_000);
++/** Selecting an exit can start a cold gateway, which takes about 35 s. */
++const selectStep = within(routeStepTimeoutMs);
 +
-+const GatewayAnswer = Schema.Struct({
++const refused = (error: unknown) =>
++  (error as { receipt?: { errorClass?: string } })?.receipt?.errorClass === "home_rejected";
++
++/**
++ * Selects an exit and reports what the gateway now holds. A select that times out or fails may
++ * still have landed, so the gateway's own selection is read back before anyone is told; only a
++ * refusal, or a read that shows another selection, counts as not changed.
++ */
++export const confirmedSelect = async (
++  wire: RouteWire,
++  claims: { readonly routeId: string; readonly organization: string; readonly account: string },
++  settings: { readonly exitId: string | null; readonly whenDown: RouteWhenDownValue },
++  steps: { readonly select: () => StepContext; readonly read: () => StepContext } = {
++    select: selectStep,
++    read: step,
++  },
++): Promise<RouteWhenDownValue> => {
++  try {
++    const reply = await wire("select", { ...claims, ...settings }, steps.select());
++    return reply.reading.whenDown;
++  } catch (error) {
++    if (refused(error)) throw error;
++    const held = await wire("exits", claims, steps.read()).catch(() => undefined);
++    if (
++      held !== undefined &&
++      held.selected.exitId === settings.exitId &&
++      held.selected.whenDown === settings.whenDown
++    )
++      return settings.whenDown;
++    throw error;
++  }
++};
++
++const GatewayExits = Schema.Struct({
 +  exits: Schema.Array(RouteExit),
 +  selected: Schema.Struct({ exitId: Schema.NullOr(Schema.String), whenDown: RouteWhenDown }),
-+  reading: RouteReading,
 +});
++const GatewayReading = Schema.Struct({ reading: RouteReading });
++type RouteWhenDownValue = typeof RouteWhenDown.Type;
++type StepContext = { readonly signal: AbortSignal; readonly deadline: number };
 +
 +/** What the Routes section shows when the gateway cannot be asked: down, and why. */
 +const unreachable = (checkedAt: number): RouteReading => ({
@@ -954,18 +993,13 @@ new file mode 100644
 +          Effect.catchTag("StorageError", () => Effect.fail(new RouteUnavailable())),
 +        );
 +        if (wire === undefined) return yield* new RouteUnavailable();
-+        const reply = yield* call(() =>
-+          wire(
-+            "select",
-+            { ...claims(route), exitId: settings.exitId, whenDown: settings.whenDown },
-+            step(),
-+          ),
++        const whenDown = yield* call(() =>
++          confirmedSelect(wire, claims(route), {
++            exitId: settings.exitId,
++            whenDown: settings.whenDown,
++          }),
 +        );
-+        return {
-+          account: settings.account,
-+          exitId: settings.exitId,
-+          whenDown: reply.reading.whenDown,
-+        };
++        return { account: settings.account, exitId: settings.exitId, whenDown };
 +      }),
 +  };
 +  const commands = routePolicyCommands(
@@ -1020,27 +1054,26 @@ new file mode 100644
 +          const route = yield* routed(row.account);
 +          // A gateway that cannot be asked, or answers an unexpected shape, still lists its
 +          // route, reading down, never hidden and never failing the whole list.
-+          const asked =
++          // The reading answers without starting anything; the exits may need the gateway up,
++          // or a signed-in node, so a slow or refused exits read leaves the reading standing.
++          const ask = <A>(run: () => Promise<A>, schema: Schema.Decoder<A>) =>
 +            wire === undefined
-+              ? Option.none()
-+              : yield* call(() =>
-+                  Promise.all([
-+                    wire("exits", claims(route), step()),
-+                    wire("reading", claims(route), step()),
-+                  ]),
-+                ).pipe(
-+                  Effect.flatMap(([exits, reading]) =>
-+                    Schema.decodeUnknownEffect(GatewayAnswer)({
-+                      exits: exits.exits,
-+                      selected: exits.selected,
-+                      reading: reading.reading,
-+                    }),
-+                  ),
++              ? Effect.succeed(Option.none<A>())
++              : call(run).pipe(
++                  Effect.flatMap((value) => Schema.decodeUnknownEffect(schema)(value)),
 +                  Effect.option,
 +                );
-+          const answer = Option.getOrUndefined(asked);
-+          const exits = answer;
-+          const reading = answer?.reading ?? unreachable(Date.now());
++          const [readAnswer, exitAnswer] = yield* Effect.all(
++            [
++              ask(() => wire!("reading", claims(route), step()), GatewayReading),
++              ask(() => wire!("exits", claims(route), step()), GatewayExits),
++            ],
++            { concurrency: 2 },
++          );
++          const exits = Option.getOrUndefined(exitAnswer);
++          const reading = Option.isSome(readAnswer)
++            ? readAnswer.value.reading
++            : unreachable(Date.now());
 +          return {
 +            account: route.account,
 +            label: row.label ?? reading.tailnet ?? fallbackLabel,
@@ -1857,10 +1890,29 @@ diff --git a/packages/sdk/src/contracts/account-acquisition-driver.ts b/packages
  }
  
  /** The host decrypts the reference only after resolving the saved account and current binding. */
+@@ -110,6 +112,8 @@
+   readonly current: boolean;
+   /** Let trusted product hosts read this driver's opaque stored reference through its source. */
+   readonly exposeHostReference?: boolean;
++  /** How long one sign-in step may take, for drivers whose backend starts on demand. 15 s if unset. */
++  readonly stepTimeoutMs?: number;
+   readonly driver: AccountAcquisitionDriver;
+   readonly fetch: typeof globalThis.fetch;
+ }
 diff --git a/packages/sdk/src/implementation/account-acquisition-connect.ts b/packages/sdk/src/implementation/account-acquisition-connect.ts
 --- a/packages/sdk/src/implementation/account-acquisition-connect.ts
 +++ b/packages/sdk/src/implementation/account-acquisition-connect.ts
-@@ -95,6 +95,7 @@
+@@ -84,7 +84,8 @@
+               saved.binding.revision !== selected.bindingRevision)
+           )
+             return yield* new AccountAcquisitionUnavailable({ reason: "changed" });
+-          const deadline = (yield* Clock.currentTimeMillis) + 15_000;
++          const deadline =
++            (yield* Clock.currentTimeMillis) + (registration.stepTimeoutMs ?? 15_000);
+           const reference = saved === undefined ? undefined : Redacted.value(saved.reference);
+           const statusOutput = (value: unknown) => acquisitionStatusOutput(value, reference);
+           return yield* invokeAcquisitionDriver<unknown, unknown>(
+@@ -95,6 +96,7 @@
                method: session.method,
                operation: `${row.id}:${session.running ?? "cancel"}:${command.step}`,
                deadline,

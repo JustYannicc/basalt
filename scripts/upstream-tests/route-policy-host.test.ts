@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Effect, Redacted } from "effect";
 import { openEnvelope } from "../../src/pool/token.ts";
@@ -59,4 +60,93 @@ test("the route gateway is reached at the pool backend the host injects", async 
     globalThis.fetch = fetch;
   }
   assert.deepEqual(seen, ["https://pool.example.invalid/route/v1/acquisitions"]);
+});
+
+const claims = {
+  routeId: "rt_abcdefghijklmnopqrstuvwxyz",
+  organization: "org-a",
+  account: "acc_device1",
+};
+const fast = () => ({ signal: new AbortController().signal, deadline: Date.now() + 1_000 });
+const timedOut = () =>
+  Object.assign(new Error("timeout"), {
+    receipt: { phase: "request", errorClass: "transport", retryable: true },
+  });
+/** A gateway stand-in: the select may fail after it landed, as a cold start past the host's wait does. */
+const gateway = (behaviour: {
+  select: "ok" | "timeout-landed" | "timeout-lost" | "refused";
+  exits?: "ok" | "fails";
+}) => {
+  const calls: string[] = [];
+  let held: { exitId: string | null; whenDown: "stop" | "direct" } = {
+    exitId: null,
+    whenDown: "stop",
+  };
+  const wire = (async (action: string, body: Record<string, unknown>) => {
+    calls.push(action);
+    if (action === "select") {
+      if (behaviour.select === "refused")
+        throw Object.assign(new Error("refused"), {
+          receipt: { phase: "request", errorClass: "home_rejected", retryable: false },
+        });
+      if (behaviour.select !== "timeout-lost")
+        held = {
+          exitId: body.exitId as string | null,
+          whenDown: body.whenDown as "stop" | "direct",
+        };
+      if (behaviour.select !== "ok") throw timedOut();
+      return { reading: { whenDown: held.whenDown } };
+    }
+    if (behaviour.exits === "fails") throw timedOut();
+    return { exits: [], selected: held };
+  }) as never;
+  return { wire, calls };
+};
+
+test("a select that timed out but landed is confirmed by reading the gateway back", async () => {
+  const { confirmedSelect } = (await import(
+    new URL("route-policies.ts", implementation).href
+  )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policies.ts");
+  const steps = { select: fast, read: fast };
+  const want = { exitId: "exit-1", whenDown: "stop" as const };
+  const landed = gateway({ select: "timeout-landed" });
+  assert.equal(await confirmedSelect(landed.wire, claims, want, steps), "stop");
+  assert.deepEqual(landed.calls, ["select", "exits"]);
+  const lost = gateway({ select: "timeout-lost" });
+  await assert.rejects(confirmedSelect(lost.wire, claims, want, steps));
+  const unreadable = gateway({ select: "timeout-landed", exits: "fails" });
+  await assert.rejects(confirmedSelect(unreadable.wire, claims, want, steps));
+  const refused = gateway({ select: "refused" });
+  await assert.rejects(confirmedSelect(refused.wire, claims, want, steps));
+  assert.deepEqual(refused.calls, ["select"]);
+  const ok = gateway({ select: "ok" });
+  assert.equal(await confirmedSelect(ok.wire, claims, want, steps), "stop");
+  assert.deepEqual(ok.calls, ["select"]);
+});
+
+test("joining and selecting may wait for a cold gateway; reads do not", async () => {
+  const { routeStepTimeoutMs, routeAcquisitionRegistration } = (await import(
+    new URL("route-acquisition.ts", implementation).href
+  )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-acquisition.ts");
+  assert.ok(routeStepTimeoutMs >= 40_000);
+  const { Crypto, Option } = await import("effect");
+  const [registration] = await Effect.runPromise(
+    routeAcquisitionRegistration(
+      Option.some(Redacted.make("ab".repeat(32))),
+      "https://pool.example",
+      {
+        app: "app_tailscale",
+      },
+    ).pipe(
+      Effect.provideService(
+        Crypto.Crypto,
+        Crypto.make({
+          randomBytes: (size) => new Uint8Array(size),
+          digest: (_algorithm, data) =>
+            Effect.succeed(new Uint8Array(createHash("sha256").update(data).digest())),
+        }),
+      ),
+    ),
+  );
+  assert.equal(registration?.stepTimeoutMs, routeStepTimeoutMs);
 });

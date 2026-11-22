@@ -134,7 +134,7 @@ diff --git a/apps/hosted/server/src/implementation/route-acquisition.ts b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-acquisition.ts
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,266 @@
 +/**
 + * An app can offer a network route. The Tailscale app's device method is host-acquired: its
 + * sign-in, checks and removal run here and reach the route's gateway in the Basalt Worker, the
@@ -258,6 +258,9 @@ new file mode 100644
 +    if (code === "bad_request") throw failed("invalid_response", false);
 +    throw failed("home_unavailable", true);
 +  };
++
++/** A cold gateway answers start and select within about 35 s; the rest answer locally. */
++export const routeStepTimeoutMs = 45_000;
 +
 +const base32 = "abcdefghijklmnopqrstuvwxyz234567";
 +/** `rt_` plus 26 base32 characters; opaque and never reused. */
@@ -391,6 +394,8 @@ new file mode 100644
 +        current: true,
 +        // Trusted Basalt code reads the ref, the route id, to reach this account's gateway.
 +        exposeHostReference: true,
++        // Joining starts the route's gateway on demand, which can take about 35 s.
++        stepTimeoutMs: routeStepTimeoutMs,
 +        driver,
 +        fetch,
 +      },
