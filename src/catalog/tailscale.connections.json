@@ -9,7 +9,7 @@
       "method": "device",
       "signIn": {
         "description": "Join your tailnet as one device so Signalbox can send traffic through your exit nodes.",
-        "note": "Tailscale shows its own approval page. Nothing joins your tailnet until you approve it there, and disconnecting removes the device again."
+        "note": "Tailscale shows its own approval page. Nothing joins your tailnet until you approve it there."
       }
     }
   ]

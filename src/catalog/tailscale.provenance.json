@@ -2,8 +2,8 @@
   "package": "@executor.sh/tailscale",
   "publishedUrl": "https://catalog.executor.sh/apps/tailscale.json",
   "publishedSha256": "c39acc7f81f034f237d0174bf1974c380f5d377958035678d1b6acec26472009",
-  "carriedSha256": "c8943cdedf3678931e3e4a884d6f3a00fba185a47413e0f1e108c2cd62bb6941",
-  "patchSha256": "1e52459ba0081a3e11290572688069d8c830d1faabaedd26c2e77d399a4df069",
+  "carriedSha256": "5acbbdb8d4ff6412c5dc6f353995616571855bba9430bece05613643e8b759bf",
+  "patchSha256": "400db9a74494d214f9fd6ceae3bc84324af155f1ffd15c8e6cef21bd2584ca68",
   "appsVersion": "0.0.1-beta.104-basalt.15",
   "license": "Not declared in the published package",
   "contribution": {
