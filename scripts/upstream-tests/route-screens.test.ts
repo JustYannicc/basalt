@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { RouteOffer } from "../../.upstream/apps/hosted/server/src/contracts/route-policies.ts";
 
 const upstream = new URL("../../.upstream/", import.meta.url);
-const { exitName, relayCity, routeCondition, routeTone } = (await import(
+const { exitName, relayCity, routeCondition, routeTone, teammatesNoteShown } = (await import(
   new URL("apps/hosted/web/src/implementation/pages/route-reading-state.ts", upstream).href
 )) as typeof import("../../.upstream/apps/hosted/web/src/implementation/pages/route-reading-state.ts");
 
@@ -57,4 +57,24 @@ test("the exit is named by the gateway first, then by the route's setting", () =
   assert.equal(exitName(offer("office-exit", exit)), "office-exit");
   assert.equal(exitName(offer(null, exit)), "home-exit");
   assert.equal(exitName(offer(null, null)), "your exit node");
+});
+
+test("the pool list's teammates sentence shows only when the viewer's own routed subscription is shared", () => {
+  const mine = { account: "acc_mine", linkedBy: { id: "viewer" } };
+  const theirs = { account: "acc_theirs", linkedBy: { id: "teammate" } };
+  const shown = (links: readonly (typeof mine)[], routed: readonly string[]) =>
+    teammatesNoteShown(links, "viewer", new Set(routed));
+  assert.equal(
+    shown([mine, theirs], ["acc_mine"]),
+    true,
+    "own link routed and a teammate's link present",
+  );
+  assert.equal(shown([mine], ["acc_mine"]), false, "viewer alone with a routed link");
+  assert.equal(shown([mine, theirs], []), false, "teammate present, viewer's links unrouted");
+  assert.equal(shown([mine, theirs], ["acc_theirs"]), false, "only the teammate's link routed");
+  assert.equal(
+    teammatesNoteShown([mine, theirs], undefined, new Set(["acc_mine"])),
+    false,
+    "no viewer",
+  );
 });

@@ -226,12 +226,12 @@ new file mode 100644
 +          }),
 +        );
 +        return AsyncResult.isSuccess(result) && result.value.route !== "direct"
-+          ? [result.value.route.account]
++          ? [account as AccountId]
 +          : [];
 +      });
 +  }),
 +);
-+/** The routes an app's listed accounts take; empty for people without routes, at no cost. */
++/** Which of an app's listed accounts take a route; empty for people without routes, at no cost. */
 +export const routedAccountsAtom = (key: {
 +  organization: OrganizationReference;
 +  app: AppId;
@@ -487,7 +487,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/a
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,82 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +/** Tailscale relay regions by their short code; an unknown code shows as itself. */
@@ -554,6 +554,22 @@ new file mode 100644
 + * and the screens say so instead of showing a time or a name nobody read.
 + */
 +export const gatewayAnswered = (reading: Reading) => reading.reason !== "route_gateway_unavailable";
++
++/**
++ * Whether a pool's account list says teammates' calls also leave through the person's route: one
++ * of the person's own links there takes a route, and someone else linked a subscription too.
++ */
++export const teammatesNoteShown = (
++  links: readonly {
++    readonly account: string;
++    readonly linkedBy?: { readonly id: string } | undefined;
++  }[],
++  viewer: string | undefined,
++  routed: ReadonlySet<string>,
++) =>
++  viewer !== undefined &&
++  links.some((link) => link.linkedBy !== undefined && link.linkedBy.id !== viewer) &&
++  links.some((link) => link.linkedBy?.id === viewer && routed.has(link.account));
 diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/hosted/web/src/implementation/pages/route-section.tsx
 new file mode 100644
 --- /dev/null
@@ -1817,6 +1833,7 @@ new file mode 100644
 +  routedAccountsAtom,
 +} from "../../contracts/route-policies.ts";
 +import { RouteLine } from "./route-reading.tsx";
++import { teammatesNoteShown } from "./route-reading-state.ts";
 +import { routeRuleAnchor } from "./route-rules.tsx";
 +import { teammatesNote } from "./route-rule-editor.tsx";
 +
@@ -1927,24 +1944,23 @@ new file mode 100644
 +  );
 +}
 +
-+/**
-+ * Under a pool's account list, only when one of the person's own subscriptions in it takes a
-+ * route and a teammate's subscription is in the same pool, so the teammate's calls can use it.
-+ */
++/** Under a pool's account list: said only when the person's own routed subscription is shared. */
 +export function RouteTeammatesNote({
 +  app,
-+  own,
-+  teammates,
++  links,
++  viewer,
 +}: {
 +  readonly app: AppId;
-+  /** The accounts the person linked here themselves. */
-+  readonly own: readonly AccountId[];
-+  /** Whether someone else linked an account here too. */
-+  readonly teammates: boolean;
++  readonly links: readonly {
++    readonly account: AccountId;
++    readonly linkedBy?: { readonly id: string } | undefined;
++  }[];
++  readonly viewer: string | undefined;
 +}) {
 +  const { organization } = useOrganizationRoute();
-+  const via = useAtomValue(routedAccountsAtom({ organization, app, accounts: own }));
-+  return teammates && via.length > 0 ? (
++  const own = links.filter((link) => link.linkedBy?.id === viewer).map((link) => link.account);
++  const routed = useAtomValue(routedAccountsAtom({ organization, app, accounts: own }));
++  return teammatesNoteShown(links, viewer, new Set(routed)) ? (
 +    <p className="text-xs text-muted-foreground">{teammatesNote}</p>
 +  ) : null;
 +}
@@ -2320,17 +2336,15 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx b/
              ),
            accountPlan: (account) => usable(account) && <HostedAccountPlan account={account} />,
            accountRow,
-@@ -501,6 +509,13 @@
+@@ -501,6 +509,11 @@
            !canManage && canUse && deployed,
          )}
          yourAccounts={scopeAccounts("user", userLinks, canUse && deployed, notDeployed)}
 +      />
 +      <RouteTeammatesNote
 +        app={app.id}
-+        own={appLinks.filter((link) => link.linkedBy?.id === viewer).map((link) => link.account.id)}
-+        teammates={appLinks.some(
-+          (link) => link.linkedBy !== undefined && link.linkedBy.id !== viewer,
-+        )}
++        viewer={viewer}
++        links={appLinks.map((link) => ({ account: link.account.id, linkedBy: link.linkedBy }))}
        />
        {importing && (
          <ConnectionModal
