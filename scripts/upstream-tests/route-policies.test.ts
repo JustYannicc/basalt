@@ -10,7 +10,7 @@ const appId = (id: string) => id as AppId;
 
 const upstream = new URL("../../.upstream/", import.meta.url);
 const implementation = "apps/hosted/server/src/implementation/";
-const { routePolicyCommands, revokeRoutePoliciesThrough, resolveRouteForAccount, routeOwnerId } =
+const { routePolicyCommands, revokeRoutePoliciesThrough, resolveRoutesForAccounts, routeOwnerId } =
   (await import(
     new URL(`${implementation}route-policy-commands.ts`, upstream).href
   )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policy-commands.ts");
@@ -271,14 +271,18 @@ test("a pool credential resolves under its contributor's rules, and an unknown o
         exitId: "exit-office",
         whenDown: "direct",
       });
-      const a = yield* resolveRouteForAccount(sql, { account: acc("acc_creda") });
+      const all = yield* resolveRoutesForAccounts(
+        sql,
+        [acc("acc_creda"), acc("acc_credb"), acc("acc_unknown")],
+        "app_pool",
+      );
+      const a = all.get(acc("acc_creda"))!;
       assert.deepEqual([a.route, a.owner], [home, routeOwnerId(owner)]);
       assert.equal(a.owner, "org/org-a/user/user-a");
-      const b = yield* resolveRouteForAccount(sql, { account: acc("acc_credb") });
+      const b = all.get(acc("acc_credb"))!;
       assert.deepEqual([b.route, b.owner], [office, routeOwnerId(teammate)]);
-      const unknown = yield* resolveRouteForAccount(sql, { account: acc("acc_unknown") });
-      assert.deepEqual([unknown.route, unknown.owner, unknown.policyId], ["direct", null, null]);
-      assert.equal(unknown.revision, yield* routePolicyRevision(sql));
+      // An account nobody owns has no entry, so the pool answers it direct with no owner.
+      assert.equal(all.has(acc("acc_unknown")), false);
     }),
   ));
 
@@ -304,7 +308,10 @@ test("a person can edit the default rule but never create a second one", () =>
         sql`insert into hosted_route_policies (id, organization_id, owner_id, revision, definition)
           values ('other', 'org-a', 'user-a', 1, ${JSON.stringify({ ...row, id: "other" })}::jsonb)`,
       );
-      assert.ok(second);
+      assert.match(
+        String(second.cause ?? second),
+        /UniqueViolation|hosted_route_policies_one_default/u,
+      );
       assert.equal(yield* rows(sql), 1);
     }),
   ));

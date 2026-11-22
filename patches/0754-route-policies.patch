@@ -490,7 +490,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policy-commands.ts b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policy-commands.ts
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,312 @@
 +import { Clock, Effect, Schema } from "effect";
 +import type { SqlClient } from "effect/sql";
 +import { StorageError } from "@executor-js/sdk/core";
@@ -553,7 +553,10 @@ new file mode 100644
 +      .withTransaction(lockRouteOwner(sql, owner).pipe(Effect.andThen(effect)))
 +      .pipe(Effect.catchTag("SqlError", () => Effect.fail(new StorageError())));
 +
-+  /** A rule may only point at a route account that still exists; removal waits for this write. */
++  /**
++   * A rule may only point at a route account that still exists; removal waits for this write.
++   * Taken before any rule row, the order account removal locks them in, so the two never deadlock.
++   */
 +  const routeExists = (route: RoutePolicy["route"]) =>
 +    route === "direct"
 +      ? Effect.void
@@ -571,7 +574,6 @@ new file mode 100644
 +    revoked = false,
 +  ) =>
 +    Effect.gen(function* () {
-+      if (!revoked) yield* routeExists(values.route);
 +      const saved: RoutePolicy = {
 +        id: old?.id ?? crypto.randomUUID(),
 +        target: values.target,
@@ -609,6 +611,7 @@ new file mode 100644
 +    transaction(
 +      Effect.gen(function* () {
 +        yield* check(input);
++        yield* routeExists(input.route);
 +        const old =
 +          input.id === undefined ? undefined : yield* readRoutePolicy(sql, owner, input.id, true);
 +        if (input.id !== undefined && (old === undefined || old.revision !== input.revision))
@@ -642,6 +645,13 @@ new file mode 100644
 +  const setRoute = (settings: typeof RouteSettings.Type) =>
 +    Effect.gen(function* () {
 +      yield* permissions.route({ account: settings.account });
++      // Turning the route off while everything goes through it would refuse every call; that is
++      // what switching off is for.
++      if (settings.exitId === null) {
++        const current = yield* defaultRow(false);
++        if (current !== undefined && !current.revoked && sameRoute(current.route, settings))
++          return yield* new RoutePolicyInvalid();
++      }
 +      return yield* routes.select(settings);
 +    });
 +
@@ -663,6 +673,7 @@ new file mode 100644
 +      yield* routes.select(settings);
 +      return yield* transaction(
 +        Effect.gen(function* () {
++          yield* routeExists(route);
 +          const old = yield* defaultRow(true);
 +          if (old !== undefined && !old.revoked && sameRoute(old.route, route)) return old;
 +          return yield* store(old, values, "switched_on");
@@ -753,37 +764,6 @@ new file mode 100644
 +});
 +
 +/**
-+ * A pool serves credentials many people contributed, so each one is routed only by its
-+ * contributor's own rules. An account nobody owns resolves direct.
-+ */
-+export const resolveRouteForAccount = (
-+  sql: SqlClient.SqlClient,
-+  query: RouteQuery & { readonly account: string },
-+) =>
-+  Effect.gen(function* () {
-+    const found = yield* sql`select organization_id as organization,
-+      case when kind = 'personal' then personal_user_id else creator_id end as "user"
-+      from hosted_account_access where account_id = ${query.account}`.pipe(
-+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(AccountOwner))),
-+      Effect.mapError(() => new StorageError()),
-+    );
-+    const row = found[0];
-+    if (row === undefined || row.user === null)
-+      return {
-+        route: "direct" as const,
-+        policyId: null,
-+        revision: yield* routePolicyRevision(sql),
-+        owner: null,
-+      };
-+    const owner = { organization: row.organization, user: row.user };
-+    const rules = yield* readRoutePolicies(sql, owner);
-+    return {
-+      ...resolveRoute(rules, query, yield* routePolicyRevision(sql)),
-+      owner: routeOwnerId(owner),
-+    };
-+  });
-+
-+/**
 + * Many credentials at once, as the pool asks: one owner read for all accounts and one rule read
 + * per contributor, instead of a round trip per credential.
 + */
@@ -827,7 +807,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/host
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,263 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
 +import { AccountAcquisitionHost, AccountId, StorageError } from "@executor-js/sdk/core";
 +import { Config, Effect, Option, Redacted, Schema } from "effect";
@@ -837,10 +817,12 @@ new file mode 100644
 +import { OrganizationForbidden } from "../contracts/organization.ts";
 +import { PoolUsageBackend } from "../contracts/pool-usage.ts";
 +import {
++  RouteExit,
 +  RouteNotPermitted,
++  RouteReading,
 +  RouteUnavailable,
++  RouteWhenDown,
 +  type RouteOffer,
-+  type RouteReading,
 +  type RouteTarget,
 +} from "../contracts/route-policies.ts";
 +import { browserOnly } from "./access.ts";
@@ -926,6 +908,12 @@ new file mode 100644
 +/** Each gateway step gets its own deadline, taken when the step starts. */
 +const step = () => ({ signal: AbortSignal.timeout(15_000), deadline: Date.now() + 15_000 });
 +
++const GatewayAnswer = Schema.Struct({
++  exits: Schema.Array(RouteExit),
++  selected: Schema.Struct({ exitId: Schema.NullOr(Schema.String), whenDown: RouteWhenDown }),
++  reading: RouteReading,
++});
++
 +/** What the Routes section shows when the gateway cannot be asked: down, and why. */
 +const unreachable = (checkedAt: number): RouteReading => ({
 +  state: "down",
@@ -992,19 +980,22 @@ new file mode 100644
 +  );
 +
 +  /**
-+   * Whether the person contributes a subscription to a pool that someone else also contributes
-+   * to; the rule editor then says a teammate's calls never ride this route.
++   * Whether the person contributes a live subscription to one of the organization's pools while
++   * someone else is a member too; the rule editor then says a teammate's calls never ride this
++   * route. Contributors are judged as resolution judges them: personal owner, else creator.
 +   */
 +  const sharesWithTeammates = sql<{ shares: boolean }>`select exists (
 +      select 1 from hosted_app_account_links mine
 +      join hosted_account_access p on p.account_id = mine.account
-+      join executor_account_acquisitions r on r.account = mine.account and r.driver = 'basalt-home'
-+      join hosted_app_account_links theirs on theirs.app = mine.app and theirs.account <> mine.account
-+        and theirs.subject is null
-+      join hosted_account_access q on q.account_id = theirs.account
-+      where mine.subject is null and p.organization_id = ${actor.organization}
-+        and p.kind = 'personal' and p.personal_user_id = ${actor.user}
-+        and not (q.kind = 'personal' and q.personal_user_id = ${actor.user})
++      join executor_account_acquisitions r on r.account = mine.account
++        and r.driver = 'basalt-home' and r.removal is null
++      join organization o on o.id = p.organization_id
++      cross join lateral jsonb_each(coalesce(o.metadata::jsonb -> 'basaltPools', '{}'::jsonb)) pool
++      where mine.subject is null and mine.app = pool.value ->> 'app'
++        and p.organization_id = ${actor.organization}
++        and (case when p.kind = 'personal' then p.personal_user_id else p.creator_id end) = ${actor.user}
++        and exists (select 1 from member m where m."organizationId" = p.organization_id
++          and m."userId" <> ${actor.user})
 +    ) as shares`.pipe(
 +    Effect.map((rows) => rows[0]?.shares === true),
 +    Effect.mapError(() => new StorageError()),
@@ -1027,21 +1018,29 @@ new file mode 100644
 +      (row) =>
 +        Effect.gen(function* () {
 +          const route = yield* routed(row.account);
-+          // A gateway that cannot be asked still lists its route, reading down, never hidden.
++          // A gateway that cannot be asked, or answers an unexpected shape, still lists its
++          // route, reading down, never hidden and never failing the whole list.
 +          const asked =
 +            wire === undefined
-+              ? undefined
++              ? Option.none()
 +              : yield* call(() =>
 +                  Promise.all([
 +                    wire("exits", claims(route), step()),
 +                    wire("reading", claims(route), step()),
 +                  ]),
-+                ).pipe(Effect.option);
-+          const exits = asked !== undefined && Option.isSome(asked) ? asked.value[0] : undefined;
-+          const reading =
-+            asked !== undefined && Option.isSome(asked)
-+              ? asked.value[1].reading
-+              : unreachable(Date.now());
++                ).pipe(
++                  Effect.flatMap(([exits, reading]) =>
++                    Schema.decodeUnknownEffect(GatewayAnswer)({
++                      exits: exits.exits,
++                      selected: exits.selected,
++                      reading: reading.reading,
++                    }),
++                  ),
++                  Effect.option,
++                );
++          const answer = Option.getOrUndefined(asked);
++          const exits = answer;
++          const reading = answer?.reading ?? unreachable(Date.now());
 +          return {
 +            account: route.account,
 +            label: row.label ?? reading.tailnet ?? fallbackLabel,
@@ -1054,10 +1053,14 @@ new file mode 100644
 +            // stays in the tailnet as expired and the confirmation says so.
 +            deviceRemoval: "wont",
 +          } satisfies RouteOffer;
-+        }),
++        }).pipe(
++          // A row that is no longer this person's route is left out; a storage error fails.
++          Effect.map((offer) => [offer]),
++          Effect.catchTag("RouteNotPermitted", () => Effect.succeed([])),
++        ),
 +      { concurrency: 4 },
 +    );
-+    return { routes };
++    return { routes: routes.flat() };
 +  });
 +  return { ...commands, offered };
 +});
@@ -1109,12 +1112,12 @@ diff --git a/apps/hosted/server/src/implementation/route-resolutions.ts b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-resolutions.ts
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,194 @@
 +/**
 + * The pool asks which route each of its credentials uses. References are stored encrypted, so they
 + * only map to accounts inside one pool's cached membership read; resolution is scoped to a pool.
 + */
-+import { AccountAcquisitionHost, AppId, StorageError } from "@executor-js/sdk/core";
++import { AppId, type StorageError } from "@executor-js/sdk/core";
 +import { Clock, Config, Effect, Option, Redacted, Schema } from "effect";
 +import { HttpServerRequest, HttpServerResponse } from "effect/http";
 +import { SqlClient } from "effect/sql";
@@ -1124,6 +1127,7 @@ new file mode 100644
 +import { openEnvelope } from "./pool-token.ts";
 +import { resolveRoutesForAccounts } from "./route-policy-commands.ts";
 +import { routePolicyRevision } from "./route-policy-store.ts";
++import { routeIdOf } from "./route-mirror-hints.ts";
 +
 +export const routeResolutionPath = "/pool/v1/route-resolutions";
 +export const routeResolutionPrefix = "sbrr1";
@@ -1172,8 +1176,9 @@ new file mode 100644
 +): Effect.Effect<RouteResolutionReply, StorageError> =>
 +  Effect.gen(function* () {
 +    const revision = yield* routePolicyRevision(sql);
-+    const resolutions: Record<string, RouteResolutionEntry> = {};
-+    if (request.references.length === 0) return { revision, resolutions };
++    // A Map, so any reference string is just a key; it becomes the reply's own properties.
++    const resolutions = new Map<string, RouteResolutionEntry>();
++    if (request.references.length === 0) return { revision, resolutions: {} };
 +    // The membership read is scoped to the request's organization, so its accounts are too.
 +    const accounts = yield* ports.accounts(request.organization, request.pool);
 +    const resolved = yield* resolveRoutesForAccounts(
@@ -1186,11 +1191,11 @@ new file mode 100644
 +    );
 +    const routeIds = new Map<string, string | null>();
 +    for (const reference of request.references) {
-+      if (reference in resolutions) continue;
++      if (resolutions.has(reference)) continue;
 +      const account = accounts.get(reference);
 +      const entry = account === undefined ? undefined : resolved.get(account);
 +      if (entry === undefined) {
-+        resolutions[reference] = unknown;
++        resolutions.set(reference, unknown);
 +        continue;
 +      }
 +      let routeId: string | null = null;
@@ -1200,9 +1205,9 @@ new file mode 100644
 +          routeIds.set(route, yield* ports.routeId(request.organization, route));
 +        routeId = routeIds.get(route)!;
 +      }
-+      resolutions[reference] = { routeId, owner: entry.owner };
++      resolutions.set(reference, { routeId, owner: entry.owner });
 +    }
-+    return { revision, resolutions };
++    return { revision, resolutions: Object.fromEntries(resolutions) };
 +  });
 +
 +export type RouteResolutionAnswer =
@@ -1245,6 +1250,20 @@ new file mode 100644
 +const refuse = (status: 400 | 401 | 503) =>
 +  HttpServerResponse.empty({ status, headers: { "cache-control": "no-store" } });
 +
++/**
++ * The HTTP answer. Any failure while resolving is 503, so the pool keeps its last values; it is
++ * never 404, which the pool reads as "route rules are not served" and would send direct.
++ */
++export const routeResolutionResponse = <E>(answer: Effect.Effect<RouteResolutionAnswer, E>) =>
++  answer.pipe(
++    Effect.flatMap((result) =>
++      result.status === 200
++        ? HttpServerResponse.json(result.body, { headers: { "cache-control": "no-store" } })
++        : Effect.succeed(refuse(result.status)),
++    ),
++    Effect.catch(() => Effect.succeed(refuse(503))),
++  );
++
 +/** The host's ports: the cached membership read and the route registration's host reference. */
 +export const readPoolRouteResolutions = Effect.gen(function* () {
 +  const key = yield* Config.Redacted("POOL_APP_SIGNING_KEY").pipe(Config.option);
@@ -1274,34 +1293,155 @@ new file mode 100644
 +        onNone: () => Effect.succeed(new Map<string, string>()),
 +        onSome: (app) => members(organization, app),
 +      }),
-+    // The route account's ref is its route id, readable only by trusted host code.
-+    routeId: (organization, account) =>
-+      executor[AccountAcquisitionHost]
-+        .source({ account, owner: `organization:${organization}` } as never)
-+        .pipe(
-+          Effect.map((source) =>
-+            source !== undefined &&
-+            source.source.id === "basalt-route" &&
-+            source.hostReference !== undefined
-+              ? Redacted.value(source.hostReference)
-+              : null,
-+          ),
-+          // A removed account routes nowhere. Any other failure answers 503, so the pool keeps its
-+          // last values rather than writing a routed credential as direct.
-+          Effect.catchTag("AccountNotFound", () => Effect.succeed(null)),
-+          Effect.mapError(() => new StorageError()),
-+        ),
++    // The route account's ref is its route id, readable only by trusted host code. A removed
++    // account routes nowhere; any other failure answers 503 and the pool keeps its last values.
++    routeId: (organization, account) => routeIdOf(executor, organization, account),
 +  };
-+  const answer = yield* answerRouteResolutions({
-+    envelope: body.value.envelope,
-+    now: yield* Clock.currentTimeMillis,
-+    key: Redacted.value(key.value),
-+    previousKey: Option.isSome(previous) ? Redacted.value(previous.value) : undefined,
-+    resolve: (request) => resolvePoolRoutes(sql, ports, request),
-+  });
-+  if (answer.status !== 200) return refuse(answer.status);
-+  return yield* HttpServerResponse.json(answer.body, { headers: { "cache-control": "no-store" } });
++  return yield* routeResolutionResponse(
++    answerRouteResolutions({
++      envelope: body.value.envelope,
++      now: yield* Clock.currentTimeMillis,
++      key: Redacted.value(key.value),
++      previousKey: Option.isSome(previous) ? Redacted.value(previous.value) : undefined,
++      resolve: (request) => resolvePoolRoutes(sql, ports, request),
++    }),
++  );
 +}).pipe(Effect.catch(() => Effect.succeed(refuse(503))));
+diff --git a/apps/hosted/server/src/implementation/route-mirror-hints.ts b/apps/hosted/server/src/implementation/route-mirror-hints.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-mirror-hints.ts
+@@ -0,0 +1,130 @@
++/**
++ * What the pool learns about a credential's route when the tools service mirrors it, before any
++ * pool claims it. A wrong "has rules" would hold a person who never turned routing on, so it is
++ * true only for a rule that routes somewhere and could match this credential.
++ */
++import {
++  AccountAcquisitionHost,
++  StorageError,
++  type AccountAcquisitionMirrorContext,
++  type AccountAcquisitionOptions,
++  type Executor,
++} from "@executor-js/sdk/core";
++import { Effect, Redacted, Schema } from "effect";
++import type { SqlClient } from "effect/sql";
++import type { RoutePolicy } from "../contracts/route-policies.ts";
++import { resolveRoute } from "./route-policy-evaluation.ts";
++import { routeOwnerId } from "./route-policy-commands.ts";
++import { readRoutePolicies } from "./route-policy-store.ts";
++
++/**
++ * `route` is an object when the credential is routed now, null when the host decided it goes
++ * direct, and absent when only the pool's membership step can decide.
++ */
++export interface RouteMirrorHints {
++  readonly hasRules: boolean;
++  readonly route?: { readonly routeId: string; readonly owner: string } | null;
++}
++
++const Contributor = Schema.Struct({
++  organization: Schema.String,
++  user: Schema.NullOr(Schema.String),
++  pools: Schema.Array(Schema.String),
++});
++
++/**
++ * `route` resolves only the account and everything levels; a rule for a pool app waits for the
++ * pool's membership step, which knows the pool. `routeId` maps a route account to its route id.
++ */
++export const routeMirrorHints = (
++  sql: SqlClient.SqlClient,
++  account: string,
++  routeId: (organization: string, account: string) => Effect.Effect<string | null, StorageError>,
++): Effect.Effect<RouteMirrorHints, StorageError> =>
++  Effect.gen(function* () {
++    const found = yield* sql`select p.organization_id as organization,
++        case when p.kind = 'personal' then p.personal_user_id else p.creator_id end as "user",
++        coalesce((select jsonb_agg(entry.value ->> 'app') from organization o
++          cross join lateral jsonb_each(coalesce(o.metadata::jsonb -> 'basaltPools', '{}'::jsonb)) entry
++          where o.id = p.organization_id and entry.value ->> 'app' is not null), '[]'::jsonb) as pools
++      from hosted_account_access p where p.account_id = ${account}`.pipe(
++      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Contributor))),
++      Effect.mapError(() => new StorageError()),
++    );
++    const contributor = found[0];
++    // Nothing routes for an unowned credential, so the pool treats it as it always has.
++    if (contributor === undefined || contributor.user === null) return { hasRules: false };
++    const owner = { organization: contributor.organization, user: contributor.user };
++    const pools = new Set(contributor.pools);
++    // Pool calls run in no workflow, so only rules without one can match them.
++    const rules = (yield* readRoutePolicies(sql, owner)).filter(
++      (rule) => !rule.revoked && rule.workflow === undefined,
++    );
++    const forAccount = rules.filter(
++      (rule) => rule.target.kind === "account" && rule.target.account === account,
++    );
++    const forPools = rules.filter(
++      (rule) => rule.target.kind === "app" && pools.has(rule.target.app),
++    );
++    const everything = rules.filter((rule) => rule.target.kind === "everything");
++    const routes = (rule: RoutePolicy) => rule.route !== "direct";
++    const hasRules = [...forAccount, ...forPools, ...everything].some(routes);
++    if (!hasRules) return { hasRules };
++    const decided = (subset: readonly RoutePolicy[]) =>
++      Effect.gen(function* () {
++        const route = subset.length === 0 ? "direct" : resolveRoute(subset, { account }, 0).route;
++        if (route === "direct") return { hasRules, route: null };
++        const id = yield* routeId(contributor.organization, route.account);
++        return {
++          hasRules,
++          route: id === null ? null : { routeId: id, owner: routeOwnerId(owner) },
++        };
++      });
++    // A rule for this account outranks any pool rule, so it decides alone.
++    if (forAccount.length > 0) return yield* decided(forAccount);
++    // A pool rule that routes outranks everything but needs the pool, so the answer waits.
++    if (forPools.some(routes)) return { hasRules };
++    return yield* decided(everything);
++  });
++
++/** A route account's route id, its host reference; null when it is gone or not a route. */
++export const routeIdOf = (executor: Executor, organization: string, account: string) =>
++  executor[AccountAcquisitionHost]
++    .source({ account, owner: `organization:${organization}` } as never)
++    .pipe(
++      Effect.map((source) =>
++        source !== undefined &&
++        source.source.id === "basalt-route" &&
++        source.hostReference !== undefined
++          ? Redacted.value(source.hostReference)
++          : null,
++      ),
++      Effect.catchTag("AccountNotFound", () => Effect.succeed(null)),
++      Effect.mapError(() => new StorageError()),
++    );
++
++/**
++ * Home mirrors carry the hints. They are computed with the event's own database before the
++ * mirror runs; when that fails the mirror fails and the host retries, never sending direct.
++ */
++export const withRouteMirrorHints = (
++  options: AccountAcquisitionOptions,
++  hints: (account: string) => Effect.Effect<RouteMirrorHints, StorageError>,
++  key: symbol,
++): AccountAcquisitionOptions => ({
++  ...options,
++  registrations: options.registrations.map((registration) => {
++    const mirror = registration.driver.mirror;
++    if (registration.driver.id !== "basalt-home" || mirror === undefined) return registration;
++    return {
++      ...registration,
++      driver: {
++        ...registration.driver,
++        mirror: (context: AccountAcquisitionMirrorContext) =>
++          hints(context.binding.account).pipe(
++            Effect.flatMap((found) => mirror(Object.assign(context, { [key]: found }))),
++          ),
++      },
++    };
++  }),
++});
 diff --git a/apps/hosted/server/src/contracts/api.ts b/apps/hosted/server/src/contracts/api.ts
 --- a/apps/hosted/server/src/contracts/api.ts
 +++ b/apps/hosted/server/src/contracts/api.ts
@@ -1380,27 +1520,35 @@ diff --git a/apps/hosted/server/src/implementation/resource-lifecycle.ts b/apps/
 diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
 --- a/apps/hosted/server/package.json
 +++ b/apps/hosted/server/package.json
-@@ -64,6 +64,8 @@
+@@ -64,6 +64,9 @@
      "./pool-models": "./src/implementation/pool-models.ts",
      "./tool-policies": "./src/contracts/tool-policies.ts",
      "./tool-policy-schema": "./src/implementation/tool-policy-schema.ts",
 +    "./route-policy-store": "./src/implementation/route-policy-store.ts",
 +    "./route-resolutions": "./src/implementation/route-resolutions.ts",
++    "./route-mirror-hints": "./src/implementation/route-mirror-hints.ts",
      "./route-acquisition": "./src/implementation/route-acquisition.ts",
      "./pool-removal-intent": "./src/implementation/pool-removal-intent.ts"
    },
 diff --git a/apps/hosted/cloud/src/implementation/migrations.ts b/apps/hosted/cloud/src/implementation/migrations.ts
 --- a/apps/hosted/cloud/src/implementation/migrations.ts
 +++ b/apps/hosted/cloud/src/implementation/migrations.ts
-@@ -1,4 +1,8 @@
+@@ -1,4 +1,5 @@
  import { migrateToolPolicies } from "@executor-js/hosted-server/tool-policy-schema";
 +import { migrateRoutePolicies } from "@executor-js/hosted-server/route-policy-store";
-+
-+// Basalt's route rules take the next Cloud step above the steps the journal has released.
-+const routePoliciesStep = "20_route_policies";
  import { makeRegistryStorage } from "@executor-js/app-registry";
  import { migrateSourceWriteFrontiers } from "./source-write-frontiers.ts";
  import { organizationPublishers } from "./publishers.ts";
+@@ -25,6 +26,9 @@
+   migrationLimits,
+   migrationSessionSettings,
+ } from "./migration-guard.ts";
++
++// Basalt's route rules take the next Cloud step above the steps the journal has released.
++const routePoliciesStep = "20_route_policies";
+ 
+ /** Additive cloud tables; existing organizations and memberships are never changed. */
+ export const migrateOnboarding = Effect.gen(function* () {
 @@ -221,6 +225,7 @@
          "8_production_ops_receipts": migrateProductionOps,
          "9_production_ops_database_identity": migrateProductionOpsDatabaseIdentity,
@@ -1436,7 +1584,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
 diff --git a/apps/hosted/web/src/contracts/errors.ts b/apps/hosted/web/src/contracts/errors.ts
 --- a/apps/hosted/web/src/contracts/errors.ts
 +++ b/apps/hosted/web/src/contracts/errors.ts
-@@ -25,6 +25,11 @@
+@@ -25,6 +25,12 @@
      AccountExecutionUnavailable: ({ message }) => message,
      ToolPolicyConflict: ({ message }) => message,
      ToolPolicyInvalid: ({ message }) => message,
@@ -1444,7 +1592,114 @@ diff --git a/apps/hosted/web/src/contracts/errors.ts b/apps/hosted/web/src/contr
 +    RoutePolicyInvalid: ({ message }) => message,
 +    // Route refusals carry only a reason code; the page says what it means.
 +    RouteNotPermitted: () => "That route isn't yours, or its device is no longer connected.",
-+    RouteUnavailable: () => "The route didn't answer, so nothing changed. Try again.",
++    RouteUnavailable: () =>
++      "The route didn't answer. Check its state on the Routes list, then try again.",
      ToolSwitchedOff: () => "This tool is switched off. An app manager can turn it back on.",
      ToolAvailabilityConflict: () =>
        "Someone else changed which tools are on. Your change wasn't saved. Reload to see the current settings.",
+diff --git a/apps/hosted/server/src/implementation/account-key-mirror.ts b/apps/hosted/server/src/implementation/account-key-mirror.ts
+--- a/apps/hosted/server/src/implementation/account-key-mirror.ts
++++ b/apps/hosted/server/src/implementation/account-key-mirror.ts
+@@ -6,12 +6,23 @@
+ } from "@executor-js/sdk/core";
+ import { Redacted } from "effect";
+ import { signEnvelope } from "./pool-token.ts";
++import type { RouteMirrorHints } from "./route-mirror-hints.ts";
++
++/**
++ * Where the host hands a mirror its route hints for this credential. A context without them
++ * sends none, and the pool then treats the credential exactly as it did before routes existed.
++ */
++export const routeMirrorHintsKey = Symbol.for("basalt.routeMirrorHints");
++type HintedContext = AccountAcquisitionMirrorContext & {
++  readonly [routeMirrorHintsKey]?: RouteMirrorHints;
++};
+ 
+ const send = async (
+   options: { readonly origin: string; readonly signingKey: Redacted.Redacted<string> },
+   context: AccountAcquisitionAccountContext,
+   action: "upsert" | "remove",
+   credential?: JsonObject,
++  hints?: RouteMirrorHints,
+ ) => {
+   context.signal.throwIfAborted();
+   const at = Date.now();
+@@ -21,6 +32,9 @@
+     at,
+     expiresAt: Math.min(context.deadline, at + 30_000),
+     ...(credential === undefined ? {} : { credential }),
++    ...(hints === undefined
++      ? {}
++      : { hasRules: hints.hasRules, ...("route" in hints ? { route: hints.route } : {}) }),
+   });
+   const response = await context.fetch(new URL("/pool/v1/account-mirrors", options.origin), {
+     method: "POST",
+@@ -73,7 +87,13 @@
+           throw new Error("Account mirror fields unavailable");
+         credential[target] = value;
+       }
+-      await send(options, context, "upsert", credential);
++      await send(
++        options,
++        context,
++        "upsert",
++        credential,
++        (context as HintedContext)[routeMirrorHintsKey],
++      );
+     },
+     remove: (context: AccountAcquisitionAccountContext) =>
+       send(options, context, "remove", options.removalCredential),
+diff --git a/apps/hosted/cloud/src/infrastructure/executor.ts b/apps/hosted/cloud/src/infrastructure/executor.ts
+--- a/apps/hosted/cloud/src/infrastructure/executor.ts
++++ b/apps/hosted/cloud/src/infrastructure/executor.ts
+@@ -1,6 +1,12 @@
+ import { bindPoolMembershipReferenceRuntime } from "@executor-js/hosted-server/pool-membership";
+ import { poolModels } from "@executor-js/hosted-server/pool-models";
+ import { routeAcquisitionRegistration } from "@executor-js/hosted-server/route-acquisition";
++import {
++  routeIdOf,
++  routeMirrorHints,
++  withRouteMirrorHints,
++} from "@executor-js/hosted-server/route-mirror-hints";
++import { routeMirrorHintsKey } from "@executor-js/hosted-server/account-key-mirror";
+ import { cloudEgress } from "./egress.ts";
+ export { cloudEgress } from "./egress.ts";
+ /** Cloud composition: Postgres is authoritative; no organization data is stored in a DO. */
+@@ -132,6 +138,20 @@
+         Effect.provideService(AccessLifecycle, accessLifecycle),
+         Effect.provideContext(services),
+       );
++      // Home mirrors tell the pool about a credential's route with this event's own database;
++      // the executor that reads a route account's reference exists once this one is built.
++      let routeHost: Parameters<typeof routeIdOf>[0] | undefined;
++      const routeSql = Context.get(services, SqlClient.SqlClient);
++      const hinted = withRouteMirrorHints(
++        acquisition,
++        (account) =>
++          routeMirrorHints(routeSql, account, (organization, routeAccount) =>
++            routeHost === undefined
++              ? Effect.fail(new StorageError())
++              : routeIdOf(routeHost, organization, routeAccount),
++          ),
++        routeMirrorHintsKey,
++      );
+       const executor = yield* createExecutor({
+         appCalls: lifecycle.appCalls,
+         toolPolicy: lifecycle.toolPolicy,
+@@ -163,7 +183,7 @@
+           publishing,
+         },
+         hooks: lifecycle.hooks,
+-        acquisition,
++        acquisition: hinted,
+         models: poolModels(
+           poolSigningKey,
+           poolOrigin,
+@@ -212,6 +232,7 @@
+           allowInsecureCallbacks: egress.policy.allowLoopbackHttp,
+         },
+       }).pipe(Effect.provide(BrowserCrypto.layer));
++      routeHost = executor;
+       yield* Effect.tryPromise(() =>
+         bindPoolMembershipReferenceRuntime(executor, acquisition, key),
+       ).pipe(Effect.mapError(() => new StorageError()));

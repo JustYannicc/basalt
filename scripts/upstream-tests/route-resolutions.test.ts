@@ -12,6 +12,8 @@ const appId = (id: string) => id as AppId;
 import { signEnvelope } from "../../.upstream/apps/hosted/server/src/implementation/pool-token.ts";
 import {
   answerRouteResolutions,
+  routeResolutionResponse,
+  type RouteResolutionPorts,
   resolvePoolRoutes,
   routeResolutionPath,
   routeResolutionPrefix,
@@ -222,5 +224,40 @@ test("a route lookup that fails answers an error, never a routed credential sent
         }),
       );
       assert.equal(answered._tag, "StorageError");
+    }),
+  ));
+
+test("at the HTTP boundary a failing lookup is 503, never 404 and never 200", () =>
+  seeded((sql) =>
+    Effect.gen(function* () {
+      const failing: RouteResolutionPorts = {
+        ...ports,
+        routeId: () => Effect.fail(new StorageError()),
+      };
+      const response = (resolvePorts: RouteResolutionPorts) =>
+        routeResolutionResponse(
+          answerRouteResolutions({
+            envelope: fixture.resolve.request.envelope,
+            now,
+            key: fixture.signingKey,
+            resolve: (request) => resolvePoolRoutes(sql, resolvePorts, request),
+          }),
+        );
+      assert.equal((yield* response(failing)).status, 503);
+      assert.equal((yield* response(ports)).status, 200);
+      const membership: RouteResolutionPorts = {
+        ...ports,
+        accounts: () => Effect.fail(new StorageError()),
+      };
+      assert.equal((yield* response(membership)).status, 503);
+      const unsigned = yield* routeResolutionResponse(
+        answerRouteResolutions({
+          envelope: `${fixture.resolve.request.envelope}x`,
+          now,
+          key: fixture.signingKey,
+          resolve: (request) => resolvePoolRoutes(sql, ports, request),
+        }),
+      );
+      assert.equal(unsigned.status, 401);
     }),
   ));
