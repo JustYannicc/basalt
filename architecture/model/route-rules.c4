@@ -1,0 +1,12 @@
+model {
+  extend basalt.toolsGateway {
+    routeAcquisition = part "Route acquisition" {
+      description "An app can offer a network route. The Tailscale app's tailnet device is a host-acquired interactive method with no app handlers: its driver sends signed envelopes to the Basalt Worker's route gateway for sign-in, checks, exits, selection and removal. The driver assigns the route id at start, and the saved account's ref is that id. Sign-in steps carry the connecting person as the owner; saved-account steps carry only the organization and the account, so background checks need no person. Refusals carry reason codes, never tailnet, device or exit names."
+      metadata { code ".upstream/apps/hosted/server/src/implementation/route-acquisition.ts|.upstream/apps/hosted/server/src/implementation/route-acquisition-contract.ts" }
+    }
+    routeRules = part "Route rules" {
+      description "Route rules say which calls use a route: everything, an app or an account, optionally narrowed to one workflow. Rules are personal. The most specific matching rule wins, a route beats direct among equals, and no match goes direct. A route's exit and when-down setting belong to the route, not to a rule. Switching on selects the exit first and then upserts the one default rule, writing nothing when the gateway refuses. Every change bumps an only-growing revision and records history with its cause, and removing a route account revokes every rule through it. The pool resolves its credentials in one signed batch per pool, each under its contributor's own rules."
+      metadata { code ".upstream/apps/hosted/server/src/contracts/route-policies.ts|.upstream/apps/hosted/server/src/implementation/route-policy-evaluation.ts|.upstream/apps/hosted/server/src/implementation/route-policy-store.ts|.upstream/apps/hosted/server/src/implementation/route-policy-commands.ts|.upstream/apps/hosted/server/src/implementation/route-policies.ts|.upstream/apps/hosted/server/src/implementation/route-policy-handlers.ts|.upstream/apps/hosted/server/src/implementation/route-resolutions.ts" }
+    }
+  }
+}

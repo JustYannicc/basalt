@@ -1,0 +1,7 @@
+model {
+  extend basalt.toolsGateway.routeAcquisition {
+    metadata {
+      constraint "The tailnet device provider's declaration must stay identical in the Tailscale app and the host registration, because the registration is keyed by its identity. The wire contract file stays byte-identical to the Basalt Worker's copy."
+    }
+  }
+}

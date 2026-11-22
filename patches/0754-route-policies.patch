@@ -1,0 +1,1236 @@
+diff --git a/apps/hosted/server/src/contracts/route-policies.ts b/apps/hosted/server/src/contracts/route-policies.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/contracts/route-policies.ts
+@@ -0,0 +1,237 @@
++import { AccountId, AppId, JsonObject, StorageError } from "@executor-js/sdk/core";
++import { ApiError } from "@executor-js/utils/api-error";
++import { Schema } from "effect";
++import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
++import { BrowserSessionOnly, Forbidden, RequireUser } from "./auth.ts";
++import {
++  OrganizationForbidden,
++  OrganizationReference,
++  RequireOrganization,
++} from "./organization.ts";
++import { RequiredAction } from "./authorization.ts";
++
++/**
++ * Which calls a route rule covers. Pool credentials are accounts, so the pool needs no kind of its
++ * own; a folder or organization level can be added as another owner without changing targets.
++ */
++export const RouteTarget = /* @__PURE__ */ (() =>
++  Schema.Union([
++    Schema.Struct({ kind: Schema.Literal("everything") }),
++    Schema.Struct({ kind: Schema.Literal("app"), app: AppId }),
++    Schema.Struct({ kind: Schema.Literal("account"), account: AccountId }),
++  ]))();
++export type RouteTarget = typeof RouteTarget.Type;
++/**
++ * A route is the one way out an app account offers; the account's ref is the route's identity.
++ * Which exit it uses and what happens when it is down are settings of the route, not of a rule.
++ */
++export const RouteRef = /* @__PURE__ */ (() => Schema.Struct({ account: AccountId }))();
++export type RouteRef = typeof RouteRef.Type;
++export const RouteChoice = /* @__PURE__ */ (() =>
++  Schema.Union([RouteRef, Schema.Literal("direct")]))();
++export type RouteChoice = typeof RouteChoice.Type;
++export const RouteWhenDown = /* @__PURE__ */ (() => Schema.Literals(["stop", "direct"]))();
++export type RouteWhenDown = typeof RouteWhenDown.Type;
++export const RoutePolicyValues = /* @__PURE__ */ (() =>
++  Schema.Struct({
++    target: RouteTarget,
++    route: RouteChoice,
++    workflow: Schema.optionalKey(Schema.NonEmptyString),
++    origin: Schema.Literals(["default", "person"]),
++  }))();
++export type RoutePolicyValues = typeof RoutePolicyValues.Type;
++export const RoutePolicy = /* @__PURE__ */ (() =>
++  Schema.Struct({
++    ...RoutePolicyValues.fields,
++    id: Schema.NonEmptyString,
++    revision: Schema.Int,
++    revoked: Schema.Boolean,
++    actor: Schema.NonEmptyString,
++    updatedAt: Schema.Number,
++  }))();
++export type RoutePolicy = typeof RoutePolicy.Type;
++export const RoutePolicyAction = /* @__PURE__ */ (() =>
++  Schema.Literals(["created", "updated", "restored", "revoked"]))();
++/** Why a change happened when the person did not make it directly. */
++export const RoutePolicyCause = /* @__PURE__ */ (() =>
++  Schema.Literals(["person", "switched_on", "switched_off", "account_removed"]))();
++export type RoutePolicyCause = typeof RoutePolicyCause.Type;
++export const RoutePolicyHistory = /* @__PURE__ */ (() =>
++  Schema.Struct({
++    cursor: Schema.String,
++    at: Schema.Number,
++    actor: Schema.String,
++    actorName: Schema.String,
++    action: RoutePolicyAction,
++    cause: RoutePolicyCause,
++    snapshot: JsonObject,
++  }))();
++/** The rule that decides one call. No match keeps today's behaviour: the call goes direct. */
++export const RouteResolution = /* @__PURE__ */ (() =>
++  Schema.Struct({
++    route: RouteChoice,
++    policyId: Schema.NullOr(Schema.NonEmptyString),
++    revision: Schema.Int,
++  }))();
++export type RouteResolution = typeof RouteResolution.Type;
++export const RouteExit = /* @__PURE__ */ (() =>
++  Schema.Struct({ id: Schema.NonEmptyString, name: Schema.String, online: Schema.Boolean }))();
++/** The route's settings as the gateway reports them; one account is one route. */
++export const RouteSettings = /* @__PURE__ */ (() =>
++  Schema.Struct({
++    account: AccountId,
++    exitId: Schema.NullOr(Schema.String),
++    whenDown: RouteWhenDown,
++  }))();
++export const RouteOffer = /* @__PURE__ */ (() =>
++  Schema.Struct({
++    ...RouteSettings.fields,
++    label: Schema.String,
++    exits: Schema.Array(RouteExit),
++  }))();
++export type RouteOffer = typeof RouteOffer.Type;
++
++export class RoutePolicyConflict extends ApiError.define({
++  tag: "RoutePolicyConflict",
++  status: 409,
++  message: "This rule changed. Read its current state before saving again.",
++}) {}
++export class RouteUnavailable extends ApiError.define({
++  tag: "RouteUnavailable",
++  status: 503,
++  message: "route_gateway_unavailable",
++}) {}
++/** Refusals carry the shared reason code, never a route, tailnet or device name. */
++export class RouteNotPermitted extends ApiError.define({
++  tag: "RouteNotPermitted",
++  status: 403,
++  message: "route_not_permitted",
++}) {}
++
++const params = { organization: OrganizationReference };
++const item = { ...params, policy: Schema.NonEmptyString };
++const path = "/api/organizations/:organization/route-policies";
++const error = [
++  StorageError,
++  OrganizationForbidden,
++  Forbidden,
++  RoutePolicyConflict,
++  RouteNotPermitted,
++  RouteUnavailable,
++];
++/** Route rules are personal ("Only me"): every endpoint reads and writes the caller's own rules. */
++export const HostedRoutePolicies = /* @__PURE__ */ (() =>
++  HttpApiGroup.make("routePolicies")
++    .add(
++      HttpApiEndpoint.get("list", path, {
++        params,
++        query: { account: Schema.optional(AccountId) },
++        success: Schema.Struct({ policies: Schema.Array(RoutePolicy), revision: Schema.Int }),
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.get("offered", `${path}/offered`, {
++        params,
++        success: Schema.Struct({ routes: Schema.Array(RouteOffer) }),
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.get("resolve", `${path}/resolve`, {
++        params,
++        query: {
++          app: Schema.optional(AppId),
++          account: Schema.optional(AccountId),
++          workflow: Schema.optional(Schema.NonEmptyString),
++        },
++        success: RouteResolution,
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.post("create", path, {
++        params,
++        payload: RoutePolicyValues,
++        success: RoutePolicy,
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .annotate(BrowserSessionOnly, true)
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.put("update", `${path}/:policy`, {
++        params: item,
++        payload: Schema.Struct({ ...RoutePolicyValues.fields, revision: Schema.Int }),
++        success: RoutePolicy,
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .annotate(BrowserSessionOnly, true)
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.delete("revoke", `${path}/:policy`, {
++        params: item,
++        query: { revision: Schema.Int },
++        success: RoutePolicy,
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .annotate(BrowserSessionOnly, true)
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.get("history", `${path}/:policy/history`, {
++        params: item,
++        query: { after: Schema.optional(Schema.String.check(Schema.isPattern(/^\d+$/u))) },
++        success: Schema.Struct({
++          items: Schema.Array(RoutePolicyHistory),
++          next: Schema.optionalKey(Schema.String),
++        }),
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.post("switchOn", `${path}/switch-on`, {
++        params,
++        payload: RouteSettings,
++        success: RoutePolicy,
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .annotate(BrowserSessionOnly, true)
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.post("switchOff", `${path}/switch-off`, {
++        params,
++        payload: RouteRef,
++        success: Schema.Struct({ policy: Schema.NullOr(RoutePolicy) }),
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .annotate(BrowserSessionOnly, true)
++        .middleware(RequireUser),
++    )
++    .add(
++      HttpApiEndpoint.post("setRoute", `${path}/route`, {
++        params,
++        payload: RouteSettings,
++        success: RouteSettings,
++        error,
++      })
++        .annotate(RequiredAction, "read")
++        .annotate(BrowserSessionOnly, true)
++        .middleware(RequireUser),
++    )
++    .middleware(RequireOrganization))();
+diff --git a/apps/hosted/server/src/implementation/route-policy-evaluation.ts b/apps/hosted/server/src/implementation/route-policy-evaluation.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-policy-evaluation.ts
+@@ -0,0 +1,46 @@
++import type { RoutePolicy, RouteResolution } from "../contracts/route-policies.ts";
++
++/** What one outgoing call is: the app making it, the account it uses, the workflow it runs in. */
++export interface RouteQuery {
++  readonly app?: string | undefined;
++  readonly account?: string | undefined;
++  readonly workflow?: string | undefined;
++}
++
++/**
++ * The tool policies' ordering for route targets: the target decides first and a workflow only
++ * narrows it, so workflow + account > account > workflow + app > app > workflow + everything >
++ * everything.
++ */
++export const routeSpecificity = (rule: Pick<RoutePolicy, "target" | "workflow">) =>
++  (rule.target.kind === "account" ? 4 : rule.target.kind === "app" ? 2 : 0) +
++  (rule.workflow !== undefined ? 1 : 0);
++
++const matches = (rule: RoutePolicy, query: RouteQuery) =>
++  !rule.revoked &&
++  (rule.workflow === undefined || rule.workflow === query.workflow) &&
++  (rule.target.kind === "everything" ||
++    (rule.target.kind === "app" && rule.target.app === query.app) ||
++    (rule.target.kind === "account" && rule.target.account === query.account));
++
++/** Among equally specific rules the safer one wins: a route beats direct. */
++const safety = (rule: RoutePolicy) => (rule.route === "direct" ? 0 : 1);
++
++/** The most specific matching rule decides; with none, the call goes direct as it does today. */
++export const resolveRoute = (
++  rules: readonly RoutePolicy[],
++  query: RouteQuery,
++  revision: number,
++): RouteResolution => {
++  const winner = rules
++    .filter((rule) => matches(rule, query))
++    .sort(
++      (a, b) =>
++        routeSpecificity(b) - routeSpecificity(a) ||
++        safety(b) - safety(a) ||
++        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
++    )[0];
++  return winner === undefined
++    ? { route: "direct", policyId: null, revision }
++    : { route: winner.route, policyId: winner.id, revision };
++};
+diff --git a/apps/hosted/server/src/implementation/route-policy-store.ts b/apps/hosted/server/src/implementation/route-policy-store.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-policy-store.ts
+@@ -0,0 +1,132 @@
++import { Effect, Schema } from "effect";
++import { SqlClient } from "effect/sql";
++import { StorageError } from "@executor-js/sdk/core";
++import {
++  RoutePolicy,
++  RoutePolicyHistory,
++  type RoutePolicyCause,
++} from "../contracts/route-policies.ts";
++
++/** The person whose rules these are, inside the organization they act in. */
++export interface RouteOwner {
++  readonly organization: string;
++  readonly user: string;
++}
++
++/** Additive route-rule state and immutable change records. No existing table changes. */
++export const migrateRoutePolicies = Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  yield* sql`create table if not exists hosted_route_policies (
++    id text primary key, organization_id text not null references organization(id) on delete cascade,
++    owner_id text not null, revision integer not null check (revision > 0), definition jsonb not null
++  )`;
++  yield* sql`create index if not exists hosted_route_policies_owner on hosted_route_policies (organization_id, owner_id, id)`;
++  yield* sql`create table if not exists hosted_route_policy_history (
++    sequence bigint generated always as identity primary key,
++    organization_id text not null references organization(id) on delete cascade,
++    owner_id text not null, policy_id text not null, actor text not null, action text not null,
++    cause text not null, snapshot jsonb not null, changed_at timestamptz not null default now()
++  )`;
++  yield* sql`create index if not exists hosted_route_policy_history_policy on hosted_route_policy_history (organization_id, owner_id, policy_id, sequence)`;
++});
++
++const definitions = Schema.Array(Schema.Struct({ definition: RoutePolicy }));
++
++export const readRoutePolicies = (sql: SqlClient.SqlClient, owner: RouteOwner) =>
++  sql`select definition from hosted_route_policies
++    where organization_id = ${owner.organization} and owner_id = ${owner.user} order by id`.pipe(
++    Effect.flatMap(Schema.decodeUnknownEffect(definitions)),
++    Effect.map((rows) => rows.map((row) => row.definition)),
++    Effect.mapError(() => new StorageError()),
++  );
++
++export const readRoutePolicy = (
++  sql: SqlClient.SqlClient,
++  owner: RouteOwner,
++  id: string,
++  lock = false,
++) =>
++  sql`select definition from hosted_route_policies
++    where organization_id = ${owner.organization} and owner_id = ${owner.user} and id = ${id}${lock ? sql` for update` : sql``}`.pipe(
++    Effect.flatMap(Schema.decodeUnknownEffect(definitions)),
++    Effect.map((rows) => rows[0]?.definition),
++    Effect.mapError(() => new StorageError()),
++  );
++
++/** Every owner's live rules that send calls through one route account. */
++export const readRoutePoliciesThrough = (sql: SqlClient.SqlClient, account: string) =>
++  sql`select organization_id as organization, owner_id as "user", definition from hosted_route_policies
++    where definition -> 'route' ->> 'account' = ${account} and (definition ->> 'revoked')::boolean = false
++    order by id for update`.pipe(
++    Effect.flatMap(
++      Schema.decodeUnknownEffect(
++        Schema.Array(
++          Schema.Struct({
++            organization: Schema.String,
++            user: Schema.String,
++            definition: RoutePolicy,
++          }),
++        ),
++      ),
++    ),
++    Effect.mapError(() => new StorageError()),
++  );
++
++/** Writes the row and its history record; callers run it inside their transaction. */
++export const writeRoutePolicy = (
++  sql: SqlClient.SqlClient,
++  owner: RouteOwner,
++  input: {
++    readonly saved: RoutePolicy;
++    readonly created: boolean;
++    readonly action: (typeof RoutePolicyHistory.Type)["action"];
++    readonly cause: RoutePolicyCause;
++  },
++) =>
++  Effect.gen(function* () {
++    const { saved } = input;
++    if (input.created)
++      yield* sql`insert into hosted_route_policies (id, organization_id, owner_id, revision, definition)
++        values (${saved.id}, ${owner.organization}, ${owner.user}, ${saved.revision}, ${JSON.stringify(saved)}::jsonb)`;
++    else
++      yield* sql`update hosted_route_policies set revision = ${saved.revision}, definition = ${JSON.stringify(saved)}::jsonb
++        where id = ${saved.id} and organization_id = ${owner.organization} and owner_id = ${owner.user}`;
++    yield* sql`insert into hosted_route_policy_history (organization_id, owner_id, policy_id, actor, action, cause, snapshot)
++      values (${owner.organization}, ${owner.user}, ${saved.id}, ${saved.actor}, ${input.action}, ${input.cause}, ${JSON.stringify(saved)}::jsonb)`;
++  }).pipe(Effect.mapError(() => new StorageError()));
++
++/**
++ * A change counter that only grows: the newest history record. With no owner it covers every
++ * owner, which is what a pool serving several people polls.
++ */
++export const routePolicyRevision = (sql: SqlClient.SqlClient, owner?: RouteOwner) =>
++  (owner === undefined
++    ? sql`select coalesce(max(sequence), 0)::text as revision from hosted_route_policy_history`
++    : sql`select coalesce(max(sequence), 0)::text as revision from hosted_route_policy_history
++      where organization_id = ${owner.organization} and owner_id = ${owner.user}`
++  ).pipe(
++    Effect.flatMap(
++      Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ revision: Schema.String }))),
++    ),
++    Effect.map((rows) => Number(rows[0]?.revision ?? "0")),
++    Effect.mapError(() => new StorageError()),
++  );
++
++export const routePolicyHistory = (
++  sql: SqlClient.SqlClient,
++  owner: RouteOwner,
++  id: string,
++  after = "0",
++) =>
++  sql`select h.sequence::text as cursor, h.actor, coalesce(u.name, h.actor) as "actorName", h.action, h.cause,
++    h.snapshot, extract(epoch from h.changed_at)::double precision * 1000 as at
++    from hosted_route_policy_history h left join "user" u on u.id = h.actor
++    where h.organization_id = ${owner.organization} and h.owner_id = ${owner.user} and h.policy_id = ${id}
++      and h.sequence > ${after}::bigint order by h.sequence limit 101`.pipe(
++    Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(RoutePolicyHistory))),
++    Effect.map((rows) => ({
++      items: rows.slice(0, 100),
++      ...(rows.length > 100 ? { next: rows[99]!.cursor } : {}),
++    })),
++    Effect.mapError(() => new StorageError()),
++  );
+diff --git a/apps/hosted/server/src/implementation/route-policy-commands.ts b/apps/hosted/server/src/implementation/route-policy-commands.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-policy-commands.ts
+@@ -0,0 +1,271 @@
++import { Clock, Effect, Schema } from "effect";
++import type { SqlClient } from "effect/sql";
++import { StorageError } from "@executor-js/sdk/core";
++import {
++  RoutePolicyConflict,
++  type RouteNotPermitted,
++  type RouteSettings,
++  type RouteUnavailable,
++  type RoutePolicy,
++  type RoutePolicyCause,
++  type RoutePolicyValues,
++  type RouteRef,
++  type RouteResolution,
++  type RouteTarget,
++} from "../contracts/route-policies.ts";
++import type { OrganizationForbidden } from "../contracts/organization.ts";
++import { resolveRoute, type RouteQuery } from "./route-policy-evaluation.ts";
++import {
++  readRoutePolicies,
++  readRoutePoliciesThrough,
++  readRoutePolicy,
++  routePolicyHistory,
++  routePolicyRevision,
++  writeRoutePolicy,
++  type RouteOwner,
++} from "./route-policy-store.ts";
++
++/** Product authority the commands ask before writing; tests and hosts supply their own. */
++export interface RoutePermissions {
++  /** The route's account must be the owner's own: nobody routes through another person's device. */
++  readonly route: (route: RouteRef) => Effect.Effect<void, RouteNotPermitted | StorageError>;
++  /** The owner must be able to use what the rule covers. */
++  readonly target: (
++    target: RouteTarget,
++  ) => Effect.Effect<void, OrganizationForbidden | StorageError>;
++}
++
++/** The route's own settings live on its gateway; rules only say which calls use the route. */
++export interface RouteControl {
++  readonly select: (
++    settings: typeof RouteSettings.Type,
++  ) => Effect.Effect<typeof RouteSettings.Type, RouteNotPermitted | RouteUnavailable>;
++}
++
++const sameRoute = (a: RoutePolicy["route"], b: RouteRef) =>
++  a !== "direct" && a.account === b.account;
++
++/** One owner's rules. Every write locks its row, bumps its revision and records history. */
++export const routePolicyCommands = (
++  sql: SqlClient.SqlClient,
++  owner: RouteOwner,
++  permissions: RoutePermissions,
++  routes: RouteControl,
++) => {
++  const transaction = <A, E>(effect: Effect.Effect<A, E>) =>
++    sql
++      .withTransaction(effect)
++      .pipe(Effect.catchTag("SqlError", () => Effect.fail(new StorageError())));
++
++  const store = (
++    old: RoutePolicy | undefined,
++    values: RoutePolicyValues,
++    cause: RoutePolicyCause,
++    revoked = false,
++  ) =>
++    Effect.gen(function* () {
++      const saved: RoutePolicy = {
++        id: old?.id ?? crypto.randomUUID(),
++        target: values.target,
++        route: values.route,
++        ...(values.workflow === undefined ? {} : { workflow: values.workflow }),
++        origin: values.origin,
++        revision: (old?.revision ?? 0) + 1,
++        revoked,
++        actor: owner.user,
++        updatedAt: yield* Clock.currentTimeMillis,
++      };
++      yield* writeRoutePolicy(sql, owner, {
++        saved,
++        created: old === undefined,
++        action: revoked
++          ? "revoked"
++          : old === undefined
++            ? "created"
++            : old.revoked
++              ? "restored"
++              : "updated",
++        cause,
++      });
++      return saved;
++    });
++
++  const check = (values: RoutePolicyValues) =>
++    Effect.gen(function* () {
++      if (values.route !== "direct") yield* permissions.route(values.route);
++      yield* permissions.target(values.target);
++    });
++
++  const save = (input: RoutePolicyValues & { readonly id?: string; readonly revision?: number }) =>
++    transaction(
++      Effect.gen(function* () {
++        yield* check(input);
++        const old =
++          input.id === undefined ? undefined : yield* readRoutePolicy(sql, owner, input.id, true);
++        if (input.id !== undefined && (old === undefined || old.revision !== input.revision))
++          return yield* new RoutePolicyConflict();
++        return yield* store(old, input, "person");
++      }),
++    );
++
++  const revoke = (id: string, revision: number) =>
++    transaction(
++      Effect.gen(function* () {
++        const old = yield* readRoutePolicy(sql, owner, id, true);
++        if (old === undefined || old.revision !== revision || old.revoked)
++          return yield* new RoutePolicyConflict();
++        return yield* store(old, old, "person", true);
++      }),
++    );
++
++  const defaultRow = (lock: boolean) =>
++    Effect.gen(function* () {
++      const rows = yield* readRoutePolicies(sql, owner);
++      const found = rows.find((rule) => rule.origin === "default");
++      return found === undefined || !lock
++        ? found
++        : yield* readRoutePolicy(sql, owner, found.id, true);
++    });
++
++  /** Sets the route's exit and when-down setting; rules are untouched. */
++  const setRoute = (settings: typeof RouteSettings.Type) =>
++    Effect.gen(function* () {
++      yield* permissions.route({ account: settings.account });
++      return yield* routes.select(settings);
++    });
++
++  /**
++   * Selects the exit first, then upserts the one default rule: everything through this route.
++   * When the gateway refuses the selection nothing is written.
++   */
++  const switchOn = (settings: typeof RouteSettings.Type) =>
++    Effect.gen(function* () {
++      const route = { account: settings.account };
++      const values: RoutePolicyValues = {
++        target: { kind: "everything" },
++        route,
++        origin: "default",
++      };
++      yield* check(values);
++      yield* routes.select(settings);
++      return yield* transaction(
++        Effect.gen(function* () {
++          const old = yield* defaultRow(true);
++          if (old !== undefined && !old.revoked && sameRoute(old.route, route)) return old;
++          return yield* store(old, values, "switched_on");
++        }),
++      );
++    });
++
++  /**
++   * Revokes the default rule when it uses this route, then switches the route off. Another
++   * default, or a route that was not on, is left alone.
++   */
++  const switchOff = (route: RouteRef) =>
++    Effect.gen(function* () {
++      yield* permissions.route(route);
++      const revoked = yield* transaction(
++        Effect.gen(function* () {
++          const old = yield* defaultRow(true);
++          if (old === undefined || old.revoked || !sameRoute(old.route, route)) return null;
++          return yield* store(old, old, "switched_off", true);
++        }),
++      );
++      if (revoked !== null)
++        yield* routes.select({ account: route.account, exitId: null, whenDown: "stop" });
++      return { policy: revoked };
++    });
++
++  const resolve = (query: RouteQuery): Effect.Effect<RouteResolution, StorageError> =>
++    Effect.gen(function* () {
++      const rules = yield* readRoutePolicies(sql, owner);
++      return resolveRoute(rules, query, yield* routePolicyRevision(sql, owner));
++    });
++
++  const list = (account?: string) =>
++    Effect.gen(function* () {
++      const rules = yield* readRoutePolicies(sql, owner);
++      return {
++        policies:
++          account === undefined
++            ? rules
++            : rules.filter((rule) => rule.route !== "direct" && rule.route.account === account),
++        revision: yield* routePolicyRevision(sql, owner),
++      };
++    });
++
++  return {
++    list,
++    resolve,
++    save,
++    revoke,
++    switchOn,
++    switchOff,
++    setRoute,
++    revision: routePolicyRevision(sql, owner),
++    history: (id: string, after?: string) => routePolicyHistory(sql, owner, id, after),
++  };
++};
++
++/**
++ * A removed or disconnected route account leaves no rule pointing at it. Each revocation is
++ * recorded with the account's removal as its cause. Runs inside the caller's transaction.
++ */
++export const revokeRoutePoliciesThrough = (sql: SqlClient.SqlClient, account: string) =>
++  Effect.gen(function* () {
++    const rows = yield* readRoutePoliciesThrough(sql, account);
++    const now = yield* Clock.currentTimeMillis;
++    for (const row of rows) {
++      const saved: RoutePolicy = {
++        ...row.definition,
++        revoked: true,
++        revision: row.definition.revision + 1,
++        updatedAt: now,
++      };
++      yield* writeRoutePolicy(
++        sql,
++        { organization: row.organization, user: row.user },
++        { saved, created: false, action: "revoked", cause: "account_removed" },
++      );
++    }
++    return rows.length;
++  });
++
++const AccountOwner = Schema.Struct({
++  organization: Schema.String,
++  user: Schema.NullOr(Schema.String),
++});
++
++/**
++ * A pool serves credentials many people contributed, so each one is routed only by its
++ * contributor's own rules. An account nobody owns resolves direct.
++ */
++export const resolveRouteForAccount = (
++  sql: SqlClient.SqlClient,
++  query: RouteQuery & { readonly account: string },
++) =>
++  Effect.gen(function* () {
++    const found = yield* sql`select organization_id as organization,
++      case when kind = 'personal' then personal_user_id else creator_id end as "user"
++      from hosted_account_access where account_id = ${query.account}`.pipe(
++      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(AccountOwner))),
++      Effect.mapError(() => new StorageError()),
++    );
++    const row = found[0];
++    if (row === undefined || row.user === null)
++      return {
++        route: "direct" as const,
++        policyId: null,
++        revision: yield* routePolicyRevision(sql),
++        owner: null,
++      };
++    const owner = { organization: row.organization, user: row.user };
++    const rules = yield* readRoutePolicies(sql, owner);
++    return {
++      ...resolveRoute(rules, query, yield* routePolicyRevision(sql)),
++      owner: routeOwnerId(owner),
++    };
++  });
++
++/** The owner as one opaque string, the form I2 and I4 carry. Shaped so a level can be added. */
++export const routeOwnerId = (owner: RouteOwner) => `org/${owner.organization}/user/${owner.user}`;
+diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/hosted/server/src/implementation/route-policies.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-policies.ts
+@@ -0,0 +1,175 @@
++/** Route rules for the signed-in person, with product authority and the route's own gateway. */
++import { AccountAcquisitionHost, AccountId, StorageError } from "@executor-js/sdk/core";
++import { Config, Effect, Option, Redacted, Schema } from "effect";
++import { SqlClient } from "effect/sql";
++import { CurrentPrincipal, CurrentUserId } from "../contracts/auth.ts";
++import { HostedExecutor } from "../contracts/executor.ts";
++import { GroupDatabase } from "../contracts/groups.ts";
++import { OrganizationForbidden } from "../contracts/organization.ts";
++import {
++  RouteNotPermitted,
++  RouteUnavailable,
++  type RouteOffer,
++  type RouteTarget,
++} from "../contracts/route-policies.ts";
++import { browserOnly } from "./access.ts";
++import {
++  accountAccess,
++  applicationAccess,
++  currentResourceAuthority,
++  policyDatabase,
++  type ResourceAuthority,
++} from "./resource-policy.ts";
++import { routeWire, type RouteWire } from "./route-acquisition.ts";
++import { routePolicyCommands, type RouteControl } from "./route-policy-commands.ts";
++
++const routeDriver = "basalt-route";
++
++/** A route account must be the caller's own device account: personal, theirs, and a route. */
++const ownRoute = (actor: ResourceAuthority, account: string) =>
++  Effect.gen(function* () {
++    const id = yield* Schema.decodeUnknownEffect(AccountId)(account).pipe(
++      Effect.mapError(() => new RouteNotPermitted()),
++    );
++    const access = yield* accountAccess(id, actor).pipe(
++      Effect.catchTag("OrganizationForbidden", () => Effect.fail(new RouteNotPermitted())),
++    );
++    if (access.ownership.kind !== "personal" || access.ownership.user !== actor.user)
++      return yield* new RouteNotPermitted();
++    const executor = yield* Effect.flatten(HostedExecutor);
++    const source = yield* executor[AccountAcquisitionHost]
++      .source({ account: id, owner: `organization:${actor.organization}` } as never)
++      .pipe(Effect.catch(() => Effect.succeed(undefined)));
++    if (source?.source.id !== routeDriver || source.hostReference === undefined)
++      return yield* new RouteNotPermitted();
++    return { routeId: Redacted.value(source.hostReference), account: id };
++  });
++
++const canUseTarget = (actor: ResourceAuthority, target: RouteTarget) =>
++  Effect.gen(function* () {
++    if (target.kind === "app") {
++      const app = yield* applicationAccess(target.app, actor);
++      if (!app.canUse && !app.canManage) return yield* new OrganizationForbidden();
++    }
++    if (target.kind === "account") {
++      const account = yield* accountAccess(target.account, actor);
++      if (!account.canUse && !account.canManage) return yield* new OrganizationForbidden();
++    }
++  });
++
++const gatewayWire = Effect.gen(function* () {
++  const key = yield* Config.Redacted("POOL_APP_SIGNING_KEY").pipe(Config.option);
++  const origin = yield* Config.String("BASALT_POOL_ORIGIN").pipe(Config.option);
++  if (Option.isNone(key) || Option.isNone(origin)) return undefined;
++  return routeWire({
++    origin: origin.value,
++    signingKey: key.value,
++    fetch: (input, init) => globalThis.fetch(input, init),
++  });
++}).pipe(Effect.orElseSucceed(() => undefined));
++
++const call = <A>(run: () => Promise<A>) =>
++  Effect.tryPromise({
++    try: run,
++    catch: (error) =>
++      (error as { receipt?: { errorClass?: string } })?.receipt?.errorClass === "home_rejected"
++        ? new RouteNotPermitted()
++        : new RouteUnavailable(),
++  });
++const step = { signal: AbortSignal.timeout(15_000), deadline: Date.now() + 15_000 };
++const fresh = () => ({ signal: AbortSignal.timeout(15_000), deadline: Date.now() + 15_000 });
++
++/** The commands for the caller's own rules, bound to this request's authority and gateway. */
++export const currentRoutePolicies = Effect.gen(function* () {
++  const actor = yield* currentResourceAuthority;
++  const sql = yield* policyDatabase;
++  const executor = yield* Effect.flatten(HostedExecutor);
++  const wire: RouteWire | undefined = yield* gatewayWire;
++  const groups = yield* GroupDatabase;
++  const routed = (account: string) =>
++    ownRoute(actor, account).pipe(
++      Effect.provideService(HostedExecutor, Effect.succeed(executor)),
++      Effect.provideService(GroupDatabase, groups),
++    );
++  const routes: RouteControl = {
++    select: (settings) =>
++      Effect.gen(function* () {
++        const route = yield* routed(settings.account).pipe(
++          Effect.catchTag("StorageError", () => Effect.fail(new RouteUnavailable())),
++        );
++        if (wire === undefined) return yield* new RouteUnavailable();
++        const reply = yield* call(() =>
++          wire(
++            "select",
++            {
++              routeId: route.routeId,
++              organization: actor.organization,
++              account: route.account,
++              exitId: settings.exitId,
++              whenDown: settings.whenDown,
++            },
++            fresh(),
++          ),
++        );
++        return {
++          account: settings.account,
++          exitId: settings.exitId,
++          whenDown: reply.reading.whenDown,
++        };
++      }),
++  };
++  const commands = routePolicyCommands(
++    sql,
++    { organization: actor.organization, user: actor.user },
++    {
++      route: (route) => routed(route.account).pipe(Effect.asVoid),
++      target: (target) =>
++        canUseTarget(actor, target).pipe(Effect.provideService(GroupDatabase, groups)),
++    },
++    routes,
++  );
++  /** The caller's route accounts, each with its exits and current settings, for the pickers. */
++  const offered = Effect.gen(function* () {
++    const rows = yield* sql<{
++      account: string;
++      label: string | null;
++    }>`select a.id as account, a.label
++      from executor_account_acquisitions r join executor_accounts a on a.id = r.account
++      join hosted_account_access p on p.account_id = a.id
++      where r.driver = ${routeDriver} and r.removal is null and a.owner = ${`organization:${actor.organization}`}
++        and p.organization_id = ${actor.organization} and p.kind = 'personal' and p.personal_user_id = ${actor.user}
++      order by a.id`.pipe(Effect.mapError(() => new StorageError()));
++    if (wire === undefined) return { routes: [] as RouteOffer[] };
++    const routes = yield* Effect.forEach(rows, (row) =>
++      Effect.gen(function* () {
++        const route = yield* routed(row.account);
++        const reply = yield* call(() =>
++          wire(
++            "exits",
++            { routeId: route.routeId, organization: actor.organization, account: route.account },
++            fresh(),
++          ),
++        );
++        return {
++          account: route.account,
++          label: row.label ?? "Tailnet device",
++          exitId: reply.selected.exitId,
++          whenDown: reply.selected.whenDown,
++          exits: reply.exits,
++        } satisfies RouteOffer;
++      }).pipe(Effect.option),
++    );
++    return { routes: routes.flatMap((route) => (Option.isSome(route) ? [route.value] : [])) };
++  });
++  return { ...commands, offered };
++});
++
++/** Writes come from the person themselves in a browser session, as tool-policy writes do. */
++export const personalWrite = Effect.gen(function* () {
++  yield* browserOnly;
++  const principal = yield* CurrentPrincipal;
++  if (principal.userId !== (yield* CurrentUserId)) return yield* new OrganizationForbidden();
++});
++
++export { step as routeStepDeadline };
++export type { SqlClient };
+diff --git a/apps/hosted/server/src/implementation/route-policy-handlers.ts b/apps/hosted/server/src/implementation/route-policy-handlers.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-policy-handlers.ts
+@@ -0,0 +1,32 @@
++import { Effect } from "effect";
++import { HttpApiBuilder } from "effect/http-api";
++import { HostedApi } from "../contracts/api.ts";
++import { currentRoutePolicies, personalWrite } from "./route-policies.ts";
++
++const rules = currentRoutePolicies;
++const writing = <A, E, R>(
++  run: (commands: Effect.Success<typeof rules>) => Effect.Effect<A, E, R>,
++) => personalWrite.pipe(Effect.andThen(rules), Effect.flatMap(run));
++
++export const hostedRoutePolicyHandlers = HttpApiBuilder.group(
++  HostedApi,
++  "routePolicies",
++  (handlers) =>
++    handlers
++      .handle("list", ({ query }) => Effect.flatMap(rules, (r) => r.list(query.account)))
++      .handle("offered", () => Effect.flatMap(rules, (r) => r.offered))
++      .handle("resolve", ({ query }) => Effect.flatMap(rules, (r) => r.resolve(query)))
++      .handle("create", ({ payload }) => writing((r) => r.save(payload)))
++      .handle("update", ({ params, payload }) =>
++        writing((r) => r.save({ ...payload, id: params.policy })),
++      )
++      .handle("revoke", ({ params, query }) =>
++        writing((r) => r.revoke(params.policy, query.revision)),
++      )
++      .handle("history", ({ params, query }) =>
++        Effect.flatMap(rules, (r) => r.history(params.policy, query.after)),
++      )
++      .handle("switchOn", ({ payload }) => writing((r) => r.switchOn(payload)))
++      .handle("switchOff", ({ payload }) => writing((r) => r.switchOff(payload)))
++      .handle("setRoute", ({ payload }) => writing((r) => r.setRoute(payload))),
++);
+diff --git a/apps/hosted/server/src/implementation/route-resolutions.ts b/apps/hosted/server/src/implementation/route-resolutions.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-resolutions.ts
+@@ -0,0 +1,178 @@
++/**
++ * The pool asks which route each of its credentials uses. References are stored encrypted, so they
++ * only map to accounts inside one pool's cached membership read; resolution is scoped to a pool.
++ */
++import { AccountAcquisitionHost, AppId, StorageError } from "@executor-js/sdk/core";
++import { Clock, Config, Effect, Option, Redacted, Schema } from "effect";
++import { HttpServerRequest, HttpServerResponse } from "effect/http";
++import { SqlClient } from "effect/sql";
++import { HostedExecutor } from "../contracts/executor.ts";
++import { policyDatabase } from "./resource-policy.ts";
++import { nativePoolMembership } from "./pool-membership.ts";
++import { openEnvelope } from "./pool-token.ts";
++import { resolveRouteForAccount } from "./route-policy-commands.ts";
++import { routePolicyRevision } from "./route-policy-store.ts";
++
++export const routeResolutionPath = "/pool/v1/route-resolutions";
++export const routeResolutionPrefix = "sbrr1";
++const maxReferences = 2000;
++const maxLifetime = 30_000;
++
++const Request = Schema.Struct({
++  action: Schema.Literal("resolve"),
++  at: Schema.Finite,
++  expiresAt: Schema.Finite,
++  organization: Schema.NonEmptyString,
++  // Any pool is answered: one this organization does not have resolves every reference direct.
++  pool: Schema.NonEmptyString,
++  references: Schema.Array(Schema.NonEmptyString),
++});
++export type RouteResolutionRequest = typeof Request.Type;
++export interface RouteResolutionEntry {
++  readonly routeId: string | null;
++  readonly owner: string | null;
++}
++export interface RouteResolutionReply {
++  readonly revision: number;
++  readonly resolutions: Readonly<Record<string, RouteResolutionEntry>>;
++}
++
++/** What resolving needs from the host: the pool's references and each route account's route id. */
++export interface RouteResolutionPorts {
++  /** Reference to account for one pool; a pool the organization does not have maps nothing. */
++  readonly accounts: (
++    organization: string,
++    pool: string,
++  ) => Effect.Effect<ReadonlyMap<string, string>, StorageError>;
++  readonly routeId: (
++    organization: string,
++    account: string,
++  ) => Effect.Effect<string | null, StorageError>;
++}
++
++const unknown: RouteResolutionEntry = { routeId: null, owner: null };
++
++/** Every requested reference is answered, in request order; anything unknown is direct, unowned. */
++export const resolvePoolRoutes = (
++  sql: SqlClient.SqlClient,
++  ports: RouteResolutionPorts,
++  request: Pick<RouteResolutionRequest, "organization" | "pool" | "references">,
++): Effect.Effect<RouteResolutionReply, StorageError> =>
++  Effect.gen(function* () {
++    const revision = yield* routePolicyRevision(sql);
++    const resolutions: Record<string, RouteResolutionEntry> = {};
++    if (request.references.length === 0) return { revision, resolutions };
++    const accounts = yield* ports.accounts(request.organization, request.pool);
++    for (const reference of request.references) {
++      if (reference in resolutions) continue;
++      const account = accounts.get(reference);
++      if (account === undefined) {
++        resolutions[reference] = unknown;
++        continue;
++      }
++      const resolved = yield* resolveRouteForAccount(sql, { account, app: request.pool });
++      resolutions[reference] = {
++        routeId:
++          resolved.route === "direct"
++            ? null
++            : yield* ports.routeId(request.organization, resolved.route.account),
++        owner: resolved.owner,
++      };
++    }
++    return { revision, resolutions };
++  });
++
++export type RouteResolutionAnswer =
++  | { readonly status: 200; readonly body: RouteResolutionReply }
++  | { readonly status: 400 | 401 };
++
++/**
++ * The signed request's answer: 401 for a bad signature or an envelope outside its 30 s window,
++ * 400 for malformed claims or more than 2000 references. This path never answers 404.
++ */
++export const answerRouteResolutions = <E>(input: {
++  readonly envelope: unknown;
++  readonly now: number;
++  readonly key: string;
++  readonly previousKey?: string | undefined;
++  readonly resolve: (request: RouteResolutionRequest) => Effect.Effect<RouteResolutionReply, E>;
++}): Effect.Effect<RouteResolutionAnswer, E> =>
++  Effect.gen(function* () {
++    if (typeof input.envelope !== "string" || input.envelope.length === 0) return { status: 400 };
++    const envelope = input.envelope;
++    const raw = yield* Effect.promise(() =>
++      openEnvelope(input.key, routeResolutionPrefix, envelope, input.previousKey).catch(
++        () => undefined,
++      ),
++    );
++    if (raw === undefined) return { status: 401 };
++    const decoded = Schema.decodeUnknownOption(Request)(raw);
++    if (Option.isNone(decoded)) return { status: 400 };
++    const value = decoded.value;
++    if (
++      value.at > input.now ||
++      value.expiresAt <= input.now ||
++      value.expiresAt - value.at > maxLifetime
++    )
++      return { status: 401 };
++    if (value.references.length > maxReferences) return { status: 400 };
++    return { status: 200, body: yield* input.resolve(value) };
++  });
++
++const refuse = (status: 400 | 401 | 503) =>
++  HttpServerResponse.empty({ status, headers: { "cache-control": "no-store" } });
++
++/** The host's ports: the cached membership read and the route registration's host reference. */
++export const readPoolRouteResolutions = Effect.gen(function* () {
++  const key = yield* Config.Redacted("POOL_APP_SIGNING_KEY").pipe(Config.option);
++  if (Option.isNone(key)) return refuse(503);
++  const previous = yield* Config.Redacted("POOL_APP_SIGNING_KEY_PREVIOUS").pipe(Config.option);
++  const body = yield* HttpServerRequest.schemaBodyJson(
++    Schema.Struct({ envelope: Schema.Unknown }),
++  ).pipe(Effect.option);
++  if (Option.isNone(body)) return refuse(400);
++  const sql = yield* policyDatabase;
++  const executor = yield* Effect.flatten(HostedExecutor);
++  const members = (organization: string, pool: AppId) =>
++    nativePoolMembership(organization, pool, executor).pipe(
++      Effect.provideService(SqlClient.SqlClient, sql),
++      Effect.map(
++        (membership) =>
++          new Map(
++            membership.accounts.flatMap((row) =>
++              row.homeReference === null ? [] : [[row.homeReference, row.account] as const],
++            ),
++          ),
++      ),
++    );
++  const ports: RouteResolutionPorts = {
++    accounts: (organization, pool) =>
++      Option.match(Schema.decodeUnknownOption(AppId)(pool), {
++        onNone: () => Effect.succeed(new Map<string, string>()),
++        onSome: (app) => members(organization, app),
++      }),
++    // The route account's ref is its route id, readable only by trusted host code.
++    routeId: (organization, account) =>
++      executor[AccountAcquisitionHost]
++        .source({ account, owner: `organization:${organization}` } as never)
++        .pipe(
++          Effect.map((source) =>
++            source !== undefined &&
++            source.source.id === "basalt-route" &&
++            source.hostReference !== undefined
++              ? Redacted.value(source.hostReference)
++              : null,
++          ),
++          Effect.catch(() => Effect.succeed(null)),
++        ),
++  };
++  const answer = yield* answerRouteResolutions({
++    envelope: body.value.envelope,
++    now: yield* Clock.currentTimeMillis,
++    key: Redacted.value(key.value),
++    previousKey: Option.isSome(previous) ? Redacted.value(previous.value) : undefined,
++    resolve: (request) => resolvePoolRoutes(sql, ports, request),
++  });
++  if (answer.status !== 200) return refuse(answer.status);
++  return yield* HttpServerResponse.json(answer.body, { headers: { "cache-control": "no-store" } });
++}).pipe(Effect.catch(() => Effect.succeed(refuse(503))));
+diff --git a/apps/hosted/server/src/contracts/api.ts b/apps/hosted/server/src/contracts/api.ts
+--- a/apps/hosted/server/src/contracts/api.ts
++++ b/apps/hosted/server/src/contracts/api.ts
+@@ -1,6 +1,7 @@
+ import { HostedToolAvailability } from "./tool-availability.ts";
+ export { ToolAvailability, ToolAvailabilityChange } from "./tool-availability.ts";
+ import { HostedToolPolicies } from "./tool-policies.ts";
++import { HostedRoutePolicies } from "./route-policies.ts";
+ import { HostedAppConnections } from "./app-connections.ts";
+ import { HostedModels } from "./models.ts";
+ import { hostCookieName } from "./browser.ts";
+@@ -197,6 +198,7 @@
+     HostedModels,
+     HostedAppConnections,
+     HostedToolPolicies,
++    HostedRoutePolicies,
+     HostedToolAvailability,
+     HostedOAuthClients,
+     HostedAppData,
+diff --git a/apps/hosted/server/src/implementation/api.ts b/apps/hosted/server/src/implementation/api.ts
+--- a/apps/hosted/server/src/implementation/api.ts
++++ b/apps/hosted/server/src/implementation/api.ts
+@@ -1,5 +1,6 @@
+ import { hostedToolAvailabilityHandlers } from "./tool-availability-handlers.ts";
+ import { hostedToolPolicyHandlers } from "./tool-policy-handlers.ts";
++import { hostedRoutePolicyHandlers } from "./route-policy-handlers.ts";
+ import { hostedAppConnectionHandlers } from "./app-connections.ts";
+ import { hostedAccountResetHandlers } from "./account-resets.ts";
+ import { hostedWorkflowInputHandlers } from "./workflow-inputs.ts";
+@@ -97,6 +98,7 @@
+   hostedModelHandlers,
+   hostedAppConnectionHandlers,
+   hostedToolPolicyHandlers,
++  hostedRoutePolicyHandlers,
+   hostedToolAvailabilityHandlers,
+   hostedOAuthClientHandlers,
+   hostedWebhookSetupHandlers,
+diff --git a/apps/hosted/server/src/implementation/migrations.ts b/apps/hosted/server/src/implementation/migrations.ts
+--- a/apps/hosted/server/src/implementation/migrations.ts
++++ b/apps/hosted/server/src/implementation/migrations.ts
+@@ -1,5 +1,6 @@
+ import { migrateToolAvailability } from "./tool-availability-store.ts";
+ import { migrateToolPolicies } from "./tool-policy-schema.ts";
++import { migrateRoutePolicies } from "./route-policy-store.ts";
+ /** Schema ownership is separate even though auth and product share one Postgres database. */
+ import type { BetterAuthOptions } from "better-auth";
+ import { getMigrations } from "better-auth/db/migration";
+@@ -183,6 +184,8 @@
+   "20_account_changes": migrateAccountChanges,
+   "21_change_journal_prepare": prepareChangeJournal,
+   "23_account_traffic_changes": migrateAccountTrafficChanges,
++  // Provisional id until the coordinator assigns one above the upstream sync's steps.
++  "25_route_policies": migrateRoutePolicies,
+ });
+ 
+ /** Activation is deliberately absent from startup migrations; the operator owns the reader cutover. */
+diff --git a/apps/hosted/server/src/implementation/resource-lifecycle.ts b/apps/hosted/server/src/implementation/resource-lifecycle.ts
+--- a/apps/hosted/server/src/implementation/resource-lifecycle.ts
++++ b/apps/hosted/server/src/implementation/resource-lifecycle.ts
+@@ -18,6 +18,7 @@
+ import { checkConnection } from "./connection-policy.ts";
+ import { isContributed, checkContributedAccountRemoval } from "./contributed-account-policy.ts";
+ import { lockAccountRemoval } from "./account-removal-lock.ts";
++import { revokeRoutePoliciesThrough } from "./route-policy-commands.ts";
+ import { AccountForRequirement, requireRequirementProvider } from "./requirement-account-guard.ts";
+ /** Product metadata commits with SDK resources using the same SQL transaction context. */
+ import { AccessLifecycle } from "../contracts/access-lifecycle.ts";
+@@ -859,6 +860,8 @@
+               Effect.void
+             ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+           yield* sql`delete from hosted_app_account_links where account = ${account.id}`;
++          // A removed route account leaves no rule sending calls through it.
++          yield* revokeRoutePoliciesThrough(sql, account.id);
+         }).pipe(Effect.catchTag("SqlError", () => new StorageError())),
+       appRemoving: (app) =>
+         Effect.gen(function* () {
+diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
+--- a/apps/hosted/server/package.json
++++ b/apps/hosted/server/package.json
+@@ -64,6 +64,8 @@
+     "./pool-models": "./src/implementation/pool-models.ts",
+     "./tool-policies": "./src/contracts/tool-policies.ts",
+     "./tool-policy-schema": "./src/implementation/tool-policy-schema.ts",
++    "./route-policy-store": "./src/implementation/route-policy-store.ts",
++    "./route-resolutions": "./src/implementation/route-resolutions.ts",
+     "./route-acquisition": "./src/implementation/route-acquisition.ts",
+     "./pool-removal-intent": "./src/implementation/pool-removal-intent.ts"
+   },
+diff --git a/apps/hosted/cloud/src/implementation/migrations.ts b/apps/hosted/cloud/src/implementation/migrations.ts
+--- a/apps/hosted/cloud/src/implementation/migrations.ts
++++ b/apps/hosted/cloud/src/implementation/migrations.ts
+@@ -1,4 +1,5 @@
+ import { migrateToolPolicies } from "@executor-js/hosted-server/tool-policy-schema";
++import { migrateRoutePolicies } from "@executor-js/hosted-server/route-policy-store";
+ import { makeRegistryStorage } from "@executor-js/app-registry";
+ import { migrateSourceWriteFrontiers } from "./source-write-frontiers.ts";
+ import { organizationPublishers } from "./publishers.ts";
+@@ -221,6 +222,8 @@
+         "8_production_ops_receipts": migrateProductionOps,
+         "9_production_ops_database_identity": migrateProductionOpsDatabaseIdentity,
+         "10_tool_policies": migrateToolPolicies,
++        // Provisional id until the coordinator assigns one above the upstream sync's steps.
++        "20_route_policies": migrateRoutePolicies,
+       });
+     });
+     yield* Effect.gen(function* () {
+diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
+--- a/apps/hosted/cloud/src/main.ts
++++ b/apps/hosted/cloud/src/main.ts
+@@ -75,6 +75,10 @@
+   poolMembershipReadPath,
+   readNativePoolMembership,
+ } from "@executor-js/hosted-server/pool-membership";
++import {
++  readPoolRouteResolutions,
++  routeResolutionPath,
++} from "@executor-js/hosted-server/route-resolutions";
+ import {
+   poolOrganizationReadPath,
+   readPoolOrganization,
+@@ -732,6 +736,9 @@
+       HttpRouter.add("POST", poolMembershipReadPath, readNativePoolMembership).pipe(
+         HttpRouter.provideRequest(executor),
+       ),
++      HttpRouter.add("POST", routeResolutionPath, readPoolRouteResolutions).pipe(
++        HttpRouter.provideRequest(executor),
++      ),
+       HttpRouter.add("POST", poolOrganizationReadPath, readPoolOrganization).pipe(
+         HttpRouter.provideRequest(executor),
+       ),

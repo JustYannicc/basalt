@@ -30,7 +30,7 @@ import { canvaSource } from "./canva.ts";
 import { exaSource } from "./exa.ts";
 import { githubSource } from "./github.ts";
 import { plaidSource, withPlaidAccess } from "./plaid.ts";
-import { withTailscaleGuidance } from "./tailscale.ts";
+import { tailscaleSource, withTailscaleGuidance } from "./tailscale.ts";
 import cloudflareSource from "./cloudflare.json" with { type: "json" };
 import { obsidian } from "./obsidian/index.ts";
 
@@ -60,6 +60,7 @@ export const carriedSources: Readonly<Record<string, { package: string }>> = {
   spotify: spotifySource,
   exa: exaSource,
   github: githubSource,
+  tailscale: tailscaleSource,
 };
 const reviewedOAuth = oauthReviews(oauthReviewData);
 const headers = {
