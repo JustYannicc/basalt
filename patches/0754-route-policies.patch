@@ -1520,9 +1520,11 @@ diff --git a/apps/hosted/server/src/implementation/resource-lifecycle.ts b/apps/
 diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
 --- a/apps/hosted/server/package.json
 +++ b/apps/hosted/server/package.json
-@@ -64,6 +64,9 @@
+@@ -63,7 +63,11 @@
+     "./hosted-routes/contracts": "./src/contracts/hosted-routes.ts",
      "./pool-models": "./src/implementation/pool-models.ts",
      "./tool-policies": "./src/contracts/tool-policies.ts",
++    "./route-policies": "./src/contracts/route-policies.ts",
      "./tool-policy-schema": "./src/implementation/tool-policy-schema.ts",
 +    "./route-policy-store": "./src/implementation/route-policy-store.ts",
 +    "./route-resolutions": "./src/implementation/route-resolutions.ts",
