@@ -1311,7 +1311,7 @@ diff --git a/apps/hosted/server/src/implementation/route-mirror-hints.ts b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-mirror-hints.ts
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,143 @@
 +/**
 + * What the pool learns about a credential's route when the tools service mirrors it, before any
 + * pool claims it. A wrong "has rules" would hold a person who never turned routing on, so it is
@@ -1354,8 +1354,19 @@ new file mode 100644
 +  sql: SqlClient.SqlClient,
 +  account: string,
 +  routeId: (organization: string, account: string) => Effect.Effect<string | null, StorageError>,
-+): Effect.Effect<RouteMirrorHints, StorageError> =>
++): Effect.Effect<RouteMirrorHints | undefined, StorageError> =>
 +  Effect.gen(function* () {
++    // Before its migration has run there are no route tables, so no rule can exist: send no
++    // fields, as main does. Only this case is spared; any other database error still fails.
++    const tables = yield* sql<{ present: boolean }>`select
++        to_regclass('hosted_route_policies') is not null as present`.pipe(
++      Effect.mapError(() => new StorageError()),
++    );
++    if (tables[0]?.present !== true) {
++      // One reason code, so a stuck migration is visible without naming anyone.
++      yield* Effect.logWarning("route_tables_missing");
++      return undefined;
++    }
 +    const found = yield* sql`select p.organization_id as organization,
 +        case when p.kind = 'personal' then p.personal_user_id else p.creator_id end as "user",
 +        coalesce((select jsonb_agg(entry.value ->> 'app') from organization o
@@ -1423,7 +1434,7 @@ new file mode 100644
 + */
 +export const withRouteMirrorHints = (
 +  options: AccountAcquisitionOptions,
-+  hints: (account: string) => Effect.Effect<RouteMirrorHints, StorageError>,
++  hints: (account: string) => Effect.Effect<RouteMirrorHints | undefined, StorageError>,
 +  key: symbol,
 +): AccountAcquisitionOptions => ({
 +  ...options,
@@ -1436,7 +1447,9 @@ new file mode 100644
 +        ...registration.driver,
 +        mirror: (context: AccountAcquisitionMirrorContext) =>
 +          hints(context.binding.account).pipe(
-+            Effect.flatMap((found) => mirror(Object.assign(context, { [key]: found }))),
++            Effect.flatMap((found) =>
++              mirror(found === undefined ? context : Object.assign(context, { [key]: found })),
++            ),
 +          ),
 +      },
 +    };

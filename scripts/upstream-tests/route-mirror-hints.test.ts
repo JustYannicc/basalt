@@ -5,7 +5,10 @@ import { Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { pgliteLayer } from "../../.upstream/packages/fumadb-effect/src/pglite.ts";
 import type { AccountId, AppId } from "../../.upstream/packages/sdk/src/core.ts";
-import { routeMirrorHints } from "../../.upstream/apps/hosted/server/src/implementation/route-mirror-hints.ts";
+import {
+  routeMirrorHints,
+  withRouteMirrorHints,
+} from "../../.upstream/apps/hosted/server/src/implementation/route-mirror-hints.ts";
 import { routePolicyCommands } from "../../.upstream/apps/hosted/server/src/implementation/route-policy-commands.ts";
 import { migrateRoutePolicies } from "../../.upstream/apps/hosted/server/src/implementation/route-policy-store.ts";
 import {
@@ -239,3 +242,85 @@ test("fixture: host without the fields", () => {
   assert.deepEqual(item?.fields, {});
   // The mirror test above shows a context without hints sends neither field.
 });
+
+test("hints with the route tables missing send no fields and the mirror succeeds", async () => {
+  const sent: Record<string, unknown>[] = [];
+  const key = "ab".repeat(32);
+  const found = await Effect.runPromise(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // No route migration: only the tables the mirror already depended on.
+      yield* sql`create table hosted_account_access (account_id text primary key,
+        organization_id text not null, creator_id text, kind text not null, personal_user_id text)`;
+      return yield* routeMirrorHints(sql, credential, routeId);
+    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<unknown, unknown>,
+  );
+  assert.equal(found, undefined);
+  const { mirror } = homeAccountKeyMirror({
+    origin: "https://pool.example.invalid",
+    signingKey: Redacted.make(key),
+    credential: { type: "typesafe" },
+    fields: { token: "token" },
+  });
+  const options = withRouteMirrorHints(
+    {
+      registrations: [
+        {
+          provider: "provider",
+          method: "token",
+          current: true,
+          driver: {
+            id: "basalt-home",
+            revision: "key-mirror-v1",
+            start: () => Effect.die("unused"),
+            status: () => Effect.die("unused"),
+            cancel: () => Effect.void,
+            remove: () => Effect.void,
+            mirror: (context: never) => Effect.promise(() => mirror(context)),
+          },
+          fetch: globalThis.fetch,
+        },
+      ],
+    } as never,
+    () => Effect.succeed(undefined),
+    routeMirrorHintsKey,
+  );
+  const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const { envelope } = JSON.parse(String(init?.body)) as { envelope: string };
+    sent.push((await openEnvelope(key, "sbam1", envelope)) as Record<string, unknown>);
+    return new Response(null, { status: 204 });
+  }) as typeof globalThis.fetch;
+  await Effect.runPromise(
+    options.registrations[0]!.driver.mirror!({
+      binding: { account: credential },
+      reference: Redacted.make("ref-1"),
+      fields: Redacted.make({ token: "secret-value" }),
+      deadline: Date.now() + 10_000,
+      signal: new AbortController().signal,
+      fetch,
+    } as never) as Effect.Effect<void, unknown>,
+  );
+  assert.equal(sent.length, 1);
+  assert.equal("hasRules" in sent[0]!, false);
+  assert.equal("route" in sent[0]!, false);
+});
+
+test("any other database error still fails the mirror, never sends it without hints", async () => {
+  const failed = await Effect.runPromise(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // The route tables exist but the contributor's table does not: a real storage failure.
+      yield* migrateRoutePoliciesWithoutOrganization(sql);
+      return yield* Effect.flip(routeMirrorHints(sql, credential, routeId));
+    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<{ _tag: string }, unknown>,
+  );
+  assert.equal(failed._tag, "StorageError");
+});
+
+/** The route tables alone, without the foreign keys' parent tables the migration expects. */
+const migrateRoutePoliciesWithoutOrganization = (sql: SqlClient.SqlClient) =>
+  Effect.gen(function* () {
+    yield* sql`create table organization (id text primary key, metadata text)`;
+    yield* sql`create table "user" (id text primary key, name text)`;
+    yield* migrateRoutePolicies;
+  });
