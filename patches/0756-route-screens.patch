@@ -2,7 +2,7 @@ diff --git a/apps/hosted/web/src/contracts/route-policies.ts b/apps/hosted/web/s
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/contracts/route-policies.ts
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,234 @@
 +import { hydrated } from "@executor-js/ui/contracts/http";
 +import { revalidated } from "@executor-js/ui/contracts/refresh";
 +import { acknowledge, acknowledgedQuery } from "@executor-js/ui/contracts/mutations";
@@ -173,10 +173,13 @@ new file mode 100644
 +  ),
 +);
 +
++/** The App tab answer for an app whose own screen decides it. */
++export const noRouteTabAtom = Atom.make<AppScreenTab>("absent");
++
 +/**
 + * Whether an app gets the host's route screen as its App tab: one of the caller's accounts linked
-+ * to it is a route. Routes are signed in interactively, so only apps with such an account ask for
-+ * the routes, and other app pages never reach a gateway.
++ * to it is a route. It is asked only for an app with no screen of its own and an interactively
++ * signed-in account, the kind a route is; the routes read is shared by every page that needs it.
 + */
 +export const routeTabAtom = Atom.family((organization: OrganizationReference) =>
 +  Atom.family((app: AppId) =>
@@ -238,7 +241,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,231 @@
 +import type { ReactNode } from "react";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Button } from "@executor-js/ui/components/button";
@@ -414,7 +417,7 @@ new file mode 100644
 +    );
 +  return (
 +    <div
-+      role="status"
++      role="group"
 +      aria-label="Route reading"
 +      className={cn("flex items-center gap-3 rounded-lg border px-4 py-3", toneBox[tone])}
 +    >
@@ -430,17 +433,12 @@ new file mode 100644
 +  );
 +}
 +
-+/**
-+ * The compact line for the things a rule applies to. `long` is the account row's wording,
-+ * which names models and tools; elsewhere the line is as short as its state allows.
-+ */
++/** The compact line on an account a rule routes: how its calls leave right now. */
 +export function RouteLine({
 +  route,
-+  long = false,
 +  className,
 +}: {
 +  readonly route: RouteOffer;
-+  readonly long?: boolean;
 +  readonly className?: string;
 +}) {
 +  const { reading } = route;
@@ -449,7 +447,7 @@ new file mode 100644
 +  const exit = exitName(route);
 +  const [lead, rest]: readonly [ReactNode, ReactNode?] =
 +    condition === "active"
-+      ? [long ? `Models and tools via ${exit} · Active` : `Via ${exit}`]
++      ? [`Models and tools via ${exit} · Active`]
 +      : condition === "paused"
 +        ? [
 +            "Route down — paused",
@@ -544,10 +542,10 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-section.tsx
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,420 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
-+import { Link } from "@tanstack/react-router";
++import { Link, useNavigate } from "@tanstack/react-router";
 +import { Exit } from "effect";
 +import type { AppId } from "@executor-js/sdk";
 +import type { ResourceDirectory } from "@executor-js/hosted-server/resource-access";
@@ -641,6 +639,7 @@ new file mode 100644
 +  readonly directory: Directory;
 +}) {
 +  const { slug: organizationSlug } = useOrganizationRoute();
++  const navigate = useNavigate();
 +  const mine = appRoutes(directory, app, routes);
 +  // The rule a switch-on just wrote, per route: its reading then shows under the switch instead.
 +  const [added, setAdded] = useState<Readonly<Record<string, RoutePolicy>>>({});
@@ -669,9 +668,13 @@ new file mode 100644
 +                onTurnOn={() =>
 +                  document.getElementById(routeSectionId(route))?.scrollIntoView({ block: "start" })
 +                }
-+                onSignIn={() => {
-+                  window.location.assign(`/org/${organizationSlug}/apps/${app}?view=accounts`);
-+                }}
++                onSignIn={() =>
++                  void navigate({
++                    to: "/org/$organizationSlug/apps/$appId",
++                    params: { organizationSlug, appId: app },
++                    search: { view: "accounts" },
++                  })
++                }
 +              />
 +            ))}
 +          </section>
@@ -848,8 +851,11 @@ new file mode 100644
 +              aria-label={`Send everything through ${exit.name}`}
 +              onCheckedChange={async (checked) => {
 +                if (!checked) {
-+                  onAdded(undefined);
-+                  await run(() => switchOff({ account: route.account }));
++                  const off = await run(() => switchOff({ account: route.account }));
++                  if (Exit.isSuccess(off)) {
++                    onAdded(undefined);
++                    setPicked(exit.id);
++                  }
 +                  return;
 +                }
 +                const result = await run(() =>
@@ -862,6 +868,7 @@ new file mode 100644
 +          {on && (
 +            <WhenDownChoice
 +              exit={exit.name}
++              group={route.account}
 +              value={route.whenDown}
 +              disabled={pending}
 +              onChange={choose}
@@ -897,11 +904,14 @@ new file mode 100644
 +
 +function WhenDownChoice({
 +  exit,
++  group,
 +  value,
 +  disabled,
 +  onChange,
 +}: {
 +  readonly exit: string;
++  /** The route's account, so two routes through same-named exits keep separate choices. */
++  readonly group: string;
 +  readonly value: RouteWhenDown;
 +  readonly disabled: boolean;
 +  readonly onChange: (value: RouteWhenDown) => void;
@@ -934,7 +944,7 @@ new file mode 100644
 +          >
 +            <input
 +              type="radio"
-+              name={`when-down-${exit}`}
++              name={`when-down-${group}`}
 +              className="mt-1 accent-foreground"
 +              checked={value === option.value}
 +              disabled={disabled}
@@ -1010,12 +1020,12 @@ new file mode 100644
 +      </p>
 +    );
 +  return (
-+    <ul role="radiogroup" aria-label={label} className="divide-y rounded-lg border">
++    <div role="radiogroup" aria-label={label} className="divide-y rounded-lg border">
 +      {exits.map((exit) => {
 +        const checked = exit.id === selected;
 +        const blocked = !exit.online;
 +        return (
-+          <li key={exit.id}>
++          <div key={exit.id}>
 +            <label
 +              className={cn(
 +                "flex cursor-pointer items-center gap-3 px-4 py-3",
@@ -1039,17 +1049,17 @@ new file mode 100644
 +              </span>
 +              <RouteDot tone={exit.online ? "good" : exit.id === current ? "bad" : "off"} />
 +            </label>
-+          </li>
++          </div>
 +        );
 +      })}
-+    </ul>
++    </div>
 +  );
 +}
 diff --git a/apps/hosted/web/src/implementation/pages/route-rules.tsx b/apps/hosted/web/src/implementation/pages/route-rules.tsx
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-rules.tsx
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,189 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import type { RouteOffer, RoutePolicy } from "@executor-js/hosted-server/route-policies";
@@ -1058,7 +1068,11 @@ new file mode 100644
 +import { Button } from "@executor-js/ui/components/button";
 +import { LocalTime } from "@executor-js/ui/components/local-time";
 +import { useOrganizationRoute } from "../components/organization.tsx";
-+import { revokeRoutePolicyAtom, routePolicyHistoryAtom } from "../../contracts/route-policies.ts";
++import {
++  revokeRoutePolicyAtom,
++  routePolicyHistoryAtom,
++  switchRouteOffAtom,
++} from "../../contracts/route-policies.ts";
 +import { PolicyRuleRow } from "./tool-policies.tsx";
 +import { PolicyHistory } from "./tool-policy-history.tsx";
 +import { RouteRuleEditor } from "./route-rule-editor.tsx";
@@ -1106,6 +1120,7 @@ new file mode 100644
 +}) {
 +  const { organization } = useOrganizationRoute();
 +  const revoke = useAtomSet(revokeRoutePolicyAtom(organization), { mode: "promiseExit" });
++  const switchOff = useAtomSet(switchRouteOffAtom(organization), { mode: "promiseExit" });
 +  const [editing, setEditing] = useState<RoutePolicy | "new">();
 +  const [showRevoked, setShowRevoked] = useState(false);
 +  const focused = useFocusedRule();
@@ -1177,7 +1192,12 @@ new file mode 100644
 +              revoked={rule.revoked}
 +              editing={editing === "new" || (editing !== undefined && editing.id === rule.id)}
 +              onEdit={() => setEditing(rule)}
-+              onRevoke={() => revoke({ id: rule.id, revision: rule.revision })}
++              onRevoke={() =>
++                // The default rule is the switch: revoking it switches the route off in order.
++                rule.origin === "default" && rule.route !== "direct"
++                  ? switchOff({ account: rule.route.account })
++                  : revoke({ id: rule.id, revision: rule.revision })
++              }
 +              history={
 +                <PolicyHistory
 +                  page={(after) =>
@@ -1233,7 +1253,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,256 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Exit } from "effect";
@@ -1338,6 +1358,9 @@ new file mode 100644
 +            return setError("Enter the workflow's exact name.");
 +          target = { kind: "everything" };
 +        }
++        // A rule through a route the person no longer has is never saved as direct by accident.
++        if (chosen === undefined && draft.route !== "direct")
++          return setError("Choose a route, or Direct.");
 +        setPending(true);
 +        const result = await save({
 +          target,
@@ -1491,8 +1514,8 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-blocker.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-blocker.tsx
-@@ -0,0 +1,213 @@
-+import { useState } from "react";
+@@ -0,0 +1,251 @@
++import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Option, Exit } from "effect";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
@@ -1505,45 +1528,78 @@ new file mode 100644
 +import { resourceDirectoryAtom } from "../../contracts/resource-access.ts";
 +import {
 +  offeredRoutesAtom,
++  routePoliciesAtom,
 +  setRouteAtom,
 +  switchRouteOffAtom,
 +} from "../../contracts/route-policies.ts";
 +import { ExitPicker } from "./route-exit-picker.tsx";
 +import { RouteDay, RouteMoment, exitName, routeCondition } from "./route-reading.tsx";
 +
++const isToday = (at: number) => new Date(at).toDateString() === new Date().toDateString();
 +const exitReasons = new Set(["route_exit_offline", "route_exit_unreachable", "route_exit_missing"]);
-+const waitedKey = (route: RouteOffer) => `route-wait:${route.account}:${route.reading.since}`;
++// Wait answers this outage only: a route back up forgets it, so the next outage asks again.
++const waitedKey = (account: string) => `route-wait:${account}`;
++const storage = () => {
++  try {
++    return window.localStorage;
++  } catch {
++    return undefined;
++  }
++};
 +const waited = (route: RouteOffer) => {
 +  try {
-+    return window.localStorage.getItem(waitedKey(route)) !== null;
++    return storage()?.getItem(waitedKey(route.account)) === (route.reading.reason ?? "down");
 +  } catch {
 +    return false;
 +  }
 +};
++const forget = (account: string) => {
++  try {
++    storage()?.removeItem(waitedKey(account));
++  } catch {
++    // Nothing stored, nothing to forget.
++  }
++};
 +
 +/**
-+ * The routes that need their person: down while their when-down choice is Stop, so work is
-+ * paused until someone acts. Read from the routes themselves, so one clears once its route is
-+ * back. Direct (route down) never raises one; it shows only as the reading.
++ * The routes that need their person: down while their when-down choice is Stop and a rule sends
++ * calls through them, so work is paused until someone acts. Read from the routes and rules, so
++ * one clears once its route is back. Direct (route down) never raises one; it shows only as the
++ * reading, and a route no rule uses pauses nothing.
 + */
 +export function useRouteBlockers() {
 +  const { organization } = useOrganizationRoute();
 +  const offered = useQuery(offeredRoutesAtom(organization));
++  const rules = useQuery(routePoliciesAtom(organization));
 +  const directory = useQuery(resourceDirectoryAtom(organization));
 +  const [, rerender] = useState(0);
-+  const routes = Option.isNone(offered.data)
-+    ? []
-+    : offered.data.value.routes.filter(
-+        (route) =>
-+          routeCondition(route.reading) === "paused" && route.whenDown === "stop" && !waited(route),
-+      );
++  const used = new Set(
++    Option.isSome(rules.data)
++      ? rules.data.value.policies.flatMap((rule) =>
++          rule.revoked || rule.route === "direct" ? [] : [rule.route.account],
++        )
++      : [],
++  );
++  const all = Option.isNone(offered.data) ? [] : offered.data.value.routes;
++  const paused = all.filter(
++    (route) =>
++      routeCondition(route.reading) === "paused" &&
++      route.whenDown === "stop" &&
++      used.has(route.account),
++  );
++  const recovered = all.filter((route) => !paused.includes(route));
++  const recoveredKey = recovered.map((route) => route.account).join(",");
++  useEffect(() => {
++    for (const account of recoveredKey.split(",")) if (account !== "") forget(account);
++  }, [recoveredKey]);
++  const routes = paused.filter((route) => !waited(route));
 +  const appOf = (route: RouteOffer) =>
 +    Option.isSome(directory.data)
 +      ? directory.data.value.apps.find((entry) => entry.linkedAccounts.includes(route.account))?.app
 +      : undefined;
 +  const wait = (route: RouteOffer) => {
 +    try {
-+      window.localStorage.setItem(waitedKey(route), "1");
++      storage()?.setItem(waitedKey(route.account), route.reading.reason ?? "down");
 +    } catch {
 +      // Without storage the card stays; waiting needs nothing from the person.
 +    }
@@ -1614,8 +1670,13 @@ new file mode 100644
 +          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
 +            <Badge className="bg-destructive/10 text-destructive">Blocker</Badge>
 +            <span>
-+              {app?.name ?? "Tailscale"} · since <RouteMoment at={route.reading.since} /> ·{" "}
-+              <RouteDay at={route.reading.since} />
++              {app?.name ?? "Tailscale"} · since <RouteMoment at={route.reading.since} />
++              {isToday(route.reading.since) && (
++                <>
++                  {" · "}
++                  <RouteDay at={route.reading.since} />
++                </>
++              )}
 +            </span>
 +          </p>
 +          <h3 className="text-[15px] font-medium">
@@ -1819,7 +1880,7 @@ new file mode 100644
 +  const policy = resolved.data.value.policyId;
 +  return (
 +    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-+      <RouteLine route={route} long />
++      <RouteLine route={route} />
 +      {owner !== undefined && (
 +        <Link
 +          to="/org/$organizationSlug/apps/$appId"
@@ -2144,21 +2205,24 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
  import { AppSettings } from "@executor-js/ui/dashboard/app-settings";
  import { AppScreen, NoAppScreen } from "./app-screen.tsx";
 +import { RouteAppTabView } from "./route-section.tsx";
-+import { routeTabAtom } from "../../contracts/route-policies.ts";
++import { noRouteTabAtom, routeTabAtom } from "../../contracts/route-policies.ts";
  import { useEvictAppFrame } from "../components/app-frames.tsx";
  import { AppDetailLayout, appScreenTab } from "@executor-js/ui/dashboard/app-detail";
  import {
-@@ -218,6 +220,9 @@
+@@ -218,6 +220,12 @@
    });
    // Only callers who can use the app get its tab and its prewarmed frame.
    const screenApp = screenTab === "present" ? screenRecord : undefined;
 +  // An app without a screen whose accounts offer routes gets the host's route screen as its tab.
-+  const routeTab = useAtomValue(routeTabAtom(organization)(appId));
++  // Only an app known to have no screen of its own asks; other app pages never read the routes.
++  const routeTab = useAtomValue(
++    screenTab === "absent" ? routeTabAtom(organization)(appId) : noRouteTabAtom,
++  );
 +  const tab = screenTab === "absent" ? routeTab : screenTab;
    // The layout keeps an opened app's document running across pages; losing the screen closes it.
    useEvictAppFrame(appId, screenTab === "absent");
    // Without a view in the URL, an app with a screen opens on it. The choice waits for that answer
-@@ -226,9 +231,9 @@
+@@ -226,9 +234,9 @@
      view ??
      (tool !== undefined
        ? "tools"
@@ -2170,7 +2234,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
            ? undefined
            : "overview");
    // Pages come from the active version's recorded declaration, in its order.
-@@ -282,7 +287,7 @@
+@@ -282,7 +290,7 @@
        app={screenRecord}
        view={selectedView}
        canInspectSource={canManage}
@@ -2179,7 +2243,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
        pages={pages}
        page={selectedPage?.key}
        sourceDisabledReason={sourceReason}
-@@ -348,6 +353,8 @@
+@@ -348,6 +356,8 @@
                />
              )}
            </>
@@ -2319,7 +2383,15 @@ diff --git a/packages/ui/src/implementation/dashboard/approvals.tsx b/packages/u
          ) : (
            <ul aria-label="Requests for you" className="divide-y rounded-lg border">
              {items.map((item) => {
-@@ -109,6 +114,7 @@
+@@ -105,10 +110,14 @@
+     </QueryView>
+   );
+   return embedded ? (
+-    content
++    <>
++      {leading}
++      {content}
++    </>
    ) : (
      <PageFrame>
        <PageHeader title={approvalsTitle} description={approvalsDescription} />

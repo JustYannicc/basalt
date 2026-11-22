@@ -115,7 +115,7 @@ function Overview({
       {empty && view && (
         <Empty view={view} onAccounts={() => void api.navigate({ tab: "accounts" })} />
       )}
-      {/* Each account row links to the rule that routes it, on the app that offers the route. */}
+      {/* Change opens the pool's Accounts tab, whose routed rows link to the deciding rule. */}
       {view?.route && (
         <RoutingNow route={view.route} onChange={() => void api.navigate({ tab: "accounts" })} />
       )}
