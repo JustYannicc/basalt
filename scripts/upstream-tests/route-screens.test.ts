@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { RouteOffer } from "../../.upstream/apps/hosted/server/src/contracts/route-policies.ts";
+
+const upstream = new URL("../../.upstream/", import.meta.url);
+const { exitName, relayCity, routeCondition, routeTone } = (await import(
+  new URL("apps/hosted/web/src/implementation/pages/route-reading-state.ts", upstream).href
+)) as typeof import("../../.upstream/apps/hosted/web/src/implementation/pages/route-reading-state.ts");
+
+type Reading = RouteOffer["reading"];
+const reading = (overrides: Partial<Reading>): Reading => ({
+  state: "active",
+  reason: null,
+  exitName: "home-exit",
+  tailnet: "example-tailnet",
+  path: "direct",
+  relayRegion: null,
+  checkedAt: 0,
+  whenDown: "stop",
+  since: 0,
+  deviceName: "signalbox",
+  deviceId: null,
+  keyExpiry: null,
+  ...overrides,
+});
+
+test("each gateway state reads as the one condition the screens draw", () => {
+  const cases: readonly [Partial<Reading>, string, string][] = [
+    [{ state: "active" }, "active", "good"],
+    [{ state: "down", reason: "route_exit_unreachable" }, "paused", "bad"],
+    [{ state: "direct_fallback", reason: "route_exit_offline" }, "fallback", "warn"],
+    [{ state: "off", reason: "route_off" }, "off", "off"],
+    [{ state: "needs_login", reason: "route_needs_login" }, "signin", "warn"],
+  ];
+  for (const [overrides, condition, tone] of cases) {
+    assert.equal(routeCondition(reading(overrides)), condition, JSON.stringify(overrides));
+    assert.equal(routeTone(reading(overrides)), tone, JSON.stringify(overrides));
+  }
+});
+
+test("an expired key asks for sign-in even while the gateway reports the route down", () => {
+  assert.equal(routeCondition(reading({ state: "down", reason: "route_key_expired" })), "signin");
+});
+
+test("a relay region shows its city, and an unknown code shows as itself", () => {
+  assert.equal(relayCity("fra"), "Frankfurt");
+  assert.equal(relayCity("xyz"), "xyz");
+});
+
+test("the exit is named by the gateway first, then by the route's setting", () => {
+  const exit = { id: "nodeHome", name: "home-exit", online: true, lastSeen: null };
+  const offer = (name: string | null, chosen: typeof exit | null) =>
+    ({ reading: reading({ exitName: name }), exit: chosen }) as Pick<
+      RouteOffer,
+      "reading" | "exit"
+    > as RouteOffer;
+  assert.equal(exitName(offer("office-exit", exit)), "office-exit");
+  assert.equal(exitName(offer(null, exit)), "home-exit");
+  assert.equal(exitName(offer(null, null)), "your exit node");
+});

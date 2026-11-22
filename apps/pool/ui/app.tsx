@@ -1,4 +1,5 @@
 import { Button } from "apps/ui";
+import { RoutingNow } from "./route-row.tsx";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { PoolView } from "../contract.ts";
 import type { PoolApi } from "./api.ts";
@@ -113,6 +114,10 @@ function Overview({
       )}
       {empty && view && (
         <Empty view={view} onAccounts={() => void api.navigate({ tab: "accounts" })} />
+      )}
+      {/* Each account row links to the rule that routes it, on the app that offers the route. */}
+      {view?.route && (
+        <RoutingNow route={view.route} onChange={() => void api.navigate({ tab: "accounts" })} />
       )}
       {usage.member ? (
         <>
