@@ -59,6 +59,9 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
         organization_id text not null, creator_id text, kind text not null, personal_user_id text)`;
       yield* sql`insert into organization values ('org-a')`;
       yield* sql`insert into "user" values ('user-a', 'Person A'), ('user-b', 'Person B')`;
+      // Rules lock the route account's row, so the route accounts exist as saved accounts.
+      yield* sql`create table executor_accounts (id text primary key)`;
+      yield* sql`insert into executor_accounts values ('acc_tailnet1'), ('acc_tailnet2')`;
       yield* migrateRoutePolicies;
       return yield* body(sql);
     }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<A, unknown>,
@@ -276,6 +279,88 @@ test("a pool credential resolves under its contributor's rules, and an unknown o
       const unknown = yield* resolveRouteForAccount(sql, { account: acc("acc_unknown") });
       assert.deepEqual([unknown.route, unknown.owner, unknown.policyId], ["direct", null, null]);
       assert.equal(unknown.revision, yield* routePolicyRevision(sql));
+    }),
+  ));
+
+test("a person can edit the default rule but never create a second one", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      const rules = commands(sql);
+      const row = yield* rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
+      const made = yield* Effect.flip(
+        rules.save({ target: { kind: "everything" }, route: office, origin: "default" }),
+      );
+      assert.equal(made._tag, "RoutePolicyInvalid");
+      const edited = yield* rules.save({
+        id: row.id,
+        revision: row.revision,
+        target: { kind: "app", app: appId("app_mail") },
+        route: home,
+        origin: "person",
+      });
+      assert.equal(edited.origin, "default");
+      // The database refuses a second default row for the same person outright.
+      const second = yield* Effect.flip(
+        sql`insert into hosted_route_policies (id, organization_id, owner_id, revision, definition)
+          values ('other', 'org-a', 'user-a', 1, ${JSON.stringify({ ...row, id: "other" })}::jsonb)`,
+      );
+      assert.ok(second);
+      assert.equal(yield* rows(sql), 1);
+    }),
+  ));
+
+test("switching on with no exit is refused and nothing is selected or written", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      const routes = gateway();
+      const refused = yield* Effect.flip(
+        commands(sql, owner, routes).switchOn({ ...home, exitId: null, whenDown: "stop" }),
+      );
+      assert.equal(refused._tag, "RoutePolicyInvalid");
+      assert.deepEqual(routes.selected, []);
+      assert.equal(yield* rows(sql), 0);
+    }),
+  ));
+
+test("switching off asks the gateway first, so a refusal keeps the rule and a retry works", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      const row = yield* commands(sql).switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
+      const refused = yield* Effect.flip(commands(sql, owner, gateway(true)).switchOff(home));
+      assert.equal(refused._tag, "RouteUnavailable");
+      assert.equal((yield* commands(sql).resolve({})).policyId, row.id);
+      const routes = gateway();
+      const off = yield* commands(sql, owner, routes).switchOff(home);
+      assert.equal(off.policy?.revoked, true);
+      assert.deepEqual(routes.selected, [{ ...home, exitId: null, whenDown: "stop" }]);
+    }),
+  ));
+
+test("a rule cannot point at a route account that no longer exists", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      yield* sql`delete from executor_accounts where id = 'acc_tailnet2'`;
+      const refused = yield* Effect.flip(
+        commands(sql).save({ target: { kind: "everything" }, route: office, origin: "person" }),
+      );
+      assert.equal(refused._tag, "RouteNotPermitted");
+      assert.equal(yield* rows(sql), 0);
+    }),
+  ));
+
+test("the pool's revision grows by one with every committed change", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      const start = yield* routePolicyRevision(sql);
+      const rules = commands(sql);
+      yield* rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
+      yield* rules.switchOff(home);
+      yield* commands(sql, teammate).save({
+        target: { kind: "everything" },
+        route: "direct",
+        origin: "person",
+      });
+      assert.equal(yield* routePolicyRevision(sql), start + 3);
     }),
   ));
 

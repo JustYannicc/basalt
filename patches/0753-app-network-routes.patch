@@ -2,7 +2,7 @@ diff --git a/apps/hosted/server/src/implementation/route-acquisition-contract.ts
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-acquisition-contract.ts
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,127 @@
 +/**
 + * The tools service's route-acquisition driver and the Basalt Worker's receiver share this wire.
 + * Both sides keep a byte-identical copy (src/route/acquisition-contract.ts in Basalt and
@@ -42,7 +42,7 @@ new file mode 100644
 +export type RouteReason = (typeof routeReasons)[number];
 +export type RouteWhenDown = "stop" | "direct";
 +
-+/** I2 `Reading`, unchanged. */
++/** I2 `Reading`. */
 +export interface RouteReading {
 +  readonly state: "active" | "down" | "direct_fallback" | "off" | "needs_login";
 +  readonly reason: RouteReason | null;
@@ -52,6 +52,14 @@ new file mode 100644
 +  readonly checkedAt: number;
 +  readonly whenDown: RouteWhenDown;
 +  readonly tailnet: string | null;
++  /** Milliseconds since the epoch when `state` last changed. */
++  readonly since: number;
++  /** This route's own node name on the tailnet. */
++  readonly deviceName: string | null;
++  /** This route's own node id, the one the Tailscale API knows the device by. */
++  readonly deviceId: string | null;
++  /** Milliseconds since the epoch when the node key expires; null when it does not or is unknown. */
++  readonly keyExpiry: number | null;
 +}
 +
 +interface Signed {
@@ -109,6 +117,8 @@ new file mode 100644
 +      readonly id: string;
 +      readonly name: string;
 +      readonly online: boolean;
++      /** Milliseconds since the epoch the exit was last seen; null while online or unknown. */
++      readonly lastSeen: number | null;
 +    }[];
 +    readonly selected: { readonly exitId: string | null; readonly whenDown: RouteWhenDown };
 +  };
@@ -124,7 +134,7 @@ diff --git a/apps/hosted/server/src/implementation/route-acquisition.ts b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-acquisition.ts
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,261 @@
 +/**
 + * An app can offer a network route. The Tailscale app's device method is host-acquired: its
 + * sign-in, checks and removal run here and reach the route's gateway in the Basalt Worker, the
@@ -181,6 +191,32 @@ new file mode 100644
 +  context: { readonly signal: AbortSignal; readonly deadline: number },
 +) => Promise<RouteAcquisitionReplies[A]>;
 +
++const record = (value: unknown): value is Record<string, unknown> =>
++  typeof value === "object" && value !== null && !Array.isArray(value);
++const readingShape = (value: unknown) =>
++  record(value) && record(value.reading) && typeof value.reading.state === "string";
++/** The minimum each reply must carry before its fields are read; anything else fails closed. */
++const replyShapes: { readonly [A in Action]: (value: unknown) => boolean } = {
++  start: (value) =>
++    record(value) && typeof value.url === "string" && typeof value.expiresAt === "number",
++  status: (value) =>
++    record(value) && ["waiting", "connected", "failed"].includes(String(value.state)),
++  cancel: record,
++  remove: record,
++  check: readingShape,
++  reading: readingShape,
++  select: readingShape,
++  exits: (value) => record(value) && Array.isArray(value.exits) && record(value.selected),
++};
++const failed = (
++  errorClass: "transport" | "home_rejected" | "home_unavailable" | "invalid_response",
++  retryable: boolean,
++) =>
++  new InteractiveConnectionFailed({
++    reason: "step",
++    receipt: { phase: "request", errorClass, retryable },
++  });
++
 +/** Closed refusals become typed failures; bodies other than the reason code are never read. */
 +export const routeWire =
 +  (options: {
@@ -209,20 +245,18 @@ new file mode 100644
 +        signal: AbortSignal.any([context.signal, AbortSignal.timeout(remaining)]),
 +      })
 +      .catch(() => undefined);
-+    if (response?.ok === true) return (await response.json()) as never;
-+    const error = (await response?.json().catch(() => undefined)) as
-+      | { error?: unknown }
-+      | undefined;
-+    const refused = error?.error === "route_not_permitted";
-+    throw new InteractiveConnectionFailed({
-+      reason: "step",
-+      receipt: {
-+        phase: "request",
-+        errorClass:
-+          response === undefined ? "transport" : refused ? "home_rejected" : "home_unavailable",
-+        retryable: !refused,
-+      },
-+    });
++    if (response === undefined) throw failed("transport", true);
++    if (response.ok) {
++      const body: unknown = await response.json().catch(() => undefined);
++      if (!replyShapes[action](body)) throw failed("invalid_response", true);
++      return body as RouteAcquisitionReplies[typeof action];
++    }
++    const error: unknown = await response.json().catch(() => undefined);
++    const code = record(error) ? error.error : undefined;
++    // A refusal or a malformed request does not change by retrying; an unavailable gateway may.
++    if (code === "route_not_permitted") throw failed("home_rejected", false);
++    if (code === "bad_request") throw failed("invalid_response", false);
++    throw failed("home_unavailable", true);
 +  };
 +
 +const base32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -246,10 +280,16 @@ new file mode 100644
 +    account: context.binding.account,
 +  };
 +};
++/**
++ * Signing in again reuses the saved route, so its session is marked: cancelling that attempt must
++ * not disconnect a device the person still has, only abandon the new approval.
++ */
++const again = "~again";
 +const session = (input: { readonly session: string }) => {
-+  if (!routeIdPattern.test(input.session))
-+    throw new AccountAcquisitionUnavailable({ reason: "binding" });
-+  return input.session;
++  const reconnect = input.session.endsWith(again);
++  const routeId = reconnect ? input.session.slice(0, -again.length) : input.session;
++  if (!routeIdPattern.test(routeId)) throw new AccountAcquisitionUnavailable({ reason: "binding" });
++  return { routeId, reconnect };
 +};
 +
 +/** Signing in needs a person; a reading that cannot route says so as an account failure. */
@@ -271,7 +311,7 @@ new file mode 100644
 +      const owner = sessionOwner(context);
 +      const started = await wire("start", { routeId, owner, app }, context);
 +      return {
-+        session: routeId,
++        session: reconnect === undefined ? routeId : `${routeId}${again}`,
 +        url: started.url,
 +        expiresAt: started.expiresAt,
 +        message:
@@ -279,7 +319,7 @@ new file mode 100644
 +      };
 +    },
 +    status: async (context, input) => {
-+      const routeId = session(input);
++      const { routeId } = session(input);
 +      const status = await wire("status", { routeId, owner: sessionOwner(context) }, context);
 +      if (status.state === "waiting") return { state: "waiting" };
 +      if (status.state === "failed")
@@ -297,7 +337,9 @@ new file mode 100644
 +      };
 +    },
 +    cancel: async (context, input) => {
-+      await wire("cancel", { routeId: session(input), owner: sessionOwner(context) }, context);
++      const { routeId, reconnect } = session(input);
++      if (reconnect) return;
++      await wire("cancel", { routeId, owner: sessionOwner(context) }, context);
 +    },
 +    remove: async (context) => {
 +      await wire("remove", { ...accountClaims(context) }, context);

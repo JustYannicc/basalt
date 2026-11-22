@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
+import { StorageError } from "../../.upstream/packages/sdk/src/core.ts";
 import { pgliteLayer } from "../../.upstream/packages/fumadb-effect/src/pglite.ts";
 import type { AccountId, AppId } from "../../.upstream/packages/sdk/src/core.ts";
 
@@ -61,6 +62,8 @@ const seeded = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown,
       yield* sql`insert into hosted_account_access values
         ('acc_credusr', 'example-org', 'example-user', 'personal', 'example-user'),
         ('acc_credmate', 'example-org', 'example-teammate', 'personal', 'example-teammate')`;
+      yield* sql`create table executor_accounts (id text primary key)`;
+      yield* sql`insert into executor_accounts values ('acc_route1')`;
       yield* migrateRoutePolicies;
       const mine = routePolicyCommands(sql, user, allow, gateway);
       const theirs = routePolicyCommands(sql, teammate, allow, gateway);
@@ -191,5 +194,33 @@ test("refusals: bad signature or window 401, malformed or oversized 400; the pre
       const old = yield* sign(fixture.resolve.payload, rotated);
       assert.equal(yield* status(old), 401);
       assert.equal(yield* status(old, { previousKey: rotated }), 200);
+    }),
+  ));
+
+test("a route lookup that fails answers an error, never a routed credential sent direct", () =>
+  seeded((sql) =>
+    Effect.gen(function* () {
+      const failing = yield* Effect.flip(
+        resolvePoolRoutes(
+          sql,
+          { ...ports, routeId: () => Effect.fail(new StorageError()) },
+          fixture.resolve.payload,
+        ),
+      );
+      assert.equal(failing._tag, "StorageError");
+      const answered = yield* Effect.flip(
+        answerRouteResolutions({
+          envelope: fixture.resolve.request.envelope,
+          now,
+          key: fixture.signingKey,
+          resolve: (request) =>
+            resolvePoolRoutes(
+              sql,
+              { ...ports, routeId: () => Effect.fail(new StorageError()) },
+              request,
+            ),
+        }),
+      );
+      assert.equal(answered._tag, "StorageError");
     }),
   ));

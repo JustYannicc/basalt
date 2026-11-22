@@ -234,6 +234,59 @@ test("a node that needs signing in again fails its check as unauthorized", async
   assert.equal((failure as { reason?: string }).reason, "unauthorized");
 });
 
+test("signing in again keeps the route, and cancelling it never disconnects the saved device", async () => {
+  const fake = receiver();
+  const { driver } = await driverFor(fake);
+  const routeId = "rt_abcdefghijklmnopqrstuvwxyz";
+  const again = await run(driver.start(context, saved(routeId)));
+  assert.equal(again.session, `${routeId}~again`);
+  await run(driver.cancel(context, { session: again.session }));
+  assert.deepEqual(
+    fake.seen.map((claims) => [claims.action, claims.routeId]),
+    [["start", routeId]],
+  );
+  await run(driver.status(context, { session: again.session }));
+  assert.deepEqual(await run(driver.status(context, { session: again.session })), {
+    state: "connected",
+    ref: routeId,
+    accountInfo: { displayName: "example-tailnet" },
+  });
+  const fresh = await run(driver.start(context));
+  await run(driver.cancel(context, { session: fresh.session }));
+  assert.deepEqual(fake.seen.at(-1)?.action, "cancel");
+  assert.equal(fake.seen.at(-1)?.routeId, fresh.session);
+});
+
+test("a malformed request is not retried and a reply of the wrong shape fails closed", async () => {
+  const answering = (body: unknown, status = 200) =>
+    routeAcquisitionRegistration(Option.some(Redacted.make(signingKey)), "https://pool.example", {
+      app: "app_tailscale",
+      fetch: (async () => Response.json(body, { status })) as typeof globalThis.fetch,
+    }).pipe(Effect.provideService(Crypto.Crypto, crypto));
+  const receipt = async (body: unknown, status?: number) => {
+    const [registration] = await Effect.runPromise(answering(body, status));
+    const failure = (await Effect.runPromise(Effect.flip(registration!.driver.start(context)))) as {
+      receipt?: { errorClass: string; retryable: boolean };
+    };
+    return failure.receipt;
+  };
+  assert.deepEqual(await receipt({ error: "bad_request" }, 400), {
+    phase: "request",
+    errorClass: "invalid_response",
+    retryable: false,
+  });
+  assert.deepEqual(await receipt({ error: "route_gateway_unavailable" }, 503), {
+    phase: "request",
+    errorClass: "home_unavailable",
+    retryable: true,
+  });
+  assert.deepEqual(await receipt({ unexpected: true }), {
+    phase: "request",
+    errorClass: "invalid_response",
+    retryable: true,
+  });
+});
+
 test("a refused step fails closed with a receipt and no route names", async () => {
   const { driver } = await driverFor(receiver({ refuse: true }));
   const failure = (await Effect.runPromise(Effect.flip(driver.start(context)))) as {
@@ -273,10 +326,10 @@ test("the tools service and the Basalt Worker keep byte-identical wire contracts
       import.meta.url,
     ),
   );
-  // The bytes the integrator fixed for both sides (interface change 14).
+  // The bytes the integrator fixed for both sides (interface change 20).
   assert.equal(
     createHash("sha256").update(carried).digest("hex"),
-    "e66d2e97eaf64bb89377eece69c0d22fc37b2d28073be7485aef9c9eb70e47f2",
+    "1313cca1ccf5ed9a120781f7cc3074ce5d67c9ba952aba4c0003b064b13e6b5e",
   );
   const worker = new URL("../../src/route/acquisition-contract.ts", import.meta.url);
   let basalt: Buffer;
