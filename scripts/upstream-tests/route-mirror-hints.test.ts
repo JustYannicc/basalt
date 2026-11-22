@@ -282,7 +282,7 @@ test("hints with the route tables missing send no fields and the mirror succeeds
         },
       ],
     } as never,
-    () => Effect.succeed(undefined),
+    { mirror: () => Effect.succeed(undefined), start: () => Effect.succeed(undefined) },
     routeMirrorHintsKey,
   );
   const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
