@@ -37,7 +37,7 @@ export const tailscaleConnectionGuidance = [
 export const tailnetDeviceMethod = {
   method: "device",
   kind: "interactive",
-  label: "Device sign-in",
+  label: "Tailscale",
 };
 
 export function withTailscaleGuidance(feed: Feed): Feed {

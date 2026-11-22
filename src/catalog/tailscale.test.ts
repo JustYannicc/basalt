@@ -120,7 +120,7 @@ test("joining the tailnet is a second Tailscale connection from catalog data alo
   assert.deepEqual(tailscale.auth, [
     { method: "apiKey", kind: "secrets", label: "API access token" },
     { method: "oauth", kind: "oauth2" },
-    { method: "device", kind: "interactive", label: "Device sign-in" },
+    { method: "device", kind: "interactive", label: "Tailscale" },
   ]);
   assert.deepEqual(Object.keys(tailscale.requirementTools ?? {}), ["tailscale", "tailnet"]);
   const device = tailscale.connectionGuidance?.find((guide) => guide.method === "device");
@@ -155,7 +155,7 @@ test("the carried Tailscale package keeps the API providers and adds a host-run 
   const index = file(tailscaleSource, "index.ts");
   assert.ok(
     index.includes(
-      'const tailnet = defineProvider({\n  name: "Tailnet device",\n  auth: { device: interactive({ label: "Device sign-in", acquisition: "host" }) },\n});',
+      'const tailnet = defineProvider({\n  name: "Tailnet device",\n  auth: { device: interactive({ label: "Tailscale", acquisition: "host" }) },\n});',
     ),
   );
   // The device has no tools and no connect handlers: the host runs it.

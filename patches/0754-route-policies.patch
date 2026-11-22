@@ -1889,29 +1889,34 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-registry.ts b/ap
 diff --git a/apps/hosted/server/src/implementation/pool-acquisition-transport.ts b/apps/hosted/server/src/implementation/pool-acquisition-transport.ts
 --- a/apps/hosted/server/src/implementation/pool-acquisition-transport.ts
 +++ b/apps/hosted/server/src/implementation/pool-acquisition-transport.ts
-@@ -6,6 +6,12 @@
+@@ -6,6 +6,17 @@
  import { Schema } from "effect";
  
  const failure = Schema.Struct({ receipt: AcquisitionFailureReceipt });
-+const routeRefusal = Schema.Struct({ error: Schema.Literal("route_unavailable") });
++const routeRefusal = Schema.Struct({
++  error: Schema.Literals(["route_unavailable", "route_unsupported"]),
++});
 +
-+/** The pool refused a routed sign-in it cannot route; nothing reached the provider. */
++/** The pool refused a routed sign-in before anything reached the provider, and says why. */
 +export class RouteSignInUnavailable extends Error {
 +  readonly _tag = "RouteSignInUnavailable";
++  constructor(readonly reason: "route_unavailable" | "route_unsupported") {
++    super(reason);
++  }
 +}
  
  /** Only read-only status requests repeat; mutation outcomes may be uncertain. */
  export async function acquisitionTransport(
-@@ -49,6 +55,8 @@
+@@ -49,6 +60,8 @@
        } else {
          // Decode only the endpoint's closed receipt; never retain or log its body.
          const value: unknown = await response.json().catch(() => undefined);
 +        if (response.status === 409 && Schema.is(routeRefusal)(value))
-+          throw new RouteSignInUnavailable("route_unavailable");
++          throw new RouteSignInUnavailable(value.error);
          const decoded = Schema.decodeUnknownOption(failure)(value);
          receipt =
            decoded._tag === "Some"
-@@ -62,7 +70,8 @@
+@@ -62,7 +75,8 @@
                  retryable: response.status >= 500 || response.status === 429,
                };
        }
@@ -1924,7 +1929,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-acquisition-transport.ts
 diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b/apps/hosted/server/src/implementation/pool-account-acquisition.ts
 --- a/apps/hosted/server/src/implementation/pool-account-acquisition.ts
 +++ b/apps/hosted/server/src/implementation/pool-account-acquisition.ts
-@@ -4,6 +4,12 @@
+@@ -4,6 +4,21 @@
    PromiseAccountAcquisitionDriver,
  } from "@executor-js/sdk/core";
  import { InteractiveStart, InteractiveStatus } from "apps/contracts";
@@ -1933,11 +1938,20 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
 +/** The person's route is down or unknown, so this sign-in was refused before anything was sent. */
 +export const routeSignInMessage =
 +  "Your route isn't available, so this sign-in didn't start and nothing was sent. Check the route in the Tailscale app, then try again.";
-+const refusedSession = "route-unavailable:";
++/** This kind of subscription cannot sign in through a route yet; it was refused, never direct. */
++export const routeSignInUnsupportedMessage =
++  "This kind of subscription can't sign in through your route yet, so this sign-in didn't start and nothing was sent. To sign it in, turn routing off for it, then try again.";
++const refusals = {
++  route_unavailable: routeSignInMessage,
++  route_unsupported: routeSignInUnsupportedMessage,
++} as const;
++const refusedSession = "route-refused:";
++/** The pool's later answer when a routed sign-in's proxy stopped answering. */
++const routeFailedStatus = "route_unavailable";
  import { Option, Redacted, Schema } from "effect";
  import type { ProviderCapability } from "./pool-provider-capabilities.ts";
  import { providerMirror } from "./pool-provider-mirror.ts";
-@@ -44,20 +50,27 @@
+@@ -44,20 +59,43 @@
    return {
      start: async (context, reconnect) => {
        if (!oauth) throw new Error("This account uses its saved API-key connection");
@@ -1947,25 +1961,41 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
 -          "start",
 -          reconnect === undefined ? {} : { reconnect: Redacted.value(reconnect.reference) },
 -        ),
--      );
 +      const started = await send(
 +        context,
 +        "start",
 +        reconnect === undefined ? {} : { reconnect: Redacted.value(reconnect.reference) },
 +      ).catch((error: unknown) => {
-+        if (error instanceof RouteSignInUnavailable) return undefined;
++        if (error instanceof RouteSignInUnavailable) return error;
 +        throw error;
 +      });
 +      // A refused routed sign-in still opens, so its first status can say why it ended.
-+      if (started === undefined)
-+        return { session: `${refusedSession}${context.operation}`, message: routeSignInMessage };
++      if (started instanceof RouteSignInUnavailable)
++        return {
++          session: `${refusedSession}${started.reason}:${context.operation}`,
++          message: refusals[started.reason],
++        };
 +      return Schema.decodeUnknownSync(InteractiveStart)(started);
-     },
-     status: async (context, input) =>
--      Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "status", input)),
-+      input.session.startsWith(refusedSession)
++    },
++    status: async (context, input) => {
++      if (input.session.startsWith(refusedSession)) {
++        const reason = input.session.slice(refusedSession.length).split(":")[0];
++        return {
++          state: "failed",
++          message:
++            reason === "route_unsupported" ? routeSignInUnsupportedMessage : routeSignInMessage,
++        };
++      }
++      const status = Schema.decodeUnknownSync(InteractiveStatus)(
++        await send(context, "status", input),
+       );
++      // Only the pool's exact route failure becomes the route message; any other is untouched.
++      return status.state === "failed" && status.message === routeFailedStatus
 +        ? { state: "failed", message: routeSignInMessage }
-+        : Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "status", input)),
++        : status;
+     },
+-    status: async (context, input) =>
+-      Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "status", input)),
      submit: async (context, input) =>
        Schema.decodeUnknownSync(InteractiveStatus)(await send(context, "submit", input)),
      cancel: async (context, input) => {

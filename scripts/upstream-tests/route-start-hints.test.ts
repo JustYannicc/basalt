@@ -15,6 +15,7 @@ import { routeMirrorHintsKey } from "../../.upstream/apps/hosted/server/src/impl
 import {
   poolAccountAcquisition,
   routeSignInMessage,
+  routeSignInUnsupportedMessage,
 } from "../../.upstream/apps/hosted/server/src/implementation/pool-account-acquisition.ts";
 import { openEnvelope } from "../../src/pool/token.ts";
 
@@ -195,6 +196,45 @@ test("a pool refusing a routed sign-in ends it with the route message and sends 
   assert.equal(seen.length, 1);
 });
 
+test("a pool refusing a sign-in its route cannot carry ends it with the unsupported message", async () => {
+  const { registration, context, seen } = await claude(() =>
+    Response.json({ error: "route_unsupported" }, { status: 409 }),
+  );
+  const started = await Effect.runPromise(registration.driver.start(context));
+  assert.equal(started.message, routeSignInUnsupportedMessage);
+  const status = await Effect.runPromise(
+    registration.driver.status(context, { session: started.session }),
+  );
+  assert.deepEqual(status, { state: "failed", message: routeSignInUnsupportedMessage });
+  assert.equal(seen.length, 1);
+});
+
+test("a routed sign-in that fails later with the pool's route failure shows the route message", async () => {
+  const { registration, context } = await claude((claims) =>
+    claims.action === "start"
+      ? opened()
+      : Response.json({ state: "failed", message: "route_unavailable" }),
+  );
+  const started = await Effect.runPromise(registration.driver.start(context));
+  const status = await Effect.runPromise(
+    registration.driver.status(context, { session: started.session }),
+  );
+  assert.deepEqual(status, { state: "failed", message: routeSignInMessage });
+});
+
+test("any other failed status keeps its own message", async () => {
+  const { registration, context } = await claude((claims) =>
+    claims.action === "start"
+      ? opened()
+      : Response.json({ state: "failed", message: "The provider declined the sign-in." }),
+  );
+  const started = await Effect.runPromise(registration.driver.start(context));
+  const status = await Effect.runPromise(
+    registration.driver.status(context, { session: started.session }),
+  );
+  assert.deepEqual(status, { state: "failed", message: "The provider declined the sign-in." });
+});
+
 test("no other refusal turns into the route message", async () => {
   for (const response of [
     () => Response.json({ error: "something_else" }, { status: 409 }),
@@ -208,6 +248,7 @@ test("no other refusal turns into the route message", async () => {
         .pipe(Effect.match({ onFailure: (error) => error, onSuccess: (value) => value })),
     );
     assert.notEqual((outcome as { message?: string }).message, routeSignInMessage);
+    assert.notEqual((outcome as { message?: string }).message, routeSignInUnsupportedMessage);
     assert.equal((outcome as { _tag?: string })._tag, "InteractiveConnectionFailed");
   }
 });

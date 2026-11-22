@@ -170,7 +170,7 @@ new file mode 100644
 + */
 +export const tailnetDevice = defineProvider({
 +  name: "Tailnet device",
-+  auth: { device: interactive({ label: "Device sign-in", acquisition: "host" }) },
++  auth: { device: interactive({ label: "Tailscale", acquisition: "host" }) },
 +});
 +export const tailnetMethod = "device";
 +const fallbackLabel = "Tailnet device";

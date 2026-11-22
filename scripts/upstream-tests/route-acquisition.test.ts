@@ -132,7 +132,7 @@ test("the Tailscale app's device method resolves to the route driver by provider
   // The catalog package declares its own copy; identity ignores labels and hosts, not the name.
   const declared = defineProvider({
     name: "Tailnet device",
-    auth: { device: interactive({ label: "Device sign-in", acquisition: "host" }) },
+    auth: { device: interactive({ label: "Tailscale", acquisition: "host" }) },
   });
   const app = await run(
     providerDeclaration(declared).pipe(
