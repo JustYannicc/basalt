@@ -11,6 +11,7 @@ import {
 } from "../../.upstream/apps/hosted/server/src/implementation/route-policy-commands.ts";
 import { migrateRoutePolicies } from "../../.upstream/apps/hosted/server/src/implementation/route-policy-store.ts";
 import { availableProviderCapabilities } from "../../.upstream/apps/hosted/server/src/implementation/pool-provider-capabilities.ts";
+import { pluginCalledCredentials } from "../../.upstream/apps/hosted/server/src/implementation/route-policies.ts";
 
 const acc = (id: string) => id as AccountId;
 const owner = { organization: "org-a", user: "user-a" };
@@ -110,13 +111,19 @@ test("every provider plugin in the pool image is marked as making its credential
   );
   assert.ok(shipped.size > 0, "the image ships plugins");
   const providers = [...shipped].filter((plugin) => !notProviders.has(plugin)).sort();
-  const marked = availableProviderCapabilities
-    .filter((capability) => capability.calls === "plugin")
-    .map((capability) => capability.backend)
-    .sort();
+  const marked = pluginCalledCredentials.map((credential) => credential.backend).sort();
   assert.deepEqual(marked, providers);
-  for (const capability of availableProviderCapabilities.filter((item) => item.calls === "plugin"))
-    assert.ok(capability.name, `${capability.backend} has a name people know it by`);
+  // Each listed credential is one the pool really offers, with the same backend.
+  for (const credential of pluginCalledCredentials)
+    assert.ok(
+      availableProviderCapabilities.some(
+        (capability) =>
+          capability.lab === credential.lab &&
+          capability.method === credential.method &&
+          capability.backend === credential.backend,
+      ),
+      `${credential.backend} is a pool credential`,
+    );
 });
 
 test("the host decodes a routing value whose reason is route_unsupported", async () => {

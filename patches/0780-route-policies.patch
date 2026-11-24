@@ -889,7 +889,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/host
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,348 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
 +import {
 +  AccountAcquisitionHost,
@@ -927,10 +927,19 @@ new file mode 100644
 +  stoppedPluginSubscriptions,
 +  type RouteControl,
 +} from "./route-policy-commands.ts";
-+import { availableProviderCapabilities } from "./pool-provider-capabilities.ts";
 +import { acquisitionProviders } from "./pool-provider-definitions.ts";
 +
 +const routeDriver = "basalt-route";
++
++/**
++ * The pool credentials whose model calls a Home plugin makes, by the plugin's backend name. A
++ * plugin cannot carry a route yet, so while a route applies to their owner they send nothing.
++ * A test keeps this list equal to the provider plugins the pool image ships.
++ */
++export const pluginCalledCredentials = [
++  { backend: "gemini-cli", lab: "gemini", method: "geminiCli", name: "Gemini CLI" },
++  { backend: "typesafe", lab: "jev", method: "apiKey", name: "TypeSafe" },
++] as const;
 +
 +/**
 + * Credentials whose calls a Home plugin makes, by `${provider id} ${method}` with the name people
@@ -947,14 +956,11 @@ new file mode 100644
 +      ),
 +  });
 +  const named = new Map<string, string>();
-+  for (const capability of availableProviderCapabilities) {
-+    if (capability.calls !== "plugin") continue;
-+    const definition = yield* providerDeclaration(
-+      acquisitionProviders[capability.lab as keyof typeof acquisitionProviders],
-+    );
++  for (const credential of pluginCalledCredentials) {
++    const definition = yield* providerDeclaration(acquisitionProviders[credential.lab]);
 +    const identified = yield* identifyProvider(definition, crypto);
 +    for (const provider of new Set([identified.identity, identified.legacy]))
-+      named.set(`${provider} ${capability.method}`, capability.name ?? capability.method);
++      named.set(`${provider} ${credential.method}`, credential.name);
 +  }
 +  return named;
 +}).pipe(Effect.mapError(() => new StorageError()));
@@ -2207,41 +2213,6 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
      },
      ...(oauth ? {} : { mirror: mirror.mirror }),
      ...(imports?.loginFile !== undefined &&
-diff --git a/apps/hosted/server/src/implementation/pool-provider-capabilities.ts b/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
---- a/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
-+++ b/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
-@@ -13,6 +13,13 @@
-     | "credential-mirror"
-     | "unavailable";
-   readonly reason?: string;
-+  /**
-+   * A Home plugin makes this credential's calls, and a plugin cannot carry a route yet, so while
-+   * a route applies to its owner the credential sends nothing.
-+   */
-+  readonly calls?: "plugin";
-+  /** The name people know a plugin-called credential by, such as "Gemini CLI". */
-+  readonly name?: string;
- }
- 
- const oauth = (
-@@ -31,7 +38,7 @@
- export const availableProviderCapabilities: readonly ProviderCapability[] = [
-   oauth("openai", "codex", "codex", "home"),
-   oauth("anthropic", "claude", "claude", "home"),
--  oauth("gemini", "geminiCli", "gemini-cli", "none"),
-+  { ...oauth("gemini", "geminiCli", "gemini-cli", "none"), calls: "plugin", name: "Gemini CLI" },
-   oauth("antigravity", "antigravity", "antigravity", "home"),
-   oauth("kimi", "kimi", "kimi", "home"),
-   oauth("kimi", "kimi-ai", "kimi-ai", "none"),
-@@ -45,6 +52,8 @@
-     protocol: "typesafe-systemone",
-     quota: "none",
-     connection: "token-mirror",
-+    calls: "plugin",
-+    name: "TypeSafe",
-   },
-   ...(
-     ["openai", "anthropic", "gemini", "vertex", "kimi", "xai", "meta", "openrouter"] as const
 diff --git a/packages/apps/src/contracts/account-observation.ts b/packages/apps/src/contracts/account-observation.ts
 --- a/packages/apps/src/contracts/account-observation.ts
 +++ b/packages/apps/src/contracts/account-observation.ts
