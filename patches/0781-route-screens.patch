@@ -241,7 +241,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,235 @@
 +import { useState, type ReactNode } from "react";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Button } from "@executor-js/ui/components/button";
@@ -264,6 +264,8 @@ new file mode 100644
 +  routeCondition,
 +  routeTone,
 +  type RouteTone,
++  unsupportedNote,
++  unsupportedRowText,
 +} from "./route-reading-state.ts";
 +
 +const dayOf = (at: number) => new Date(at).toDateString();
@@ -479,7 +481,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/a
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,110 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +/** Tailscale relay regions by their short code; an unknown code shows as itself. */
@@ -562,11 +564,39 @@ new file mode 100644
 +  viewer !== undefined &&
 +  links.some((link) => link.linkedBy !== undefined && link.linkedBy.id !== viewer) &&
 +  links.some((link) => link.linkedBy?.id === viewer && routed.has(link.account));
++
++const joinNames = (names: readonly string[]) =>
++  names.length <= 1
++    ? (names[0] ?? "")
++    : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
++
++/**
++ * What switching a route on stops: the person's subscriptions that can't use a route yet send
++ * nothing while it applies. Said before the click, so nothing stops without the person knowing.
++ */
++export const unsupportedNote = (
++  groups: RouteOffer["unsupported"],
++  poolName: (pool: string) => string,
++) => {
++  if (groups.length === 0) return undefined;
++  const providers = joinNames([...new Set(groups.map((group) => group.provider))]);
++  const pools = joinNames([...new Set(groups.map((group) => poolName(group.pool)))]);
++  const one = groups.reduce((total, group) => total + group.count, 0) === 1;
++  return one
++    ? `While routing is on, your ${providers} subscription in ${pools} sends nothing: it can't use your route yet.`
++    : `While routing is on, your ${providers} subscriptions in ${pools} send nothing: they can't use your route yet.`;
++};
++
++/** A pool row's reason for a subscription that can't use its owner's route, for whoever reads it. */
++export const unsupportedRowText = (ownedByViewer: boolean) =>
++  ownedByViewer
++    ? "Not used · can't use your route yet"
++    : "Not used · can't use its owner's route yet";
 diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/hosted/web/src/implementation/pages/route-section.tsx
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-section.tsx
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,430 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Link, useNavigate } from "@tanstack/react-router";
@@ -601,6 +631,7 @@ new file mode 100644
 +  RouteReadingCard,
 +  exitName,
 +  routeCondition,
++  unsupportedNote,
 +} from "./route-reading.tsx";
 +import { RouteRules, routeRuleAnchor } from "./route-rules.tsx";
 +import { ExitPicker } from "./route-exit-picker.tsx";
@@ -740,6 +771,9 @@ new file mode 100644
 +            key={route.account}
 +            route={route}
 +            titled={mine.length > 1}
++            poolName={(pool) =>
++              directory.apps.find((entry) => entry.app.id === pool)?.app.name ?? "a pool"
++            }
 +            added={added[route.account]}
 +            onAdded={(policy) =>
 +              setAdded((current) =>
@@ -799,12 +833,14 @@ new file mode 100644
 +function RouteSettings({
 +  route,
 +  titled,
++  poolName,
 +  added,
 +  onAdded,
 +  defaultRule,
 +}: {
 +  readonly route: RouteOffer;
 +  readonly titled: boolean;
++  readonly poolName: (pool: string) => string;
 +  /** Set right after this page switched the route on; the reading then shows here. */
 +  readonly added: RoutePolicy | undefined;
 +  readonly onAdded: (policy: RoutePolicy | undefined) => void;
@@ -820,6 +856,7 @@ new file mode 100644
 +  const [error, setError] = useState<string>();
 +  const selected = on ? (route.exit?.id ?? null) : picked;
 +  const exit = route.exits.find((entry) => entry.id === selected);
++  const stops = unsupportedNote(route.unsupported, poolName);
 +  const run = async <A,>(step: () => Promise<Exit.Exit<A, HostedError>>) => {
 +    setPending(true);
 +    setError(undefined);
@@ -868,6 +905,9 @@ new file mode 100644
 +                Models and tools Signalbox calls leave from {exit.name} instead of Signalbox's own
 +                address.
 +              </p>
++              {stops !== undefined && (
++                <p className="text-xs text-amber-700 dark:text-amber-400">{stops}</p>
++              )}
 +            </div>
 +            <Switch
 +              checked={on}
@@ -1809,8 +1849,9 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-accounts.tsx b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-accounts.tsx
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,161 @@
 +import { useAtomValue } from "@effect/atom-react";
++import type { AccountUsageRouting } from "apps/contracts";
 +import { Link } from "@tanstack/react-router";
 +import { Option } from "effect";
 +import type { AccountId, AppId } from "@executor-js/sdk";
@@ -1824,8 +1865,8 @@ new file mode 100644
 +  offeredRoutesAtom,
 +  routedAccountsAtom,
 +} from "../../contracts/route-policies.ts";
-+import { RouteLine } from "./route-reading.tsx";
-+import { teammatesNoteShown } from "./route-reading-state.ts";
++import { RouteDot, RouteLine } from "./route-reading.tsx";
++import { teammatesNoteShown, unsupportedRowText } from "./route-reading-state.ts";
 +import { routeRuleAnchor } from "./route-rules.tsx";
 +import { teammatesNote } from "./route-rule-editor.tsx";
 +
@@ -1859,12 +1900,26 @@ new file mode 100644
 +  account,
 +  app,
 +  joined,
++  routing,
++  ownedByViewer,
 +}: {
 +  readonly account: AccountId;
 +  readonly app: AppId;
 +  readonly joined?: Date | undefined;
++  /** What the pool showing this row does with the account, when the row is in a pool. */
++  readonly routing?: AccountUsageRouting | undefined;
++  /** Whether the person reading the row added this subscription. */
++  readonly ownedByViewer: boolean;
 +}) {
 +  const own = useRouteOffer(account);
++  // The pool says why it doesn't use a subscription that can't go through its owner's route.
++  if (routing?.reason === "route_unsupported")
++    return (
++      <p className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400">
++        <RouteDot tone="warn" />
++        {unsupportedRowText(ownedByViewer)}
++      </p>
++    );
 +  if (own !== undefined)
 +    return (
 +      <p className="text-xs text-muted-foreground">
@@ -2302,7 +2357,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx b/
  import { useAccountTraffic } from "./account-traffic.tsx";
  import { PoolCreditPolicy, usePoolAccountRouting } from "./pool-credit-policy.tsx";
  import { catalogAtom } from "../../contracts/api.ts";
-@@ -343,12 +344,19 @@
+@@ -343,12 +344,23 @@
            // Only accounts the caller can use; a shared account's own policy decides its usage.
            accountDetails: (account) =>
              usable(account) && (
@@ -2323,12 +2378,16 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx b/
 +                  account={account.id}
 +                  app={app.id}
 +                  joined={accountRow(account)?.account.createdAt}
++                  routing={routingOf(account.id)}
++                  ownedByViewer={links.some(
++                    (link) => link.account.id === account.id && link.linkedBy?.id === viewer,
++                  )}
 +                />
 +              </>
              ),
            accountPlan: (account) => usable(account) && <HostedAccountPlan account={account} />,
            accountRow,
-@@ -513,6 +521,11 @@
+@@ -513,6 +525,11 @@
            !canManage && canUse && deployed,
          )}
          yourAccounts={scopeAccounts("user", userLinks, canUse && deployed, notDeployed)}
@@ -2487,3 +2546,15 @@ diff --git a/apps/hosted/web/src/implementation/pages/connect-account.tsx b/apps
                  disabled={disabled}
                  onPendingChange={onPendingChange}
                  Failure={HostedFailure}
+diff --git a/packages/apps/src/contracts/account-observation.ts b/packages/apps/src/contracts/account-observation.ts
+--- a/packages/apps/src/contracts/account-observation.ts
++++ b/packages/apps/src/contracts/account-observation.ts
+@@ -80,6 +80,8 @@
+     "quota_exhausted",
+     "credential_unavailable",
+     "continuity_requires_reconnect",
++    // A routed owner's subscription that can't sign in or call through the route sends nothing.
++    "route_unsupported",
+   ]),
+   policy: UsageCreditPolicy,
+ });

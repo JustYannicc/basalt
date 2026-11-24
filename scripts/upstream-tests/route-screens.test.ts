@@ -3,7 +3,15 @@ import { test } from "node:test";
 import type { RouteOffer } from "../../.upstream/apps/hosted/server/src/contracts/route-policies.ts";
 
 const upstream = new URL("../../.upstream/", import.meta.url);
-const { exitName, relayCity, routeCondition, routeTone, teammatesNoteShown } = (await import(
+const {
+  exitName,
+  relayCity,
+  routeCondition,
+  routeTone,
+  teammatesNoteShown,
+  unsupportedNote,
+  unsupportedRowText,
+} = (await import(
   new URL("apps/hosted/web/src/implementation/pages/route-reading-state.ts", upstream).href
 )) as typeof import("../../.upstream/apps/hosted/web/src/implementation/pages/route-reading-state.ts");
 
@@ -77,4 +85,35 @@ test("the pool list's teammates sentence shows only when the viewer's own routed
     false,
     "no viewer",
   );
+});
+
+test("switching on says which subscriptions stop because they can't use the route yet", () => {
+  const pools: Record<string, string> = { app_pool: "Example pool", app_team: "Team pool" };
+  const name = (pool: string) => pools[pool] ?? pool;
+  const gemini = (pool: string, count: number) => ({ pool, provider: "Gemini CLI", count });
+  assert.equal(unsupportedNote([], name), undefined, "nothing stops, nothing said");
+  assert.equal(
+    unsupportedNote([gemini("app_pool", 1)], name),
+    "While routing is on, your Gemini CLI subscription in Example pool sends nothing: it can't use your route yet.",
+  );
+  assert.equal(
+    unsupportedNote([gemini("app_pool", 2)], name),
+    "While routing is on, your Gemini CLI subscriptions in Example pool send nothing: they can't use your route yet.",
+  );
+  assert.equal(
+    unsupportedNote([gemini("app_pool", 1), gemini("app_team", 1)], name),
+    "While routing is on, your Gemini CLI subscriptions in Example pool and Team pool send nothing: they can't use your route yet.",
+  );
+  assert.equal(
+    unsupportedNote(
+      [gemini("app_pool", 1), { pool: "app_pool", provider: "Qwen", count: 1 }],
+      name,
+    ),
+    "While routing is on, your Gemini CLI and Qwen subscriptions in Example pool send nothing: they can't use your route yet.",
+  );
+});
+
+test("a pool row says why it doesn't use a subscription, in the reader's words", () => {
+  assert.equal(unsupportedRowText(true), "Not used · can't use your route yet");
+  assert.equal(unsupportedRowText(false), "Not used · can't use its owner's route yet");
 });
