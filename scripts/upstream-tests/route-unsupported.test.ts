@@ -118,3 +118,25 @@ test("every provider plugin in the pool image is marked as making its credential
   for (const capability of availableProviderCapabilities.filter((item) => item.calls === "plugin"))
     assert.ok(capability.name, `${capability.backend} has a name people know it by`);
 });
+
+test("the host decodes a routing value whose reason is route_unsupported", async () => {
+  const { Schema } = await import("effect");
+  const { AccountUsageRouting } =
+    await import("../../.upstream/packages/apps/src/contracts/account-observation.ts");
+  const { PoolAccountRouting } =
+    await import("../../.upstream/apps/hosted/server/src/contracts/pool-usage.ts");
+  const routing = {
+    use: "blocked",
+    eligible: false,
+    reason: "route_unsupported",
+    policy: "last_resort",
+  };
+  assert.deepEqual(Schema.decodeUnknownSync(AccountUsageRouting)(routing), routing);
+  const pool = Schema.decodeUnknownSync(PoolAccountRouting)({
+    accountSelectionPolicy: "balanced",
+    usageCreditPolicy: "last_resort",
+    canEdit: false,
+    accounts: { acc_gem1: routing },
+  });
+  assert.equal(pool.accounts["acc_gem1" as never]?.reason, "route_unsupported");
+});

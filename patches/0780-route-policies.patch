@@ -2242,3 +2242,15 @@ diff --git a/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
    },
    ...(
      ["openai", "anthropic", "gemini", "vertex", "kimi", "xai", "meta", "openrouter"] as const
+diff --git a/packages/apps/src/contracts/account-observation.ts b/packages/apps/src/contracts/account-observation.ts
+--- a/packages/apps/src/contracts/account-observation.ts
++++ b/packages/apps/src/contracts/account-observation.ts
+@@ -80,6 +80,8 @@
+     "quota_exhausted",
+     "credential_unavailable",
+     "continuity_requires_reconnect",
++    // A route applies to the owner, and a Home plugin makes this credential's calls.
++    "route_unsupported",
+   ]),
+   policy: UsageCreditPolicy,
+ });
