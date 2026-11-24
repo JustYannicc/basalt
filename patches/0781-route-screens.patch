@@ -2256,7 +2256,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
  import { useEvictAppFrame } from "../components/app-frames.tsx";
  import { AppDetailLayout, appScreenTab } from "@executor-js/ui/dashboard/app-detail";
  import {
-@@ -218,6 +220,12 @@
+@@ -219,6 +221,12 @@
    });
    // Only callers who can use the app get its tab and its prewarmed frame.
    const screenApp = screenTab === "present" ? screenRecord : undefined;
@@ -2269,7 +2269,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
    // The layout keeps an opened app's document running across pages; losing the screen closes it.
    useEvictAppFrame(appId, screenTab === "absent");
    // Without a view in the URL, an app with a screen opens on it. The choice waits for that answer
-@@ -226,9 +234,9 @@
+@@ -227,9 +235,9 @@
      view ??
      (tool !== undefined
        ? "tools"
@@ -2281,7 +2281,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
            ? undefined
            : "overview");
    // Pages come from the active version's recorded declaration, in its order.
-@@ -282,7 +290,7 @@
+@@ -283,7 +291,7 @@
        app={screenRecord}
        view={selectedView}
        canInspectSource={canManage}
@@ -2290,7 +2290,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/host
        pages={pages}
        page={selectedPage?.key}
        sourceDisabledReason={sourceReason}
-@@ -348,6 +356,8 @@
+@@ -349,6 +357,8 @@
                />
              )}
            </>
@@ -2310,7 +2310,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx b/
  import { useAccountTraffic } from "./account-traffic.tsx";
  import { PoolCreditPolicy, usePoolAccountRouting } from "./pool-credit-policy.tsx";
  import { catalogAtom } from "../../contracts/api.ts";
-@@ -341,12 +342,19 @@
+@@ -343,12 +344,19 @@
            // Only accounts the caller can use; a shared account's own policy decides its usage.
            accountDetails: (account) =>
              usable(account) && (
@@ -2336,7 +2336,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx b/
              ),
            accountPlan: (account) => usable(account) && <HostedAccountPlan account={account} />,
            accountRow,
-@@ -501,6 +509,11 @@
+@@ -513,6 +521,11 @@
            !canManage && canUse && deployed,
          )}
          yourAccounts={scopeAccounts("user", userLinks, canUse && deployed, notDeployed)}
