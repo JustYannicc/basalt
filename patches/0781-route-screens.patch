@@ -2546,15 +2546,3 @@ diff --git a/apps/hosted/web/src/implementation/pages/connect-account.tsx b/apps
                  disabled={disabled}
                  onPendingChange={onPendingChange}
                  Failure={HostedFailure}
-diff --git a/packages/apps/src/contracts/account-observation.ts b/packages/apps/src/contracts/account-observation.ts
---- a/packages/apps/src/contracts/account-observation.ts
-+++ b/packages/apps/src/contracts/account-observation.ts
-@@ -80,6 +80,8 @@
-     "quota_exhausted",
-     "credential_unavailable",
-     "continuity_requires_reconnect",
-+    // A routed owner's subscription that can't sign in or call through the route sends nothing.
-+    "route_unsupported",
-   ]),
-   policy: UsageCreditPolicy,
- });

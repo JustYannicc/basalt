@@ -30,7 +30,6 @@ export interface AccountUsageRouting {
     | "usage_unknown"
     | "quota_exhausted"
     | "credential_unavailable"
-    | "continuity_requires_reconnect"
-    | "route_unsupported";
+    | "continuity_requires_reconnect";
   readonly policy: UsageCreditPolicy;
 }
