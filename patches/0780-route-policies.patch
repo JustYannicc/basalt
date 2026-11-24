@@ -1649,10 +1649,10 @@ diff --git a/apps/hosted/server/src/implementation/migrations.ts b/apps/hosted/s
  /** Schema ownership is separate even though auth and product share one Postgres database. */
  import type { BetterAuthOptions } from "better-auth";
  import { getMigrations } from "better-auth/db/migration";
-@@ -183,6 +184,7 @@
-   "20_account_changes": migrateAccountChanges,
-   "21_change_journal_prepare": prepareChangeJournal,
+@@ -185,6 +186,7 @@
    "23_account_traffic_changes": migrateAccountTrafficChanges,
+   // Step 20 ran once; its existing triggers call the reinstalled body.
+   "24_app_session_inserts": installAccountChangeFunction,
 +  "25_route_policies": migrateRoutePolicies,
  });
  
@@ -1680,7 +1680,7 @@ diff --git a/apps/hosted/server/src/implementation/resource-lifecycle.ts b/apps/
 diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
 --- a/apps/hosted/server/package.json
 +++ b/apps/hosted/server/package.json
-@@ -63,7 +63,11 @@
+@@ -64,7 +64,11 @@
      "./hosted-routes/contracts": "./src/contracts/hosted-routes.ts",
      "./pool-models": "./src/implementation/pool-models.ts",
      "./tool-policies": "./src/contracts/tool-policies.ts",
@@ -1707,7 +1707,7 @@ diff --git a/apps/hosted/cloud/src/implementation/migrations.ts b/apps/hosted/cl
  } from "./migration-guard.ts";
 +
 +// Basalt's route rules take the next Cloud step above the steps the journal has released.
-+const routePoliciesStep = "20_route_policies";
++const routePoliciesStep = "11_route_policies";
  
  /** Additive cloud tables; existing organizations and memberships are never changed. */
  export const migrateOnboarding = Effect.gen(function* () {
@@ -1733,7 +1733,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
  import {
    poolOrganizationReadPath,
    readPoolOrganization,
-@@ -732,6 +736,9 @@
+@@ -745,6 +749,9 @@
        HttpRouter.add("POST", poolMembershipReadPath, readNativePoolMembership).pipe(
          HttpRouter.provideRequest(executor),
        ),
