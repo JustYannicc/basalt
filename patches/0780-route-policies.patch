@@ -2,7 +2,7 @@ diff --git a/apps/hosted/server/src/contracts/route-policies.ts b/apps/hosted/se
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/contracts/route-policies.ts
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,284 @@
 +import { AccountId, AppId, JsonObject, StorageError } from "@executor-js/sdk/core";
 +import { ApiError } from "@executor-js/utils/api-error";
 +import { Schema } from "effect";
@@ -126,6 +126,13 @@ new file mode 100644
 +     * Tailscale API account: remove it, try to, or leave it in the tailnet as expired.
 +     */
 +    deviceRemoval: Schema.Literals(["will", "may", "wont"]),
++    /**
++     * The person's own subscriptions that send nothing while this route carries them under the
++     * default Everything rule, because their sign-in cannot go through a route yet.
++     */
++    unsupported: Schema.Array(
++      Schema.Struct({ pool: AppId, provider: Schema.String, count: Schema.Int }),
++    ),
 +  }))();
 +export type RouteOffer = typeof RouteOffer.Type;
 +
@@ -490,10 +497,10 @@ diff --git a/apps/hosted/server/src/implementation/route-policy-commands.ts b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policy-commands.ts
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,387 @@
 +import { Clock, Effect, Schema } from "effect";
 +import type { SqlClient } from "effect/sql";
-+import { StorageError } from "@executor-js/sdk/core";
++import { AppId, StorageError } from "@executor-js/sdk/core";
 +import {
 +  RouteNotPermitted,
 +  RoutePolicyConflict,
@@ -803,14 +810,95 @@ new file mode 100644
 +
 +/** The owner as one opaque string, the form I2 and I4 carry. Shaped so a level can be added. */
 +export const routeOwnerId = (owner: RouteOwner) => `org/${owner.organization}/user/${owner.user}`;
++
++/**
++ * The owner's own subscriptions that a route would stop: live Home subscriptions, signed in
++ * through a provider plugin, linked to one of the organization's pools, that the route would
++ * carry once switching on makes it the default for everything. A rule that keeps one direct
++ * leaves it out. Grouped by pool and by the provider's name.
++ */
++export const stoppedPluginSubscriptions = (
++  sql: SqlClient.SqlClient,
++  owner: RouteOwner,
++  route: RouteRef,
++  /** The name people see, by `${provider id} ${method}`; a method alone names many providers. */
++  plugins: ReadonlyMap<string, string>,
++) =>
++  Effect.gen(function* () {
++    if (plugins.size === 0) return [];
++    const methods = [...new Set([...plugins.keys()].map((key) => key.split(" ")[1]!))];
++    const found = yield* sql`select a.id as account, a.provider, a.method, link.app as pool
++      from executor_accounts a
++      join executor_account_acquisitions r on r.account = a.id
++        and r.driver = 'basalt-home' and r.removal is null
++      join hosted_account_access p on p.account_id = a.id
++      join hosted_app_account_links link on link.account = a.id and link.subject is null
++      join organization o on o.id = p.organization_id
++      cross join lateral jsonb_each(coalesce(o.metadata::jsonb -> 'basaltPools', '{}'::jsonb)) entry
++      where entry.value ->> 'app' = link.app and p.organization_id = ${owner.organization}
++        and (case when p.kind = 'personal' then p.personal_user_id else p.creator_id end) = ${owner.user}
++        and ${sql.in("a.method", methods)}
++      order by link.app, a.id`.pipe(
++      Effect.flatMap(
++        Schema.decodeUnknownEffect(
++          Schema.Array(
++            Schema.Struct({
++              account: Schema.String,
++              provider: Schema.String,
++              method: Schema.String,
++              pool: AppId,
++            }),
++          ),
++        ),
++      ),
++      Effect.mapError(() => new StorageError()),
++    );
++    const rows = found.flatMap((row) => {
++      const provider = plugins.get(`${row.provider} ${row.method}`);
++      return provider === undefined ? [] : [{ ...row, provider }];
++    });
++    if (rows.length === 0) return [];
++    // The rules as switching on would leave them: the one default rule now uses this route.
++    const rules = (yield* readRoutePolicies(sql, owner)).filter(
++      (rule) => rule.origin !== "default",
++    );
++    const withDefault: RoutePolicy[] = [
++      ...rules,
++      {
++        id: "switch-on",
++        target: { kind: "everything" },
++        route,
++        origin: "default",
++        revision: 1,
++        revoked: false,
++        actor: owner.user,
++        updatedAt: 0,
++      },
++    ];
++    const groups = new Map<string, { pool: AppId; provider: string; count: number }>();
++    for (const row of rows) {
++      const chosen = resolveRoute(withDefault, { account: row.account, app: row.pool }, 0).route;
++      if (!sameRoute(chosen, route)) continue;
++      const key = JSON.stringify([row.pool, row.provider]);
++      const group = groups.get(key) ?? { pool: row.pool, provider: row.provider, count: 0 };
++      groups.set(key, { ...group, count: group.count + 1 });
++    }
++    return [...groups.values()];
++  });
 diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/hosted/server/src/implementation/route-policies.ts
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,342 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
-+import { AccountAcquisitionHost, AccountId, StorageError } from "@executor-js/sdk/core";
-+import { Config, Effect, Option, Redacted, Schema } from "effect";
++import {
++  AccountAcquisitionHost,
++  AccountId,
++  identifyProvider,
++  StorageError,
++} from "@executor-js/sdk/core";
++import { providerDeclaration } from "apps/host";
++import { Config, Crypto, Effect, Option, Redacted, Schema } from "effect";
 +import { CurrentPrincipal, CurrentUserId } from "../contracts/auth.ts";
 +import { HostedExecutor } from "../contracts/executor.ts";
 +import { GroupDatabase } from "../contracts/groups.ts";
@@ -834,9 +922,42 @@ new file mode 100644
 +  type ResourceAuthority,
 +} from "./resource-policy.ts";
 +import { routeStepTimeoutMs, routeWire, type RouteWire } from "./route-acquisition.ts";
-+import { routePolicyCommands, type RouteControl } from "./route-policy-commands.ts";
++import {
++  routePolicyCommands,
++  stoppedPluginSubscriptions,
++  type RouteControl,
++} from "./route-policy-commands.ts";
++import { availableProviderCapabilities } from "./pool-provider-capabilities.ts";
++import { acquisitionProviders } from "./pool-provider-definitions.ts";
 +
 +const routeDriver = "basalt-route";
++
++/**
++ * Credentials whose calls a Home plugin makes, by `${provider id} ${method}` with the name people
++ * know them by. A method alone names many providers, so each provider's stored identity is used,
++ * the current one and the one earlier versions derived.
++ */
++export const pluginCredentials = Effect.gen(function* () {
++  const crypto = Crypto.make({
++    randomBytes: (size) => globalThis.crypto.getRandomValues(new Uint8Array(size)),
++    digest: (algorithm, data) =>
++      Effect.promise(
++        async () =>
++          new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, new Uint8Array(data))),
++      ),
++  });
++  const named = new Map<string, string>();
++  for (const capability of availableProviderCapabilities) {
++    if (capability.calls !== "plugin") continue;
++    const definition = yield* providerDeclaration(
++      acquisitionProviders[capability.lab as keyof typeof acquisitionProviders],
++    );
++    const identified = yield* identifyProvider(definition, crypto);
++    for (const provider of new Set([identified.identity, identified.legacy]))
++      named.set(`${provider} ${capability.method}`, capability.name ?? capability.method);
++  }
++  return named;
++}).pipe(Effect.mapError(() => new StorageError()));
 +const fallbackLabel = "Tailnet device";
 +
 +/** A route account must be the caller's own device account: personal, theirs, and a route. */
@@ -1047,6 +1168,7 @@ new file mode 100644
 +        and p.organization_id = ${actor.organization} and p.kind = 'personal' and p.personal_user_id = ${actor.user}
 +      order by a.id`.pipe(Effect.mapError(() => new StorageError()));
 +    const shares = yield* sharesWithTeammates;
++    const plugins = yield* pluginCredentials;
 +    const routes = yield* Effect.forEach(
 +      rows,
 +      (row) =>
@@ -1085,6 +1207,12 @@ new file mode 100644
 +            // Disconnect only logs the device out until a reviewed delete ships, so the device
 +            // stays in the tailnet as expired and the confirmation says so.
 +            deviceRemoval: "wont",
++            unsupported: yield* stoppedPluginSubscriptions(
++              sql,
++              { organization: actor.organization, user: actor.user },
++              { account: route.account },
++              plugins,
++            ),
 +          } satisfies RouteOffer;
 +        }).pipe(
 +          // A row that is no longer this person's route is left out; a storage error fails.
@@ -2079,3 +2207,38 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-acquisition.ts b
      },
      ...(oauth ? {} : { mirror: mirror.mirror }),
      ...(imports?.loginFile !== undefined &&
+diff --git a/apps/hosted/server/src/implementation/pool-provider-capabilities.ts b/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
+--- a/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
++++ b/apps/hosted/server/src/implementation/pool-provider-capabilities.ts
+@@ -13,6 +13,13 @@
+     | "credential-mirror"
+     | "unavailable";
+   readonly reason?: string;
++  /**
++   * A Home plugin makes this credential's calls, and a plugin cannot carry a route yet, so while
++   * a route applies to its owner the credential sends nothing.
++   */
++  readonly calls?: "plugin";
++  /** The name people know a plugin-called credential by, such as "Gemini CLI". */
++  readonly name?: string;
+ }
+ 
+ const oauth = (
+@@ -31,7 +38,7 @@
+ export const availableProviderCapabilities: readonly ProviderCapability[] = [
+   oauth("openai", "codex", "codex", "home"),
+   oauth("anthropic", "claude", "claude", "home"),
+-  oauth("gemini", "geminiCli", "gemini-cli", "none"),
++  { ...oauth("gemini", "geminiCli", "gemini-cli", "none"), calls: "plugin", name: "Gemini CLI" },
+   oauth("antigravity", "antigravity", "antigravity", "home"),
+   oauth("kimi", "kimi", "kimi", "home"),
+   oauth("kimi", "kimi-ai", "kimi-ai", "none"),
+@@ -45,6 +52,8 @@
+     protocol: "typesafe-systemone",
+     quota: "none",
+     connection: "token-mirror",
++    calls: "plugin",
++    name: "TypeSafe",
+   },
+   ...(
+     ["openai", "anthropic", "gemini", "vertex", "kimi", "xai", "meta", "openrouter"] as const

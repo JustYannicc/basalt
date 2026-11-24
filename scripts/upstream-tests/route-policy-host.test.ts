@@ -150,3 +150,40 @@ test("joining and selecting may wait for a cold gateway; reads do not", async ()
   );
   assert.equal(registration?.stepTimeoutMs, routeStepTimeoutMs);
 });
+
+test("plugin-called credentials are keyed by the identity their accounts are stored under", async () => {
+  const { pluginCredentials } = (await import(
+    new URL("route-policies.ts", implementation).href
+  )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policies.ts");
+  const { acquisitionProviders } = (await import(
+    new URL("pool-provider-definitions.ts", implementation).href
+  )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/pool-provider-definitions.ts");
+  const { providerDeclaration } = await import("../../.upstream/packages/apps/src/host.ts");
+  const { identifyProvider } = await import("../../.upstream/packages/sdk/src/core.ts");
+  const { Crypto } = await import("effect");
+  const crypto = Crypto.make({
+    randomBytes: (size) => new Uint8Array(size),
+    digest: (_algorithm, data) =>
+      Effect.succeed(new Uint8Array(createHash("sha256").update(data).digest())),
+  });
+  const identity = (lab: "gemini" | "jev") =>
+    Effect.runPromise(
+      providerDeclaration(acquisitionProviders[lab]).pipe(
+        Effect.flatMap((definition) => identifyProvider(definition, crypto)),
+      ),
+    );
+  const named = await Effect.runPromise(pluginCredentials);
+  const gemini = await identity("gemini");
+  const jev = await identity("jev");
+  assert.equal(named.get(`${gemini.identity} geminiCli`), "Gemini CLI");
+  assert.equal(named.get(`${jev.identity} apiKey`), "TypeSafe");
+  // No other provider's API key is named, though it shares TypeSafe's method.
+  const openai = (
+    await Effect.runPromise(
+      providerDeclaration(acquisitionProviders.openai).pipe(
+        Effect.flatMap((definition) => identifyProvider(definition, crypto)),
+      ),
+    )
+  ).identity;
+  assert.equal(named.has(`${openai} apiKey`), false);
+});
