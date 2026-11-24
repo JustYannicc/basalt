@@ -324,7 +324,8 @@ test("hosted step 24 reinstalls the trigger body on a database that already ran 
         select id, 'recorded' from generate_series(1, 23) id`;
       yield* hostedProductMigrations;
       assert.deepEqual(
-        yield* sql`select migration_id, name from private_hosted_migrations where migration_id > 23`,
+        // Later steps run too; this checks only that step 24 ran on top of step 20.
+        yield* sql`select migration_id, name from private_hosted_migrations where migration_id = 24`,
         [{ migration_id: 24, name: "app_session_inserts" }],
       );
       const installed = yield* body();
