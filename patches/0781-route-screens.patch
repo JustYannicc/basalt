@@ -241,8 +241,8 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
-@@ -0,0 +1,241 @@
-+import type { ReactNode } from "react";
+@@ -0,0 +1,233 @@
++import { useState, type ReactNode } from "react";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Button } from "@executor-js/ui/components/button";
 +import { LocalTime, relativeMoment } from "@executor-js/ui/components/local-time";
@@ -268,31 +268,23 @@ new file mode 100644
 +
 +const dayOf = (at: number) => new Date(at).toDateString();
 +/** Today's moments show the time alone; others show the day too. */
-+export function RouteMoment({
-+  at,
-+  now = Date.now(),
-+}: {
-+  readonly at: number;
-+  readonly now?: number;
-+}) {
-+  return dayOf(at) === dayOf(now) ? (
++export function RouteMoment({ at, now }: { readonly at: number; readonly now?: number }) {
++  // The moment this rendered first; a reading refreshes often enough to roll the day over.
++  const [rendered] = useState(() => Date.now());
++  return dayOf(at) === dayOf(now ?? rendered) ? (
 +    <LocalTime value={at} options={{ hour: "2-digit", minute: "2-digit" }} />
 +  ) : (
 +    <LocalTime value={at} />
 +  );
 +}
 +/** How long ago, as "2 minutes ago"; a moment under a minute old reads "just now". */
-+export function RelativeMoment({
-+  at,
-+  now = Date.now(),
-+}: {
-+  readonly at: number;
-+  readonly now?: number;
-+}) {
++export function RelativeMoment({ at, now }: { readonly at: number; readonly now?: number }) {
 +  const format = useDisplayFormat();
++  const [rendered] = useState(() => Date.now());
++  const current = now ?? rendered;
 +  return (
 +    <time dateTime={new Date(at).toISOString()} suppressHydrationWarning>
-+      {now - at < 60_000 ? "just now" : relativeMoment(at, now, format.locale)}
++      {current - at < 60_000 ? "just now" : relativeMoment(at, current, format.locale)}
 +    </time>
 +  );
 +}
