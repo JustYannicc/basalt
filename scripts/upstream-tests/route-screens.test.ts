@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RouteOffer } from "../../.upstream/apps/hosted/server/src/contracts/route-policies.ts";
+import type { AppId } from "../../.upstream/packages/sdk/src/core.ts";
 
 const upstream = new URL("../../.upstream/", import.meta.url);
 const {
@@ -90,7 +91,12 @@ test("the pool list's teammates sentence shows only when the viewer's own routed
 test("switching on says which subscriptions stop because they can't use the route yet", () => {
   const pools: Record<string, string> = { app_pool: "Example pool", app_team: "Team pool" };
   const name = (pool: string) => pools[pool] ?? pool;
-  const gemini = (pool: string, count: number) => ({ pool, provider: "Gemini CLI", count });
+  const app = (id: string) => id as AppId;
+  const gemini = (pool: string, count: number) => ({
+    pool: app(pool),
+    provider: "Gemini CLI",
+    count,
+  });
   assert.equal(unsupportedNote([], name), undefined, "nothing stops, nothing said");
   assert.equal(
     unsupportedNote([gemini("app_pool", 1)], name),
@@ -106,7 +112,7 @@ test("switching on says which subscriptions stop because they can't use the rout
   );
   assert.equal(
     unsupportedNote(
-      [gemini("app_pool", 1), { pool: "app_pool", provider: "TypeSafe", count: 1 }],
+      [gemini("app_pool", 1), { pool: app("app_pool"), provider: "TypeSafe", count: 1 }],
       name,
     ),
     "While routing is on, your Gemini CLI and TypeSafe subscriptions in Example pool send nothing: they can't use your route yet.",
