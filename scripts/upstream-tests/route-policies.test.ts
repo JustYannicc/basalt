@@ -49,7 +49,7 @@ const gateway = (refuse = false) => {
   };
 };
 
-const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, never>): Promise<A> =>
+const run = <A, E>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, E, never>): Promise<A> =>
   Effect.runPromise(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -64,7 +64,7 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
       yield* sql`insert into executor_accounts values ('acc_tailnet1'), ('acc_tailnet2')`;
       yield* migrateRoutePolicies;
       return yield* body(sql);
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<A, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
 
 const commands = (sql: SqlClient.SqlClient, who = owner, routes = gateway()) =>

@@ -52,7 +52,7 @@ const ports = {
 };
 
 /** Seven rule changes, so the revision is the fixture's: the user's route ends switched on. */
-const seeded = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, never>) =>
+const seeded = <A, E>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, E, never>) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -82,7 +82,7 @@ const seeded = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown,
       yield* mine.revoke(app.id, app.revision);
       assert.equal(yield* routePolicyRevision(sql), fixture.resolve.response.body.revision);
       return yield* body(sql);
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<A, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
 
 const answer = (

@@ -20,6 +20,7 @@ import {
   tailnetDevice,
 } from "../../.upstream/apps/hosted/server/src/implementation/route-acquisition.ts";
 import { openEnvelope } from "../../src/pool/token.ts";
+import { failing } from "./route-driver-view.ts";
 
 const signingKey = "ab".repeat(32);
 const crypto = Crypto.make({
@@ -87,7 +88,7 @@ const receiver = (script: { tailnet?: string | null; refuse?: boolean; reading?:
   return { seen, fetch: fetch as typeof globalThis.fetch };
 };
 
-const driverFor = async (fake: ReturnType<typeof receiver>) => {
+const registrationFor = async (fake: ReturnType<typeof receiver>) => {
   const [registration] = await Effect.runPromise(
     routeAcquisitionRegistration(Option.some(Redacted.make(signingKey)), "https://pool.example", {
       app: "app_tailscale",
@@ -97,6 +98,9 @@ const driverFor = async (fake: ReturnType<typeof receiver>) => {
   assert.ok(registration);
   return registration;
 };
+const driverFor = async (fake: ReturnType<typeof receiver>) => ({
+  driver: failing((await registrationFor(fake)).driver),
+});
 const owner = "organization:org-a" as OwnerId;
 const provider = "provider" as ProviderId;
 const context: AccountAcquisitionContext = {
@@ -109,7 +113,7 @@ const context: AccountAcquisitionContext = {
   signal: new AbortController().signal,
   fetch: globalThis.fetch,
 };
-const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(effect);
+const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
 const saved = (routeId: string, account = "acc_device1"): AccountAcquisitionAccountContext => ({
   ...context,
   actor: undefined,
@@ -128,7 +132,7 @@ const saved = (routeId: string, account = "acc_device1"): AccountAcquisitionAcco
 });
 
 test("the Tailscale app's device method resolves to the route driver by provider identity", async () => {
-  const registration = await driverFor(receiver());
+  const registration = await registrationFor(receiver());
   // The catalog package declares its own copy; identity ignores labels and hosts, not the name.
   const declared = defineProvider({
     name: "Tailnet device",
@@ -265,7 +269,9 @@ test("a malformed request is not retried and a reply of the wrong shape fails cl
     }).pipe(Effect.provideService(Crypto.Crypto, crypto));
   const receipt = async (body: unknown, status?: number) => {
     const [registration] = await Effect.runPromise(answering(body, status));
-    const failure = (await Effect.runPromise(Effect.flip(registration!.driver.start(context)))) as {
+    const failure = (await Effect.runPromise(
+      Effect.flip(failing(registration!.driver).start(context)),
+    )) as {
       receipt?: { errorClass: string; retryable: boolean };
     };
     return failure.receipt;
@@ -289,7 +295,7 @@ test("a malformed request is not retried and a reply of the wrong shape fails cl
 
 test("a refused step fails closed with a receipt and no route names", async () => {
   const { driver } = await driverFor(receiver({ refuse: true }));
-  const failure = (await Effect.runPromise(Effect.flip(driver.start(context)))) as {
+  const failure = (await Effect.runPromise(Effect.flip(driver.start(context)))) as Error & {
     _tag: string;
     receipt?: { errorClass: string; retryable: boolean };
   };

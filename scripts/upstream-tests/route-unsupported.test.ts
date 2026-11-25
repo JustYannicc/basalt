@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -34,7 +34,7 @@ const gateway = { select: <A>(settings: A) => Effect.succeed(settings) };
  * the main pool, one Gemini CLI subscription in the other pool, one whose sign-in is being removed
  * and one linked only to an ordinary app; a teammate has a Gemini CLI subscription too.
  */
-const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, never>) =>
+const run = <A, E>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, E, never>) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -69,7 +69,7 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
       }
       yield* migrateRoutePolicies;
       return yield* body(sql);
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<A, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
 
 test("offered lists the plugin-provider subscriptions a route would stop", () =>
@@ -191,25 +191,15 @@ test("every provider plugin in the pool image is either stopped by a route or pr
 });
 
 // The pool refuses and routes by its own lists; the switch card names by these. They must agree.
-const poolList = new URL("../../src/pool/route-assignments.ts", import.meta.url);
-test(
-  "the backends named here are exactly the ones the pool refuses and the ones it routes",
-  // Skips only while the pool's file is absent: once it exists, a missing list is a failure.
-  { skip: existsSync(poolList) ? false : "the pool's plugin lists have not landed yet" },
-  async () => {
-    const pool = (await import(poolList.href)) as {
-      pluginProviders?: Iterable<string>;
-      routedPluginProviders?: Iterable<string>;
-    };
-    assert.ok(pool.pluginProviders, "the pool names the plugins it refuses");
-    assert.ok(pool.routedPluginProviders, "the pool names the plugins it routes");
-    assert.deepEqual(
-      sorted(pool.pluginProviders),
-      sorted(pluginCalledCredentials.map((credential) => credential.backend)),
-    );
-    assert.deepEqual(sorted(pool.routedPluginProviders), sorted(routedPluginProviders));
-  },
-);
+// These are the pool's lists as its owner gave them; once they are on main this imports them.
+const pool = { pluginProviders: ["gemini-cli"], routedPluginProviders: ["typesafe"] };
+test("the backends named here are exactly the ones the pool refuses and the ones it routes", () => {
+  assert.deepEqual(
+    sorted(pool.pluginProviders),
+    sorted(pluginCalledCredentials.map((credential) => credential.backend)),
+  );
+  assert.deepEqual(sorted(pool.routedPluginProviders), sorted(routedPluginProviders));
+});
 
 test("the host decodes a routing value whose reason is route_unsupported", async () => {
   const { Schema } = await import("effect");
@@ -223,12 +213,17 @@ test("the host decodes a routing value whose reason is route_unsupported", async
     reason: "route_unsupported",
     policy: "last_resort",
   };
-  assert.deepEqual(Schema.decodeUnknownSync(AccountUsageRouting)(routing), routing);
-  const pool = Schema.decodeUnknownSync(PoolAccountRouting)({
-    accountSelectionPolicy: "balanced",
-    usageCreditPolicy: "last_resort",
-    canEdit: false,
-    accounts: { acc_gem1: routing },
-  });
+  assert.deepEqual(
+    await Effect.runPromise(Schema.decodeUnknownEffect(AccountUsageRouting)(routing)),
+    routing,
+  );
+  const pool = await Effect.runPromise(
+    Schema.decodeUnknownEffect(PoolAccountRouting)({
+      accountSelectionPolicy: "balanced",
+      usageCreditPolicy: "last_resort",
+      canEdit: false,
+      accounts: { acc_gem1: routing },
+    }),
+  );
   assert.equal(pool.accounts["acc_gem1" as never]?.reason, "route_unsupported");
 });

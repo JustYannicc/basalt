@@ -18,6 +18,7 @@ import {
   routeSignInUnsupportedMessage,
 } from "../../.upstream/apps/hosted/server/src/implementation/pool-account-acquisition.ts";
 import { openEnvelope } from "../../src/pool/token.ts";
+import { failing } from "./route-driver-view.ts";
 
 const acc = (id: string) => id as AccountId;
 const appId = (id: string) => id as AppId;
@@ -30,7 +31,7 @@ const routeId = (_organization: string, account: string) =>
   Effect.succeed(account === device.account ? routed.routeId : null);
 
 /** An organization with two pools; rules belong to the person signing in unless said otherwise. */
-const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, never>) =>
+const run = <A, E>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, E, never>) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -46,7 +47,7 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
       yield* sql`insert into executor_accounts values ('acc_device1')`;
       yield* migrateRoutePolicies;
       return yield* body(sql);
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<A, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
 const rules = (sql: SqlClient.SqlClient, who = person) =>
   routePolicyCommands(sql, who, allow, gateway);
@@ -174,7 +175,12 @@ const claude = async (answer: (claims: Record<string, unknown>) => Response) => 
       return answer(claims);
     }) as typeof globalThis.fetch,
   };
-  return { options, registration, context, seen };
+  return {
+    options,
+    registration: { ...registration, driver: failing(registration.driver) },
+    context,
+    seen,
+  };
 };
 const opened = () =>
   Response.json({ session: "home-session", url: "https://provider.invalid/authorize" });
@@ -184,7 +190,7 @@ test("the Home sign-in start carries the hints, and only when the host supplied 
   const hinted = withRouteMirrorHints(
     options,
     {
-      mirror: () => Effect.succeed(undefined),
+      mirror: () => Effect.undefined,
       start: (started) =>
         Effect.succeed(
           started.actor === person.user ? { hasRules: true, route: routed } : undefined,
@@ -194,9 +200,9 @@ test("the Home sign-in start carries the hints, and only when the host supplied 
   );
   const plain = options.registrations.find((entry) => entry.method === "claude")!;
   const wrapped = hinted.registrations.find((entry) => entry.method === "claude")!;
-  await Effect.runPromise(plain.driver.start({ ...context }));
-  await Effect.runPromise(wrapped.driver.start({ ...context }));
-  await Effect.runPromise(wrapped.driver.start({ ...context, actor: "user-b" }));
+  await Effect.runPromise(failing(plain.driver).start({ ...context }));
+  await Effect.runPromise(failing(wrapped.driver).start({ ...context }));
+  await Effect.runPromise(failing(wrapped.driver).start({ ...context, actor: "user-b" }));
   assert.equal("hasRules" in seen[0]!, false);
   assert.deepEqual([seen[1]!.hasRules, seen[1]!.route], [true, routed]);
   assert.equal("hasRules" in seen[2]!, false);
@@ -227,14 +233,14 @@ test("an imported login file carries the hints too", async () => {
     } as never,
     {
       mirror: () => Effect.succeed({ hasRules: true, route: routed }),
-      start: () => Effect.succeed(undefined),
+      start: () => Effect.undefined,
     },
     routeMirrorHintsKey,
   );
   await Effect.runPromise(
-    options.registrations[0]!.driver.importCredentials!({
+    failing(options.registrations[0]!.driver).importCredentials!({
       binding: { account: "acc_imported" },
-    } as never) as Effect.Effect<void, unknown>,
+    } as never),
   );
   assert.deepEqual(seen, [{ hasRules: true, route: routed }]);
 });

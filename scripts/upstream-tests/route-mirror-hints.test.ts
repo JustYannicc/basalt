@@ -16,6 +16,7 @@ import {
   routeMirrorHintsKey,
 } from "../../.upstream/apps/hosted/server/src/implementation/account-key-mirror.ts";
 import { openEnvelope } from "../../src/pool/token.ts";
+import { failing } from "./route-driver-view.ts";
 
 const acc = (id: string) => id as AccountId;
 const appId = (id: string) => id as AppId;
@@ -28,7 +29,7 @@ const routeId = (_organization: string, account: string) =>
   Effect.succeed(account === device.account ? "rt_aaaaaaaaaaaaaaaaaaaaaaaaaa" : null);
 
 /** One person who contributes `credential`, in an organization with one pool app. */
-const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, never>) =>
+const run = <A, E>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, E, never>) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -42,7 +43,7 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
       yield* sql`insert into hosted_account_access values ('acc_cred1', 'org-a', 'user-a', 'personal', 'user-a')`;
       yield* migrateRoutePolicies;
       return yield* body(sql);
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<A, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
 const rules = (sql: SqlClient.SqlClient) => routePolicyCommands(sql, owner, allow, gateway);
 const hints = (sql: SqlClient.SqlClient) => routeMirrorHints(sql, credential, routeId);
@@ -187,7 +188,7 @@ const fixture = JSON.parse(
 const fixtureOwner = { organization: "example-organization", user: "example-user" };
 
 /** The same person and pool as the fixture, with the rules each case names. */
-const fixtureRun = (setup: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown, never>) =>
+const fixtureRun = (setup: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, Error, never>) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -204,29 +205,28 @@ const fixtureRun = (setup: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, 
       return yield* routeMirrorHints(sql, credential, (_organization, account) =>
         Effect.succeed(account === device.account ? fixture.routeId : null),
       );
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<unknown, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
 const mine = (sql: SqlClient.SqlClient) => routePolicyCommands(sql, fixtureOwner, allow, gateway);
 const save = (sql: SqlClient.SqlClient, target: object, route: "direct" | typeof device) =>
   mine(sql).save({ target: target as never, route, origin: "person" });
-const setups: Record<string, (sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown, never>> =
-  {
-    "host route written at once": (sql) =>
+const setups: Record<string, (sql: SqlClient.SqlClient) => Effect.Effect<unknown, Error, never>> = {
+  "host route written at once": (sql) =>
+    mine(sql).switchOn({ ...device, exitId: "exit-1", whenDown: "stop" }),
+  "owner has rules, account and everything levels say direct": (sql) =>
+    Effect.andThen(
       mine(sql).switchOn({ ...device, exitId: "exit-1", whenDown: "stop" }),
-    "owner has rules, account and everything levels say direct": (sql) =>
-      Effect.andThen(
-        mine(sql).switchOn({ ...device, exitId: "exit-1", whenDown: "stop" }),
-        save(sql, { kind: "account", account: acc(credential) }, "direct"),
-      ),
-    "owner has only pool-app rules and no pool claims it yet": (sql) =>
+      save(sql, { kind: "account", account: acc(credential) }, "direct"),
+    ),
+  "owner has only pool-app rules and no pool claims it yet": (sql) =>
+    save(sql, { kind: "app", app: appId("app_pool") }, device),
+  "everything says direct but a pool-app rule routes: route omitted, held": (sql) =>
+    Effect.andThen(
+      save(sql, { kind: "everything" }, "direct"),
       save(sql, { kind: "app", app: appId("app_pool") }, device),
-    "everything says direct but a pool-app rule routes: route omitted, held": (sql) =>
-      Effect.andThen(
-        save(sql, { kind: "everything" }, "direct"),
-        save(sql, { kind: "app", app: appId("app_pool") }, device),
-      ),
-    "owner has no routing rule": (sql) => save(sql, { kind: "everything" }, "direct"),
-  };
+    ),
+  "owner has no routing rule": (sql) => save(sql, { kind: "everything" }, "direct"),
+};
 
 for (const item of fixture.cases) {
   if (item.name === "host without the fields") continue;
@@ -253,7 +253,7 @@ test("hints with the route tables missing send no fields and the mirror succeeds
       yield* sql`create table hosted_account_access (account_id text primary key,
         organization_id text not null, creator_id text, kind text not null, personal_user_id text)`;
       return yield* routeMirrorHints(sql, credential, routeId);
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<unknown, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
   assert.equal(found, undefined);
   const { mirror } = homeAccountKeyMirror({
@@ -282,7 +282,7 @@ test("hints with the route tables missing send no fields and the mirror succeeds
         },
       ],
     } as never,
-    { mirror: () => Effect.succeed(undefined), start: () => Effect.succeed(undefined) },
+    { mirror: () => Effect.undefined, start: () => Effect.undefined },
     routeMirrorHintsKey,
   );
   const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -291,14 +291,14 @@ test("hints with the route tables missing send no fields and the mirror succeeds
     return new Response(null, { status: 204 });
   }) as typeof globalThis.fetch;
   await Effect.runPromise(
-    options.registrations[0]!.driver.mirror!({
+    failing(options.registrations[0]!.driver).mirror!({
       binding: { account: credential },
       reference: Redacted.make("ref-1"),
       fields: Redacted.make({ token: "secret-value" }),
       deadline: Date.now() + 10_000,
       signal: new AbortController().signal,
       fetch,
-    } as never) as Effect.Effect<void, unknown>,
+    } as never),
   );
   assert.equal(sent.length, 1);
   assert.equal("hasRules" in sent[0]!, false);
@@ -312,7 +312,7 @@ test("any other database error still fails the mirror, never sends it without hi
       // The route tables exist but the contributor's table does not: a real storage failure.
       yield* migrateRoutePoliciesWithoutOrganization(sql);
       return yield* Effect.flip(routeMirrorHints(sql, credential, routeId));
-    }).pipe(Effect.provide(pgliteLayer())) as Effect.Effect<{ _tag: string }, unknown>,
+    }).pipe(Effect.provide(pgliteLayer())),
   );
   assert.equal(failed._tag, "StorageError");
 });
