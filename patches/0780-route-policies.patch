@@ -892,7 +892,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/host
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,355 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
 +import {
 +  AccountAcquisitionHost,
@@ -935,14 +935,21 @@ new file mode 100644
 +const routeDriver = "basalt-route";
 +
 +/**
-+ * The pool credentials whose model calls a Home plugin makes, by the plugin's backend name. A
-+ * plugin cannot carry a route yet, so while a route applies to their owner they send nothing.
-+ * A test keeps this list equal to the provider plugins the pool image ships.
++ * The pool credentials whose model calls a Home plugin makes, by the plugin's backend name. A test
++ * keeps this list equal to the provider plugins the pool image ships.
 + */
-+export const pluginCalledCredentials = [
++export const imageProviderPlugins = [
 +  { backend: "gemini-cli", lab: "gemini", method: "geminiCli", name: "Gemini CLI" },
 +  { backend: "typesafe", lab: "jev", method: "apiKey", name: "TypeSafe" },
 +] as const;
++
++/** Plugins whose every network path is proven to go through the route, so routing keeps them. */
++export const routedPluginProviders: ReadonlySet<string> = new Set(["typesafe"]);
++
++/** The rest cannot carry a route yet: while a route applies to their owner they send nothing. */
++export const pluginCalledCredentials = imageProviderPlugins.filter(
++  (credential) => !routedPluginProviders.has(credential.backend),
++);
 +
 +/**
 + * Credentials whose calls a Home plugin makes, by `${provider id} ${method}` with the name people

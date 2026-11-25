@@ -11,7 +11,11 @@ import {
 } from "../../.upstream/apps/hosted/server/src/implementation/route-policy-commands.ts";
 import { migrateRoutePolicies } from "../../.upstream/apps/hosted/server/src/implementation/route-policy-store.ts";
 import { availableProviderCapabilities } from "../../.upstream/apps/hosted/server/src/implementation/pool-provider-capabilities.ts";
-import { pluginCalledCredentials } from "../../.upstream/apps/hosted/server/src/implementation/route-policies.ts";
+import {
+  imageProviderPlugins,
+  pluginCalledCredentials,
+  routedPluginProviders,
+} from "../../.upstream/apps/hosted/server/src/implementation/route-policies.ts";
 
 const acc = (id: string) => id as AccountId;
 const owner = { organization: "org-a", user: "user-a" };
@@ -123,7 +127,7 @@ test("a shared subscription counts for its creator, and switching on replaces th
 /** Home plugins in the pool image that make no model calls of their own. */
 const notProviders = new Set(["basalt-native-policy"]);
 
-test("every provider plugin in the pool image is marked as making its credentials' calls", () => {
+test("every provider plugin in the pool image is either stopped by a route or proven to carry it", () => {
   const image = readFileSync(new URL("../../containers/pool/Dockerfile", import.meta.url), "utf8");
   // Anything put into the plugin directory must be one named plugin file; a directory copy or a
   // shell copy would add a plugin this list cannot see. Reading the directory, as probes do, is fine.
@@ -143,10 +147,18 @@ test("every provider plugin in the pool image is marked as making its credential
   );
   assert.ok(shipped.size > 0, "the image ships plugins");
   const providers = [...shipped].filter((plugin) => !notProviders.has(plugin)).sort();
-  const marked = pluginCalledCredentials.map((credential) => credential.backend).sort();
+  const marked = imageProviderPlugins.map((credential) => credential.backend).sort();
   assert.deepEqual(marked, providers);
+  // Each plugin is either stopped while routed or proven, never both, and proven names a plugin.
+  assert.deepEqual(
+    [
+      ...pluginCalledCredentials.map((credential) => credential.backend),
+      ...routedPluginProviders,
+    ].sort(),
+    providers,
+  );
   // Each listed credential is one the pool really offers, with the same backend.
-  for (const credential of pluginCalledCredentials)
+  for (const credential of imageProviderPlugins)
     assert.ok(
       availableProviderCapabilities.some(
         (capability) =>
@@ -157,29 +169,38 @@ test("every provider plugin in the pool image is marked as making its credential
       `${credential.backend} is a pool credential`,
     );
   // And every pool credential on a plugin backend is listed, one to one, whatever its method.
-  const listed = new Set(pluginCalledCredentials.map((item) => `${item.lab} ${item.method}`));
+  const listed = new Set(imageProviderPlugins.map((item) => `${item.lab} ${item.method}`));
   for (const capability of availableProviderCapabilities)
     if (capability.backend !== undefined && providers.includes(capability.backend))
       assert.ok(
         listed.has(`${capability.lab} ${capability.method}`),
         `${capability.lab} ${capability.method} on ${capability.backend} is listed`,
       );
-  assert.equal(listed.size, pluginCalledCredentials.length);
+  assert.equal(listed.size, imageProviderPlugins.length);
 });
 
-// The pool refuses by its own list; the switch card names by this one. They must be the same set.
+// The pool refuses and routes by its own lists; the switch card names by these. They must agree.
 const poolList = new URL("../../src/pool/route-assignments.ts", import.meta.url);
+const sorted = (items: Iterable<string>) => [...new Set(items)].sort();
+const poolNamesBoth = () =>
+  existsSync(poolList) &&
+  ["pluginProviders", "routedPluginProviders"].every((name) =>
+    readFileSync(poolList, "utf8").includes(`export const ${name}`),
+  );
 test(
-  "the backends named here are exactly the ones the pool refuses",
-  { skip: existsSync(poolList) ? false : "the pool's refusal list has not landed yet" },
+  "the backends named here are exactly the ones the pool refuses and the ones it routes",
+  { skip: poolNamesBoth() ? false : "the pool's plugin lists have not landed yet" },
   async () => {
-    const { pluginProviders } = (await import(poolList.href)) as {
-      pluginProviders: Iterable<string>;
+    const pool = (await import(poolList.href)) as {
+      pluginProviders?: Iterable<string>;
+      routedPluginProviders?: Iterable<string>;
     };
+    assert.ok(pool.pluginProviders && pool.routedPluginProviders);
     assert.deepEqual(
-      [...new Set(pluginProviders)].sort(),
-      [...new Set(pluginCalledCredentials.map((credential) => credential.backend))].sort(),
+      sorted(pool.pluginProviders),
+      sorted(pluginCalledCredentials.map((credential) => credential.backend)),
     );
+    assert.deepEqual(sorted(pool.routedPluginProviders), sorted(routedPluginProviders));
   },
 );
 

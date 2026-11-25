@@ -176,10 +176,12 @@ test("plugin-called credentials are keyed by the identity their accounts are sto
   const gemini = await identity("gemini");
   const jev = await identity("jev");
   assert.equal(named.get(`${gemini.identity} geminiCli`), "Gemini CLI");
-  assert.equal(named.get(`${jev.identity} apiKey`), "TypeSafe");
   // Accounts stored under the identity earlier versions derived are named too.
   assert.equal(named.get(`${gemini.legacy} geminiCli`), "Gemini CLI");
-  assert.equal(named.get(`${jev.legacy} apiKey`), "TypeSafe");
+  // TypeSafe's calls are proven to go through the route, so routing stops none of them.
+  assert.equal(named.has(`${jev.identity} apiKey`), false);
+  assert.equal(named.has(`${jev.legacy} apiKey`), false);
+  assert.equal(named.size, new Set([gemini.identity, gemini.legacy]).size);
   // No other provider's API key is named, though it shares TypeSafe's method.
   const openai = (
     await Effect.runPromise(
