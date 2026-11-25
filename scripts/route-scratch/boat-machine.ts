@@ -2,11 +2,12 @@ import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import { Config, Effect, Redacted } from "effect";
-import { boatClient, type BoatClient } from "./boat.ts";
+import { boatClient, BoatError, type BoatClient, type Machine } from "./boat.ts";
 
 export interface BoatMachineProps {
-  /** `basalt-route-scratch-<run>`. */
+  /** `basalt-route-scratch-<run>-<attempt>`, unique per create. */
   readonly name: string;
+  /** No secret: Boat, the plan and the state all keep it. */
   readonly setupScript: string;
 }
 
@@ -23,16 +24,25 @@ export interface BoatMachine extends Resource<
 /** One Boat machine for the route proof. Created once per run; any change replaces it. */
 export const BoatMachine = Resource<BoatMachine>("Basalt.BoatMachine");
 
+// The thrown value is a BoatError, whose message holds codes only; nothing else is wrapped.
 const run = <A>(work: () => Promise<A>) =>
-  Effect.tryPromise({ try: work, catch: (error) => error as Error });
+  Effect.tryPromise({
+    try: work,
+    catch: (error) => (error instanceof BoatError ? error : new BoatError("boat_request_failed")),
+  });
 
-/** The token comes only from `BOAT_API_KEY`, which the scratch workflow's own environment holds. */
+const attributes = (machine: Machine) => ({
+  sandboxId: machine.sandboxId,
+  address: Redacted.make(machine.address),
+});
+
+/** The token comes only from `BOAT_API_TOKEN`, a secret of the scratch workflow's own `route-scratch` environment. */
 export const BoatMachineProvider = (client?: BoatClient) =>
   Provider.effect(
     BoatMachine,
     Effect.gen(function* () {
       // A missing key ends the deploy before any request; the error names the variable only.
-      const key = client ? undefined : yield* Config.Redacted("BOAT_API_KEY").pipe(Effect.orDie);
+      const key = client ? undefined : yield* Config.Redacted("BOAT_API_TOKEN").pipe(Effect.orDie);
       const boat =
         client ??
         boatClient({
@@ -43,12 +53,17 @@ export const BoatMachineProvider = (client?: BoatClient) =>
         });
       return {
         list: () => Effect.succeed([]),
-        read: ({ output }) =>
-          output === undefined
-            ? Effect.succeed(undefined)
-            : run(() => boat.gone(output.sandboxId)).pipe(
-                Effect.map((gone) => (gone ? undefined : output)),
-              ),
+        // A create that never recorded its id (a crash, a lost answer) is still found by its unique
+        // name, so a destroy deletes it instead of dropping the row.
+        read: ({ olds, output }) =>
+          run(async () => {
+            if (output === undefined) {
+              const found = olds?.name ? await boat.findByName(olds.name) : undefined;
+              return found && attributes(found);
+            }
+            const current = await boat.read(output.sandboxId);
+            return current && attributes(current);
+          }),
         diff: ({ olds, news, output }) =>
           Effect.succeed(
             output !== undefined &&
@@ -57,12 +72,19 @@ export const BoatMachineProvider = (client?: BoatClient) =>
               ? ({ action: "replace" } as const)
               : undefined,
           ),
+        // A machine that exists but no longer runs (its lifetime ended) fails the run; the
+        // destroy that follows deletes it.
         reconcile: ({ news, output }) =>
-          Effect.gen(function* () {
-            if (output !== undefined && !(yield* run(() => boat.gone(output.sandboxId))))
-              return output;
-            const machine = yield* run(() => boat.create(news));
-            return { sandboxId: machine.sandboxId, address: Redacted.make(machine.address) };
+          run(async () => {
+            const current = output && (await boat.read(output.sandboxId));
+            if (current === undefined) return attributes(await boat.create(news));
+            if (
+              current.state !== "ready" &&
+              current.state !== "running" &&
+              current.state !== "idle"
+            )
+              throw new BoatError("boat_machine_not_ready");
+            return attributes(current);
           }),
         delete: ({ output }) => run(() => boat.remove(output.sandboxId)),
       };

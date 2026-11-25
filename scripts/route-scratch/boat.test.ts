@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   boatClient,
   BoatError,
+  isPublicIPv4,
   machineLabel,
   machineLabelValue,
   maxLifetimeSeconds,
@@ -12,77 +13,101 @@ import {
 const token = "boat_PLANTED_TOKEN_route_scratch_0000";
 const ipv4 = "198.51.100.77";
 const ipv6 = "2001:db8::77";
+const label = { [machineLabel]: machineLabelValue };
 
 interface FakeSandbox {
   id: string;
   name: string;
-  labels: Record<string, string>;
+  labels?: Record<string, string>;
   state: string;
   ip: string | null;
   body?: Record<string, unknown>;
 }
 
+interface FakeOptions {
+  /** Each read of a provisioning machine advances along this list; the last value then stays. */
+  ips?: (string | null)[];
+  readyAfter?: number;
+  failCreateRead?: boolean;
+  /** How many POSTs Boat accepts but answers with this failure instead of the id. */
+  postAcceptedThen?: { times: number; failure: "throw" | 503 | "no-id" };
+  ignoreLabelFilter?: boolean;
+  listWithoutKey?: boolean;
+  pageSize?: number;
+  dropCursor?: boolean;
+  deleteConflict?: (id: string) => boolean;
+  operationStuck?: boolean;
+}
+
 /** Boat's API as its documentation describes it, held in memory. */
-function fakeBoat(
-  options: {
-    ip?: string | null;
-    readyAfter?: number;
-    failCreateRead?: boolean;
-    /** Boat answering a list without applying its label filter. */
-    ignoreLabelFilter?: boolean;
-  } = {},
-) {
+function fakeBoat(options: FakeOptions = {}) {
   const sandboxes = new Map<string, FakeSandbox>();
+  const byKey = new Map<string, string>();
   const operations = new Map<string, { id: string; status: string; polls: number }>();
-  const seen: { method: string; path: string; auth: string | null; headers: Headers }[] = [];
+  const seen: { method: string; path: string; headers: Headers }[] = [];
   let created = 0;
   let reads = 0;
+  let posts = 0;
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
+    // As real fetch does, building the headers throws on a value no header may carry.
     const headers = new Headers(init?.headers);
-    seen.push({
-      method,
-      path: url.pathname + url.search,
-      auth: headers.get("Authorization"),
-      headers,
-    });
+    seen.push({ method, path: url.pathname + url.search, headers });
     if (headers.get("Authorization") !== `Bearer ${token}`)
       return json(401, { code: "unauthorized" });
     const path = url.pathname.replace(/^\/api\/v1/u, "");
     if (method === "POST" && path === "/sandboxes") {
-      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      created += 1;
-      const id = `bx_${"abcdefgh".slice(0, 7)}${"23456789"[created % 8]}`;
-      sandboxes.set(id, {
-        id,
-        name: String(body.name),
-        labels: body.labels as Record<string, string>,
-        state: "provisioning",
-        ip: null,
-        body,
-      });
+      posts += 1;
+      const key = headers.get("Idempotency-Key") ?? "";
+      let id = byKey.get(key);
+      if (id === undefined) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        created += 1;
+        id = `bx_0OIl${String(created).padStart(4, "0")}`;
+        byKey.set(key, id);
+        sandboxes.set(id, {
+          id,
+          name: String(body.name),
+          labels: body.labels as Record<string, string>,
+          state: "provisioning",
+          ip: null,
+          body,
+        });
+      }
+      const failing = options.postAcceptedThen;
+      if (failing && posts <= failing.times) {
+        if (failing.failure === "throw") throw new TypeError("fetch failed");
+        if (failing.failure === 503) return json(503, { code: "service_unavailable" });
+        return json(202, { ok: true, sandbox: { state: "provisioning" } });
+      }
       return json(202, { ok: true, sandbox: { id, state: "provisioning" } });
     }
-    const one = /^\/sandboxes\/(bx_[a-z0-9]{8})$/u.exec(path);
+    const one = /^\/sandboxes\/(bx_[A-Za-z0-9]+)$/u.exec(path);
     if (one && method === "GET") {
       const sandbox = sandboxes.get(one[1]!);
       if (!sandbox) return json(404, { code: "not_found" });
-      reads += 1;
       if (options.failCreateRead) return json(503, { code: "service_unavailable" });
-      if (reads > (options.readyAfter ?? 1)) {
-        sandbox.state = "ready";
-        sandbox.ip = options.ip === undefined ? ipv4 : options.ip;
+      if (sandbox.body !== undefined) {
+        // A machine this fake created: ready after `readyAfter` reads, then its address follows `ips`.
+        reads += 1;
+        const after = reads - (options.readyAfter ?? 1);
+        if (after > 0) {
+          const ips = options.ips ?? [ipv4];
+          sandbox.state = "ready";
+          sandbox.ip = ips[Math.min(after - 1, ips.length - 1)] ?? null;
+        }
       }
       return json(200, { ok: true, sandbox });
     }
     if (one && method === "DELETE") {
       if (headers.get("X-Ascii-Confirm-Delete") !== one[1])
         return json(409, { code: "confirm_mismatch" });
+      if (options.deleteConflict?.(one[1]!)) return json(409, { code: "sandbox_busy" });
       if (!sandboxes.has(one[1]!)) return json(404, { code: "not_found" });
-      sandboxes.delete(one[1]!);
+      if (!options.operationStuck) sandboxes.delete(one[1]!);
       const op = { id: `bdop_${one[1]}`, status: "pending", polls: 0 };
       operations.set(op.id, op);
       return json(202, { ok: true, operation: { id: op.id, status: op.status } });
@@ -92,30 +117,38 @@ function fakeBoat(
       const op = operations.get(operation[1]!);
       if (!op) return json(404, { code: "not_found" });
       op.polls += 1;
-      if (op.polls > 1) op.status = "completed";
+      if (op.polls > 1) op.status = options.operationStuck ? "blocked" : "completed";
       return json(200, { ok: true, operation: { id: op.id, status: op.status } });
     }
     if (method === "GET" && path === "/sandboxes") {
       const [key, value] = (url.searchParams.get("label") ?? "").split("=");
-      const items = [...sandboxes.values()].filter(
-        (sandbox) => options.ignoreLabelFilter || sandbox.labels[key!] === value,
+      const all = [...sandboxes.values()].filter(
+        (sandbox) => options.ignoreLabelFilter || sandbox.labels?.[key!] === value,
       );
+      if (options.listWithoutKey) return json(200, { ok: true, items: all });
+      const size = options.pageSize ?? 200;
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      const page = all.slice(start, start + size);
+      const hasMore = start + size < all.length;
       return json(200, {
         ok: true,
-        sandboxes: items,
-        pageInfo: { hasMore: false, nextCursor: null },
+        sandboxes: page,
+        pageInfo: {
+          hasMore,
+          nextCursor: hasMore && !options.dropCursor ? String(start + size) : null,
+        },
       });
     }
     return json(400, { code: "invalid_query" });
   }) as typeof globalThis.fetch;
-  return { fetch, sandboxes, seen, created: () => created };
+  return { fetch, sandboxes, seen, created: () => created, posts: () => posts };
 }
 
-const client = (fake: ReturnType<typeof fakeBoat>) => {
+const client = (fake: ReturnType<typeof fakeBoat>, secret = token) => {
   let now = 0;
   return boatClient({
     fetch: fake.fetch,
-    token: () => token,
+    token: () => secret,
     now: () => now,
     sleep: async (ms) => {
       now += ms;
@@ -129,6 +162,23 @@ const assertClean = (text: string) => {
   for (const value of forbidden)
     assert.ok(!text.includes(value), `leaked ${value === token ? "the token" : "an address"}`);
 };
+const failure = (work: Promise<unknown>) =>
+  work.then(
+    () => assert.fail("expected a failure"),
+    (error: unknown) => {
+      assert.ok(error instanceof BoatError, "every failure is a BoatError");
+      assertClean(`${error.message} ${error.stack} ${JSON.stringify(error)} ${String(error)}`);
+      return error;
+    },
+  );
+const ours = (name: string, id: string, extra: Partial<FakeSandbox> = {}): FakeSandbox => ({
+  id,
+  name,
+  labels: label,
+  state: "ready",
+  ip: ipv4,
+  ...extra,
+});
 
 test("one small machine is created with the hard lifetime and the test's label, and reads back as gone after delete", async () => {
   const fake = fakeBoat();
@@ -138,43 +188,69 @@ test("one small machine is created with the hard lifetime and the test's label, 
   const body = fake.sandboxes.get(machine.sandboxId)!.body!;
   assert.equal(body.type, "small");
   assert.equal(body.ttlSeconds, maxLifetimeSeconds);
-  assert.deepEqual(body.labels, { [machineLabel]: machineLabelValue });
+  assert.deepEqual(body.labels, label);
   assert.equal(body.snapshots, false);
   assert.equal(fake.created(), 1);
   await boat.remove(machine.sandboxId);
-  assert.equal(await boat.gone(machine.sandboxId), true);
+  assert.equal(await boat.read(machine.sandboxId), undefined);
   assert.equal(fake.sandboxes.size, 0);
 });
 
-test("a machine with no public IPv4 is deleted before the run fails, and the error names no address", async () => {
-  const fake = fakeBoat({ ip: ipv6 });
-  const boat = client(fake);
-  const error = await boat
-    .create({ name: "basalt-route-scratch-run2", setupScript })
-    .catch((caught) => caught);
-  assert.ok(error instanceof BoatError);
-  assert.equal(error.code, "boat_machine_no_ipv4");
-  assertClean(`${error.message} ${error.stack} ${JSON.stringify(error)}`);
-  assert.equal(fake.sandboxes.size, 0, "the machine survived its failed create");
+test("a lost answer to an accepted create is replayed with the same key: still one machine", async () => {
+  const fake = fakeBoat({ postAcceptedThen: { times: 1, failure: "throw" } });
+  const machine = await client(fake).create({ name: "basalt-route-scratch-replay", setupScript });
+  assert.equal(fake.posts(), 2);
+  assert.equal(fake.created(), 1);
+  assert.equal(fake.sandboxes.has(machine.sandboxId), true);
 });
 
-test("a machine that never becomes ready is deleted before the run fails", async () => {
-  const fake = fakeBoat({ readyAfter: Number.POSITIVE_INFINITY });
-  const error = await client(fake)
-    .create({ name: "basalt-route-scratch-run3", setupScript })
-    .catch((caught) => caught);
-  assert.equal(error.code, "boat_machine_not_ready");
-  assert.equal(fake.sandboxes.size, 0);
+test("an accepted create whose id never arrives is found by its name and deleted before the run fails", async () => {
+  for (const kind of ["throw", 503, "no-id"] as const) {
+    const fake = fakeBoat({ postAcceptedThen: { times: 2, failure: kind } });
+    await failure(client(fake).create({ name: `basalt-route-scratch-lost-${kind}`, setupScript }));
+    assert.equal(fake.created(), 1, `${kind}: more than one machine`);
+    assert.equal(fake.sandboxes.size, 0, `${kind}: the machine survived its failed create`);
+  }
 });
 
-test("a read failure after Boat accepted the create still deletes the machine", async () => {
-  const fake = fakeBoat({ failCreateRead: true });
-  const error = await client(fake)
-    .create({ name: "basalt-route-scratch-run4", setupScript })
-    .catch((caught) => caught);
-  assert.equal(error.code, "boat_request_failed");
-  assert.equal(error.status, 503);
-  assert.equal(fake.sandboxes.size, 0);
+test("a machine with no public IPv4 is deleted before the run fails", async () => {
+  for (const ip of [ipv6, "10.0.0.7", "100.64.0.9", "192.168.1.2", "127.0.0.1"]) {
+    const fake = fakeBoat({ ips: [ip] });
+    const error = await failure(
+      client(fake).create({ name: "basalt-route-scratch-v6", setupScript }),
+    );
+    assert.equal(error.code, "boat_machine_no_ipv4", ip);
+    assert.equal(fake.sandboxes.size, 0, `${ip}: the machine survived`);
+  }
+});
+
+test("a machine that is ready before its address is assigned is waited for, not failed", async () => {
+  const fake = fakeBoat({ ips: [null, null, ipv4] });
+  const machine = await client(fake).create({ name: "basalt-route-scratch-late", setupScript });
+  assert.equal(machine.address, ipv4);
+});
+
+test("a machine that never becomes ready, or whose reads fail, is deleted before the run fails", async () => {
+  for (const options of [{ readyAfter: Number.POSITIVE_INFINITY }, { failCreateRead: true }]) {
+    const fake = fakeBoat(options);
+    await failure(client(fake).create({ name: "basalt-route-scratch-slow", setupScript }));
+    assert.equal(fake.sandboxes.size, 0);
+  }
+});
+
+test("a cleanup that fails is reported as such, never swallowed", async () => {
+  const fake = fakeBoat({ ips: [ipv6], deleteConflict: () => true });
+  const error = await failure(
+    client(fake).create({ name: "basalt-route-scratch-stuck", setupScript }),
+  );
+  assert.equal(error.code, "boat_cleanup_failed");
+});
+
+test("a deletion that stays blocked fails rather than reporting the machine gone", async () => {
+  const fake = fakeBoat({ operationStuck: true });
+  fake.sandboxes.set("bx_stuck001", ours("basalt-route-scratch-x", "bx_stuck001"));
+  const error = await failure(client(fake).remove("bx_stuck001"));
+  assert.equal(error.code, "boat_delete_incomplete");
 });
 
 test("a lifetime above 90 minutes, a foreign name or an empty setup is refused before any request", async () => {
@@ -186,49 +262,73 @@ test("a lifetime above 90 minutes, a foreign name or an empty setup is refused b
     { name: "production-exit", setupScript },
     { name: "basalt-route-scratch-run5", setupScript: "" },
   ]) {
-    const error = await boat.create(input).catch((caught) => caught);
+    const error = await failure(boat.create(input));
     assert.equal(error.code, "boat_props_refused");
   }
   assert.equal(fake.seen.length, 0);
 });
 
-test("a sweep deletes only this test's machines, and leaves everyone else's", async () => {
-  const fake = fakeBoat();
+test("a sweep deletes every machine of this test across pages, whatever its id looks like", async () => {
+  const fake = fakeBoat({ pageSize: 2 });
+  for (let n = 0; n < 5; n += 1)
+    fake.sandboxes.set(`bx_0OIl000${n}`, ours(`basalt-route-scratch-old${n}`, `bx_0OIl000${n}`));
+  fake.sandboxes.set("bx_other001", {
+    ...ours("someone-elses", "bx_other001"),
+    labels: { owner: "x" },
+  });
   const boat = client(fake);
-  const mine = await boat.create({ name: "basalt-route-scratch-old", setupScript });
-  fake.sandboxes.set("bx_zzzzzzzz", {
-    id: "bx_zzzzzzzz",
-    name: "someone-elses-machine",
-    labels: { owner: "someone" },
-    state: "ready",
-    ip: ipv4,
-  });
-  // Same label value, foreign name: a sweep refuses it as well.
-  fake.sandboxes.set("bx_yyyyyyyy", {
-    id: "bx_yyyyyyyy",
-    name: "not-ours",
-    labels: { [machineLabel]: machineLabelValue },
-    state: "ready",
-    ip: ipv4,
-  });
-  assert.equal(await boat.sweep(), 1);
-  assert.equal(fake.sandboxes.has(mine.sandboxId), false);
-  assert.equal(fake.sandboxes.has("bx_zzzzzzzz"), true);
-  assert.equal(fake.sandboxes.has("bx_yyyyyyyy"), true);
+  assert.equal(await boat.sweep(), 5);
+  assert.equal(await boat.remaining(), 0);
+  assert.deepEqual([...fake.sandboxes.keys()], ["bx_other001"]);
 });
 
-test("a sweep refuses a machine with this test's name but not its label, even if Boat's filter lets it through", async () => {
-  const fake = fakeBoat({ ignoreLabelFilter: true });
+test("a sweep that can't read Boat's answer fails; it never reports nothing left", async () => {
+  for (const options of [{ listWithoutKey: true }, { pageSize: 1, dropCursor: true }]) {
+    const fake = fakeBoat(options);
+    fake.sandboxes.set("bx_a0000001", ours("basalt-route-scratch-a", "bx_a0000001"));
+    fake.sandboxes.set("bx_b0000002", ours("basalt-route-scratch-b", "bx_b0000002"));
+    const error = await failure(client(fake).sweep());
+    assert.equal(error.code, "boat_response_invalid");
+  }
+});
+
+test("a sweep leaves a labelled machine it can't recognise alone, and fails", async () => {
+  for (const stranger of [
+    { name: "not-ours" },
+    { name: "basalt-route-scratch-nolabels", labels: undefined },
+    { name: "basalt-route-scratch-lookalike", labels: { [machineLabel]: "another-run" } },
+  ]) {
+    const fake = fakeBoat({ ignoreLabelFilter: true });
+    fake.sandboxes.set("bx_mine0001", ours("basalt-route-scratch-mine", "bx_mine0001"));
+    fake.sandboxes.set("bx_strange1", { ...ours("x", "bx_strange1"), ...stranger });
+    const error = await failure(client(fake).sweep());
+    assert.equal(error.code, "boat_sweep_incomplete");
+    assert.equal(fake.sandboxes.has("bx_mine0001"), false, "its own machine was not deleted");
+    assert.equal(
+      fake.sandboxes.has("bx_strange1"),
+      true,
+      "a machine it can't recognise was deleted",
+    );
+  }
+});
+
+test("a sweep tries every machine even after one deletion fails, then fails", async () => {
+  const fake = fakeBoat({ deleteConflict: (id) => id === "bx_first001" });
+  fake.sandboxes.set("bx_first001", ours("basalt-route-scratch-1", "bx_first001"));
+  fake.sandboxes.set("bx_second02", ours("basalt-route-scratch-2", "bx_second02"));
+  const error = await failure(client(fake).sweep());
+  assert.equal(error.code, "boat_sweep_incomplete");
+  assert.equal(fake.sandboxes.has("bx_second02"), false);
+});
+
+test("a machine whose create never recorded an id is found by its exact name for the destroy", async () => {
+  const fake = fakeBoat();
+  fake.sandboxes.set("bx_found001", ours("basalt-route-scratch-crashed", "bx_found001"));
+  fake.sandboxes.set("bx_other002", ours("basalt-route-scratch-crashed-2", "bx_other002"));
   const boat = client(fake);
-  fake.sandboxes.set("bx_xxxxxxxx", {
-    id: "bx_xxxxxxxx",
-    name: "basalt-route-scratch-lookalike",
-    labels: { [machineLabel]: "another-run" },
-    state: "ready",
-    ip: ipv4,
-  });
-  assert.equal(await boat.sweep(), 0);
-  assert.equal(fake.sandboxes.has("bx_xxxxxxxx"), true);
+  const found = await boat.findByName("basalt-route-scratch-crashed");
+  assert.deepEqual(found, { sandboxId: "bx_found001", address: ipv4 });
+  assert.equal(await boat.findByName("basalt-route-scratch-absent"), undefined);
 });
 
 test("deleting a machine that is already gone succeeds", async () => {
@@ -237,39 +337,34 @@ test("deleting a machine that is already gone succeeds", async () => {
   assert.equal(fake.seen.at(-1)?.method, "GET");
 });
 
-test("the token travels only in the Authorization header, and no error text carries it or an address", async () => {
-  const fake = fakeBoat({ ip: ipv6 });
-  const boat = client(fake);
-  const errors: unknown[] = [];
-  const lines: string[] = [];
-  const original = { log: console.log, error: console.error, warn: console.warn };
-  for (const level of ["log", "error", "warn"] as const)
-    console[level] = (...parts: unknown[]) => lines.push(parts.map(String).join(" "));
-  try {
-    errors.push(
-      await boat
-        .create({ name: "basalt-route-scratch-run6", setupScript })
-        .catch((caught) => caught),
-    );
-    const unauthorised = boatClient({
-      fetch: fake.fetch,
-      token: () => `${token}_wrong`,
-      now: () => 0,
-      sleep: async () => {},
-    });
-    errors.push(await unauthorised.sweep().catch((caught) => caught));
-  } finally {
-    Object.assign(console, original);
-  }
+test("the token travels only in the Authorization header, and no error carries it or an address", async () => {
+  const fake = fakeBoat({ ips: [ipv6] });
+  await failure(client(fake).create({ name: "basalt-route-scratch-run6", setupScript }));
+  await failure(client(fake, `${token}_wrong`).sweep());
+  // A token fetch can't put in a header throws inside fetch; the error must not quote it.
+  await failure(client(fake, `${token}\nX-Injected: 1`).sweep());
   for (const request of fake.seen) {
     assert.ok(!request.path.includes(token), "the token reached a URL");
     for (const [name, value] of request.headers)
       if (name.toLowerCase() !== "authorization")
         assert.ok(!value.includes(token), `the token reached ${name}`);
   }
-  for (const error of errors) {
-    assert.ok(error instanceof BoatError);
-    assertClean(`${error.message} ${error.stack} ${JSON.stringify(error)} ${String(error)}`);
-  }
-  assertClean(lines.join("\n"));
+});
+
+test("a public IPv4 excludes private, shared, loopback and link-local ranges", () => {
+  assert.equal(isPublicIPv4(ipv4), true);
+  for (const value of [
+    "10.1.2.3",
+    "172.20.0.1",
+    "192.168.0.1",
+    "100.100.0.1",
+    "127.0.0.1",
+    "169.254.1.1",
+    "0.0.0.0",
+    "224.0.0.1",
+    "256.1.1.1",
+    ipv6,
+    null,
+  ])
+    assert.equal(isPublicIPv4(value), false, String(value));
 });

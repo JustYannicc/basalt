@@ -1,12 +1,14 @@
 /**
  * One short-lived Boat machine for the route proof: the test's own tailnet control server and exit
- * node, outside Cloudflare, so the proof can show that nothing leaves from the gateway's address.
+ * node, outside the runtime adapter, so the proof can show that nothing leaves from the gateway's
+ * address.
  *
- * The machine can't outlive its run. Boat itself stops it at the creation-time `ttlSeconds`
- * (enforced on the machine, whether or not this job is alive), and every run deletes it on success,
- * on failure and by label sweep, then reads it back as gone. The token never leaves the request
- * header, and the machine's address never reaches an error or a log: callers get it only as a value
- * to compare.
+ * Boat stops the machine at its creation-time `ttlSeconds`, whether or not this job is alive; a
+ * stopped machine costs no compute but keeps its disk until deleted. Every run therefore deletes it
+ * on success, on any failure after Boat accepted the create, and by a label sweep before and after,
+ * then reads it back as gone; a scheduled sweep catches a run whose runner was lost. The token never
+ * leaves the request header, and the machine's address never reaches an error or a log: callers get
+ * it only as a value to compare.
  */
 
 export const boatOrigin = "https://boat.dev/api/v1";
@@ -16,13 +18,16 @@ export const machineLabelValue = "s1380";
 export const machineNamePrefix = "basalt-route-scratch-";
 /** Boat's smallest size: enough for one control server and one exit node. */
 export const machineType = "small";
-/** The hard lifetime, enforced by Boat on the machine itself. */
+/** The longest lifetime a machine is created with; Boat stops it at this deadline. */
 export const maxLifetimeSeconds = 5_400;
 
+const requestTimeoutMs = 30_000;
 const readyTimeoutMs = 5 * 60_000;
 const deleteTimeoutMs = 3 * 60_000;
 const pollMs = 2_000;
-const sandboxId = /^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$/u;
+const maxPages = 50;
+// Boat documents only "bx_ plus 8 characters"; any path-safe id is accepted rather than guessed.
+const sandboxId = /^bx_[A-Za-z0-9]{1,32}$/u;
 const machineName = new RegExp(`^${machineNamePrefix}[a-z0-9-]{1,40}$`, "u");
 const readyStates = new Set(["ready", "idle", "running"]);
 const deadStates = new Set(["error", "cancelled", "archiving", "archived"]);
@@ -33,7 +38,9 @@ export type BoatErrorCode =
   | "boat_response_invalid"
   | "boat_machine_not_ready"
   | "boat_machine_no_ipv4"
-  | "boat_delete_incomplete";
+  | "boat_delete_incomplete"
+  | "boat_cleanup_failed"
+  | "boat_sweep_incomplete";
 
 /** Its message carries the code, the HTTP status and Boat's own error code, and nothing else. */
 export class BoatError extends Error {
@@ -58,28 +65,55 @@ export interface BoatDependencies {
 }
 
 export interface MachineRequest {
+  /** `basalt-route-scratch-<run>-<attempt>`: unique per create, so a replayed key never recurs. */
   readonly name: string;
-  /** Runs once at boot as root: installs and starts the control server and the exit node. */
+  /** Runs once at boot as root. It holds no secret: Boat, the plan and the state all keep it. */
   readonly setupScript: string;
   readonly ttlSeconds?: number;
 }
 
 export interface Machine {
   readonly sandboxId: string;
-  /** The machine's public IPv4. Compare it; never print it. */
+  /** The machine's public IPv4, or "" when Boat reports none. Compare it; never print it. */
   readonly address: string;
 }
 
-const isIPv4 = (value: unknown): value is string =>
-  typeof value === "string" &&
-  /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.test(value) &&
-  value.split(".").every((part) => Number(part) <= 255);
+interface Listed {
+  readonly id: string;
+  readonly name: unknown;
+  readonly labels: Record<string, unknown> | undefined;
+  readonly ip: unknown;
+}
+
+/** A routable IPv4: not private, shared (CGNAT), loopback, link-local, "this network" or multicast. */
+export const isPublicIPv4 = (value: unknown): value is string => {
+  if (typeof value !== "string" || !/^\d{1,3}(\.\d{1,3}){3}$/u.test(value)) return false;
+  const [a, b] = value.split(".").map(Number) as [number, number, number, number];
+  if (value.split(".").some((part) => Number(part) > 255)) return false;
+  return !(
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+};
 
 const safeBoatCode = (value: unknown) =>
-  typeof value === "string" && /^[a-z0-9_]{1,64}$/u.test(value) ? value : undefined;
+  typeof value === "string" && /^[a-z0-9_]{1,64}$/u.test(value) && !value.startsWith("boat_")
+    ? value
+    : undefined;
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+
+const ours = (item: Listed) =>
+  typeof item.name === "string" &&
+  machineName.test(item.name) &&
+  item.labels?.[machineLabel] === machineLabelValue;
 
 export function boatClient(deps: BoatDependencies) {
   const request = async (
@@ -97,9 +131,11 @@ export function boatClient(deps: BoatDependencies) {
           ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
           ...options.headers,
         },
+        signal: AbortSignal.timeout(requestTimeoutMs),
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
       });
     } catch {
+      // The cause is dropped on purpose: an invalid-header error would quote the token.
       throw new BoatError("boat_request_failed");
     }
     if (response.status === 404 && options.allow404) return undefined;
@@ -115,6 +151,41 @@ export function boatClient(deps: BoatDependencies) {
 
   const get = async (id: string) =>
     sandboxOf(await request("GET", `/sandboxes/${id}`, { allow404: true }));
+
+  /**
+   * Everything Boat returns for this test's label, refusing any response shape it doesn't
+   * recognise, so a wrong guess about the shape can never read as "nothing left".
+   */
+  const list = async (): Promise<Listed[]> => {
+    const items: Listed[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < maxPages; page += 1) {
+      const query = new URLSearchParams({
+        label: `${machineLabel}=${machineLabelValue}`,
+        limit: "200",
+      });
+      if (cursor) query.set("cursor", cursor);
+      const body = await request("GET", `/sandboxes?${query}`);
+      if (!Array.isArray(body?.sandboxes)) throw new BoatError("boat_response_invalid");
+      for (const item of body.sandboxes) {
+        const sandbox = record(item);
+        if (typeof sandbox?.id !== "string" || !sandboxId.test(sandbox.id))
+          throw new BoatError("boat_response_invalid");
+        items.push({
+          id: sandbox.id,
+          name: sandbox.name,
+          labels: record(sandbox.labels),
+          ip: sandbox.ip,
+        });
+      }
+      const pageInfo = record(body.pageInfo);
+      if (pageInfo?.hasMore !== true) return items;
+      if (typeof pageInfo.nextCursor !== "string" || pageInfo.nextCursor === "")
+        throw new BoatError("boat_response_invalid");
+      cursor = pageInfo.nextCursor;
+    }
+    throw new BoatError("boat_response_invalid");
+  };
 
   /** Deletes the machine and waits until Boat says it is gone, then reads it back as gone. */
   const remove = async (id: string): Promise<void> => {
@@ -146,53 +217,52 @@ export function boatClient(deps: BoatDependencies) {
     }
   };
 
-  /** Every machine this test ever created that still exists, by its label and name prefix. */
-  const labelled = async (): Promise<string[]> => {
-    const ids: string[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 50; page += 1) {
-      const query = new URLSearchParams({
-        label: `${machineLabel}=${machineLabelValue}`,
-        namePrefix: machineNamePrefix,
-        limit: "200",
-      });
-      if (cursor) query.set("cursor", cursor);
-      const body = await request("GET", `/sandboxes?${query}`);
-      const items = Array.isArray(body?.sandboxes) ? body.sandboxes : [];
-      for (const item of items) {
-        const sandbox = record(item);
-        const labels = record(sandbox?.labels);
-        // Boat filters by label already; this check refuses anything else it might return.
-        if (
-          typeof sandbox?.id === "string" &&
-          sandboxId.test(sandbox.id) &&
-          typeof sandbox.name === "string" &&
-          machineName.test(sandbox.name) &&
-          labels?.[machineLabel] === machineLabelValue
-        )
-          ids.push(sandbox.id);
-      }
-      const pageInfo = record(body?.pageInfo);
-      cursor = typeof pageInfo?.nextCursor === "string" ? pageInfo.nextCursor : undefined;
-      if (!pageInfo?.hasMore || !cursor) return ids;
-    }
-    throw new BoatError("boat_response_invalid");
+  /** This test's machine with exactly this name, if Boat holds one. */
+  const findByName = async (name: string): Promise<Machine | undefined> => {
+    const found = (await list()).find((item) => ours(item) && item.name === name);
+    if (!found) return undefined;
+    return { sandboxId: found.id, address: isPublicIPv4(found.ip) ? found.ip : "" };
   };
 
   return {
-    labelled,
+    findByName,
     remove,
-    /** Deletes every machine of this test that a crashed earlier run may have left stopped. */
+    /** How many machines Boat still returns under this test's label, ours or not. */
+    remaining: async () => (await list()).length,
+    /**
+     * Deletes every machine of this test, trying each even when one fails. It fails when any
+     * deletion failed, or when Boat returned a machine under this label that isn't recognisably
+     * this test's: that one is left alone and reported, never silently dropped.
+     */
     sweep: async (): Promise<number> => {
-      const ids = await labelled();
-      for (const id of ids) await remove(id);
-      return ids.length;
+      const items = await list();
+      let failed = items.some((item) => !ours(item));
+      let deleted = 0;
+      for (const item of items.filter(ours)) {
+        try {
+          await remove(item.id);
+          deleted += 1;
+        } catch {
+          failed = true;
+        }
+      }
+      if (failed) throw new BoatError("boat_sweep_incomplete");
+      return deleted;
     },
-    /** Whether the machine is absent from Boat. */
-    gone: async (id: string) => (await get(id)) === undefined,
+    /** The machine as Boat holds it now, or undefined once it is gone. */
+    read: async (id: string): Promise<(Machine & { readonly state: unknown }) | undefined> => {
+      const sandbox = await get(id);
+      if (sandbox === undefined) return undefined;
+      return {
+        sandboxId: id,
+        address: isPublicIPv4(sandbox.ip) ? sandbox.ip : "",
+        state: sandbox.state,
+      };
+    },
     /**
      * Creates exactly one machine and waits until it runs with a public IPv4. On any failure after
-     * Boat accepted the create, the machine is deleted before the error is thrown.
+     * Boat may have accepted the create, the machine is found (by id, or else by its unique name)
+     * and deleted before the error is thrown; a cleanup that fails is never swallowed.
      */
     create: async (input: MachineRequest): Promise<Machine> => {
       const ttl = input.ttlSeconds ?? maxLifetimeSeconds;
@@ -205,36 +275,53 @@ export function boatClient(deps: BoatDependencies) {
         input.setupScript.length > 65_536
       )
         throw new BoatError("boat_props_refused");
-      const created = await request("POST", "/sandboxes", {
-        headers: { "Idempotency-Key": input.name },
-        body: {
-          type: machineType,
-          ttlSeconds: ttl,
-          name: input.name,
-          labels: { [machineLabel]: machineLabelValue },
-          snapshots: false,
-          setupScript: input.setupScript,
-        },
-      });
-      const id = sandboxOf(created)?.id;
-      if (typeof id !== "string" || !sandboxId.test(id))
-        throw new BoatError("boat_response_invalid");
+      const post = () =>
+        request("POST", "/sandboxes", {
+          headers: { "Idempotency-Key": input.name },
+          body: {
+            type: machineType,
+            ttlSeconds: ttl,
+            name: input.name,
+            labels: { [machineLabel]: machineLabelValue },
+            snapshots: false,
+            setupScript: input.setupScript,
+          },
+        });
+      let id: string | undefined;
       try {
+        let created: Record<string, unknown> | undefined;
+        try {
+          created = await post();
+        } catch (error) {
+          // A lost answer or a server error may follow an accepted create. The same key replays it.
+          if (!(error instanceof BoatError) || (error.status !== undefined && error.status < 500))
+            throw error;
+          created = await post();
+        }
+        const createdId = sandboxOf(created)?.id;
+        if (typeof createdId !== "string" || !sandboxId.test(createdId))
+          throw new BoatError("boat_response_invalid");
+        id = createdId;
         const deadline = deps.now() + readyTimeoutMs;
         for (;;) {
           const sandbox = await get(id);
           const state = sandbox?.state;
           if (sandbox === undefined || (typeof state === "string" && deadStates.has(state)))
             throw new BoatError("boat_machine_not_ready");
-          if (typeof state === "string" && readyStates.has(state)) {
-            if (!isIPv4(sandbox.ip)) throw new BoatError("boat_machine_no_ipv4");
+          if (typeof state === "string" && readyStates.has(state) && sandbox.ip != null) {
+            if (!isPublicIPv4(sandbox.ip)) throw new BoatError("boat_machine_no_ipv4");
             return { sandboxId: id, address: sandbox.ip };
           }
           if (deps.now() > deadline) throw new BoatError("boat_machine_not_ready");
           await deps.sleep(pollMs);
         }
       } catch (error) {
-        await remove(id).catch(() => {});
+        try {
+          const leftover = id ?? (await findByName(input.name))?.sandboxId;
+          if (leftover !== undefined) await remove(leftover);
+        } catch {
+          throw new BoatError("boat_cleanup_failed");
+        }
         throw error;
       }
     },
