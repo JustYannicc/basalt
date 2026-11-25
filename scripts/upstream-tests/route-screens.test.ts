@@ -106,10 +106,10 @@ test("switching on says which subscriptions stop because they can't use the rout
   );
   assert.equal(
     unsupportedNote(
-      [gemini("app_pool", 1), { pool: "app_pool", provider: "Qwen", count: 1 }],
+      [gemini("app_pool", 1), { pool: "app_pool", provider: "TypeSafe", count: 1 }],
       name,
     ),
-    "While routing is on, your Gemini CLI and Qwen subscriptions in Example pool send nothing: they can't use your route yet.",
+    "While routing is on, your Gemini CLI and TypeSafe subscriptions in Example pool send nothing: they can't use your route yet.",
   );
 });
 
