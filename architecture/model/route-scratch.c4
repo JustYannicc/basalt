@@ -2,14 +2,18 @@ model {
   extend basalt {
     routeScratch = module "Route proof scratch stage" {
       #basalt
-      description "A dispatched route proof owns one temporary stage: the real route gateway object, pool route peer and acquisition receiver, with a stand-in gateway image that never dials out. It deploys and destroys only through the release entry, keeps its state on the runner, and signs with a key made for the run. After every deploy it deletes whatever the stage owns by its prefix, through the shared test stage account API, and reads it back as gone. Its checks print pass or fail only."
+      description "A dispatched route proof owns one temporary stage: the real route gateway object, pool route peer and acquisition receiver, with a stand-in gateway image that never dials out. It deploys and destroys only through the release entry, keeps its state on the runner, and signs with a key made for the run. After every deploy it deletes whatever the stage owns by its prefix, through the shared test stage account API, and reads it back as gone. Its checks print pass or fail only. For the exit-node run it also owns one Boat machine that holds the test's own tailnet control server and exit node outside the runtime adapter. The machine is created once per run at Boat's smallest size, with a lifetime Boat enforces on the machine itself, and is deleted on success, on every failure path and by label sweep before and after each run, then read back as gone. Its token comes only from the scratch workflow's own environment, and neither the token nor any machine address reaches an error, a log or a plan."
       metadata {
-        constraint "The workflow's gate refuses a wrong ref, stage, mode or go text before any credential is loaded, and no rehearsal or preview tooling can take a scratch stage. Everything the stage creates carries its own prefix, and nothing is uploaded."
+        constraint "The workflow's gate refuses a wrong ref, stage, mode or go text before any credential is loaded, and no rehearsal or preview tooling can take a scratch stage. Everything the stage creates carries its own prefix, and nothing is uploaded. A sweep deletes only machines that carry this test's label and name prefix. A machine without a public IPv4 is deleted before the run fails. No lifetime above 90 minutes is accepted."
         code "scripts/route-scratch|.github/workflows/route-scratch.yml"
         libraries "asyncio"
         endpointHosts "login.example.invalid|echo.invalid"
-        bindings "entry=basalt.routePeer"
+        bindings "entry=basalt.routePeer|deps=basalt.boatMachines"
       }
+    }
+    boatMachines = adapter "Boat machines" {
+      #external
+      metadata { hosts "boat.dev" }
     }
   }
   basalt.routeScratch -[sync]-> basalt.routeGatewayObject "deploy the real route gateway object into its own scratch stage, with a stand-in image that never dials out"
@@ -21,4 +25,5 @@ model {
   basalt.routeScratch -[sync]-> repositoryApi "download workflow actions"
   basalt.routeScratch -[sync]-> containerRegistry "push the stand-in gateway image through the release entry"
   basalt.routeScratch -[sync]-> basalt.stageCloudflare "find and delete only the scratch stage's own resources and gateway image, by its prefix"
+  basalt.routeScratch -[sync]-> basalt.boatMachines "create, read, sweep and delete only this test's machine"
 }
