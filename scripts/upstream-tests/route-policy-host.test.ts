@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { Effect, Redacted } from "effect";
 import { openEnvelope } from "../../src/pool/token.ts";
@@ -10,19 +13,23 @@ const implementation = new URL(
 );
 
 test("loading the route rules module starts no timer, so the Worker can boot it", async () => {
-  const timeout = AbortSignal.timeout;
-  let started = 0;
-  AbortSignal.timeout = (ms: number) => {
-    started++;
-    return timeout.call(AbortSignal, ms);
-  };
+  // Watches timer creation without changing any of it; a Worker refuses a timer at load.
+  let timers = 0;
+  const watch = createHook({
+    init: (_id, type) => {
+      if (type === "Timeout") timers++;
+    },
+  }).enable();
   try {
+    AbortSignal.timeout(60_000);
+    assert.equal(timers, 1, "the watch sees an AbortSignal timer");
+    timers = 0;
     await import(new URL("route-policies.ts", implementation).href);
     await import(new URL("route-policy-handlers.ts", implementation).href);
   } finally {
-    AbortSignal.timeout = timeout;
+    watch.disable();
   }
-  assert.equal(started, 0);
+  assert.equal(timers, 0);
 });
 
 test("the route gateway is reached at the pool backend the host injects", async () => {
@@ -33,33 +40,43 @@ test("the route gateway is reached at the pool backend the host injects", async 
     new URL("../contracts/pool-usage.ts", implementation).href
   )) as typeof import("../../.upstream/apps/hosted/server/src/contracts/pool-usage.ts");
   const key = "cd".repeat(32);
-  const wire = await Effect.runPromise(
-    routeGatewayWire.pipe(
-      Effect.provideService(PoolUsageBackend, {
-        key: Redacted.make(key),
-        origin: "https://pool.example.invalid",
-      }),
-    ),
-  );
-  assert.ok(wire, "an injected backend is enough; no environment setting is needed");
-  const fetch = globalThis.fetch;
+  // A real gateway stand-in on loopback: the wire's own fetch reaches it unchanged.
   const seen: string[] = [];
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    seen.push(String(input));
-    const { envelope } = JSON.parse(String(init?.body)) as { envelope: string };
-    assert.ok(await openEnvelope(key, "sbra1", envelope));
-    return Response.json({ reading: { state: "off" } });
-  }) as typeof globalThis.fetch;
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      const { envelope } = JSON.parse(body) as { envelope: string };
+      void openEnvelope(key, "sbra1", envelope)
+        .catch(() => undefined)
+        .then((claims) => {
+          seen.push(`${request.url} ${claims === undefined ? "unsigned" : "signed"}`);
+          response.setHeader("content-type", "application/json");
+          response.end(JSON.stringify({ reading: { state: "off" } }));
+        });
+    });
+  });
+  await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
   try {
+    const { port } = server.address() as AddressInfo;
+    const wire = await Effect.runPromise(
+      routeGatewayWire.pipe(
+        Effect.provideService(PoolUsageBackend, {
+          key: Redacted.make(key),
+          origin: `http://127.0.0.1:${port}`,
+        }),
+      ),
+    );
+    assert.ok(wire, "an injected backend is enough; no environment setting is needed");
     await wire(
       "reading",
       { routeId: "rt_abcdefghijklmnopqrstuvwxyz", organization: "org-a", account: "acc_device1" },
       { signal: new AbortController().signal, deadline: Date.now() + 10_000 },
     );
   } finally {
-    globalThis.fetch = fetch;
+    await new Promise((closed) => server.close(closed));
   }
-  assert.deepEqual(seen, ["https://pool.example.invalid/route/v1/acquisitions"]);
+  assert.deepEqual(seen, ["/route/v1/acquisitions signed"]);
 });
 
 const claims = {
