@@ -497,7 +497,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policy-commands.ts b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policy-commands.ts
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,390 @@
 +import { Clock, Effect, Schema } from "effect";
 +import type { SqlClient } from "effect/sql";
 +import { AppId, StorageError } from "@executor-js/sdk/core";
@@ -834,8 +834,9 @@ new file mode 100644
 +      join hosted_account_access p on p.account_id = a.id
 +      join hosted_app_account_links link on link.account = a.id and link.subject is null
 +      join organization o on o.id = p.organization_id
-+      cross join lateral jsonb_each(coalesce(o.metadata::jsonb -> 'basaltPools', '{}'::jsonb)) entry
-+      where entry.value ->> 'app' = link.app and p.organization_id = ${owner.organization}
++      where exists (select 1 from jsonb_each(coalesce(o.metadata::jsonb -> 'basaltPools', '{}'::jsonb)) entry
++          where entry.value ->> 'app' = link.app)
++        and p.organization_id = ${owner.organization}
 +        and (case when p.kind = 'personal' then p.personal_user_id else p.creator_id end) = ${owner.user}
 +        and ${sql.in("a.method", methods)}
 +      order by link.app, a.id`.pipe(
@@ -865,7 +866,9 @@ new file mode 100644
 +    const withDefault: RoutePolicy[] = [
 +      ...rules,
 +      {
-+        id: "switch-on",
++        // Sorts before any stored id, so a tie with the person's own Everything rule shows this
++        // route's effect; which of two equal rules wins after switching on is not defined.
++        id: "0",
 +        target: { kind: "everything" },
 +        route,
 +        origin: "default",

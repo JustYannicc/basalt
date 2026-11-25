@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -54,7 +54,8 @@ const run = <A>(body: (sql: SqlClient.SqlClient) => Effect.Effect<A, unknown, ne
         ["acc_gemapp", "prv_gemini", "geminiCli", "user-a", "app_mail", null],
         ["acc_gemmate", "prv_gemini", "geminiCli", "user-b", "app_pool", null],
       ];
-      yield* sql`insert into executor_accounts values ('acc_device1', 'prv_tailnet', 'device')`;
+      yield* sql`insert into executor_accounts values ('acc_device1', 'prv_tailnet', 'device'),
+        ('acc_device2', 'prv_tailnet', 'device')`;
       for (const [id, provider, method, user, app, removal] of accounts) {
         yield* sql`insert into executor_accounts values (${id}, ${provider}, ${method})`;
         yield* sql`insert into executor_account_acquisitions values (${id}, 'basalt-home', ${removal}::jsonb)`;
@@ -101,11 +102,42 @@ test("a subscription a rule keeps direct is not listed, and nothing is listed wi
     }),
   ));
 
+test("a shared subscription counts for its creator, and switching on replaces the default", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      yield* sql`update hosted_account_access set kind = 'shared', personal_user_id = null
+        where account_id = 'acc_gem3'`;
+      const rules = routePolicyCommands(sql, owner, allow, gateway);
+      // An existing default through another route is what switching on replaces.
+      yield* rules.switchOn({ account: acc("acc_device2"), exitId: "exit-2", whenDown: "stop" });
+      // The person's own Everything rule sending direct ties, and a route beats direct.
+      yield* rules.save({ target: { kind: "everything" }, route: "direct", origin: "person" });
+      assert.deepEqual(yield* stoppedPluginSubscriptions(sql, owner, route, plugins), [
+        { pool: "app_pool", provider: "Gemini CLI", count: 2 },
+        { pool: "app_pool", provider: "TypeSafe", count: 1 },
+        { pool: "app_pool2", provider: "Gemini CLI", count: 1 },
+      ]);
+    }),
+  ));
+
 /** Home plugins in the pool image that make no model calls of their own. */
 const notProviders = new Set(["basalt-native-policy"]);
 
 test("every provider plugin in the pool image is marked as making its credentials' calls", () => {
   const image = readFileSync(new URL("../../containers/pool/Dockerfile", import.meta.url), "utf8");
+  // Anything put into the plugin directory must be one named plugin file; a directory copy or a
+  // shell copy would add a plugin this list cannot see. Reading the directory, as probes do, is fine.
+  const writes = image
+    .split("\n")
+    .filter((text) => /^\s*(COPY|ADD)\b/u.test(text) || /\b(cp|mv|install|ln)\s/u.test(text))
+    .filter((text) => text.includes("/opt/pool/plugins"));
+  assert.ok(writes.length > 0, "the image puts plugins in place");
+  for (const line of writes)
+    assert.match(
+      line,
+      /\/opt\/pool\/plugins\/[a-z0-9-]+\.so\s*$/u,
+      `a named plugin: ${line.trim()}`,
+    );
   const shipped = new Set(
     [...image.matchAll(/\/opt\/pool\/plugins\/([a-z0-9-]+)\.so/gu)].map((match) => match[1]!),
   );
@@ -124,7 +156,32 @@ test("every provider plugin in the pool image is marked as making its credential
       ),
       `${credential.backend} is a pool credential`,
     );
+  // And every pool credential on a plugin backend is listed, one to one, whatever its method.
+  const listed = new Set(pluginCalledCredentials.map((item) => `${item.lab} ${item.method}`));
+  for (const capability of availableProviderCapabilities)
+    if (capability.backend !== undefined && providers.includes(capability.backend))
+      assert.ok(
+        listed.has(`${capability.lab} ${capability.method}`),
+        `${capability.lab} ${capability.method} on ${capability.backend} is listed`,
+      );
+  assert.equal(listed.size, pluginCalledCredentials.length);
 });
+
+// The pool refuses by its own list; the switch card names by this one. They must be the same set.
+const poolList = new URL("../../src/pool/route-assignments.ts", import.meta.url);
+test(
+  "the backends named here are exactly the ones the pool refuses",
+  { skip: existsSync(poolList) ? false : "the pool's refusal list has not landed yet" },
+  async () => {
+    const { pluginProviders } = (await import(poolList.href)) as {
+      pluginProviders: Iterable<string>;
+    };
+    assert.deepEqual(
+      [...new Set(pluginProviders)].sort(),
+      [...new Set(pluginCalledCredentials.map((credential) => credential.backend))].sort(),
+    );
+  },
+);
 
 test("the host decodes a routing value whose reason is route_unsupported", async () => {
   const { Schema } = await import("effect");
