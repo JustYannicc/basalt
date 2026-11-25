@@ -20,10 +20,11 @@ import {
 const acc = (id: string) => id as AccountId;
 const owner = { organization: "org-a", user: "user-a" };
 const route = { account: acc("acc_device1") };
-// Keyed as the host keys them: the provider's stored identity, then the method.
+// Keyed as the host keys them: the provider's stored identity, then the method. Which plugins are
+// stopped is the host's list, tested below; this query only counts the names it is given.
 const plugins = new Map([
   ["prv_gemini geminiCli", "Gemini CLI"],
-  ["prv_jev apiKey", "TypeSafe"],
+  ["prv_jev apiKey", "Plugin B"],
 ]);
 const allow = { route: () => Effect.void, target: () => Effect.void };
 const gateway = { select: <A>(settings: A) => Effect.succeed(settings) };
@@ -75,10 +76,10 @@ test("offered lists the plugin-provider subscriptions a route would stop", () =>
   run((sql) =>
     Effect.gen(function* () {
       const stopped = yield* stoppedPluginSubscriptions(sql, owner, route, plugins);
-      // An ordinary API key of another provider shares TypeSafe's method and is not listed.
+      // An ordinary API key of another provider shares Plugin B's method and is not listed.
       assert.deepEqual(stopped, [
         { pool: "app_pool", provider: "Gemini CLI", count: 2 },
-        { pool: "app_pool", provider: "TypeSafe", count: 1 },
+        { pool: "app_pool", provider: "Plugin B", count: 1 },
         { pool: "app_pool2", provider: "Gemini CLI", count: 1 },
       ]);
     }),
@@ -100,7 +101,7 @@ test("a subscription a rule keeps direct is not listed, and nothing is listed wi
       });
       assert.deepEqual(yield* stoppedPluginSubscriptions(sql, owner, route, plugins), [
         { pool: "app_pool", provider: "Gemini CLI", count: 1 },
-        { pool: "app_pool", provider: "TypeSafe", count: 1 },
+        { pool: "app_pool", provider: "Plugin B", count: 1 },
       ]);
       assert.deepEqual(yield* stoppedPluginSubscriptions(sql, owner, route, new Map()), []);
     }),
@@ -118,17 +119,29 @@ test("a shared subscription counts for its creator, and switching on replaces th
       yield* rules.save({ target: { kind: "everything" }, route: "direct", origin: "person" });
       assert.deepEqual(yield* stoppedPluginSubscriptions(sql, owner, route, plugins), [
         { pool: "app_pool", provider: "Gemini CLI", count: 2 },
-        { pool: "app_pool", provider: "TypeSafe", count: 1 },
+        { pool: "app_pool", provider: "Plugin B", count: 1 },
         { pool: "app_pool2", provider: "Gemini CLI", count: 1 },
       ]);
     }),
   ));
 
+const sorted = (items: Iterable<string>) => [...new Set(items)].sort();
+
 /** Home plugins in the pool image that make no model calls of their own. */
 const notProviders = new Set(["basalt-native-policy"]);
 
 test("every provider plugin in the pool image is either stopped by a route or proven to carry it", () => {
-  const image = readFileSync(new URL("../../containers/pool/Dockerfile", import.meta.url), "utf8");
+  // One instruction per line, so a copy split over continuation lines is read whole.
+  const image = readFileSync(
+    new URL("../../containers/pool/Dockerfile", import.meta.url),
+    "utf8",
+  ).replaceAll("\\\n", " ");
+  assert.doesNotMatch(
+    image,
+    /^\s*WORKDIR\s+\/opt\/pool\/plugins/mu,
+    "no relative copies into plugins",
+  );
+  assert.doesNotMatch(image, /-C\s+\/opt\/pool\/plugins/u, "no archive unpacked into plugins");
   // Anything put into the plugin directory must be one named plugin file; a directory copy or a
   // shell copy would add a plugin this list cannot see. Reading the directory, as probes do, is fine.
   const writes = image
@@ -147,16 +160,14 @@ test("every provider plugin in the pool image is either stopped by a route or pr
   );
   assert.ok(shipped.size > 0, "the image ships plugins");
   const providers = [...shipped].filter((plugin) => !notProviders.has(plugin)).sort();
-  const marked = imageProviderPlugins.map((credential) => credential.backend).sort();
-  assert.deepEqual(marked, providers);
+  assert.deepEqual(sorted(imageProviderPlugins.map((credential) => credential.backend)), providers);
   // Each plugin is either stopped while routed or proven, never both, and proven names a plugin.
+  const stopped = sorted(pluginCalledCredentials.map((credential) => credential.backend));
   assert.deepEqual(
-    [
-      ...pluginCalledCredentials.map((credential) => credential.backend),
-      ...routedPluginProviders,
-    ].sort(),
-    providers,
+    stopped.filter((backend) => routedPluginProviders.has(backend)),
+    [],
   );
+  assert.deepEqual(sorted([...stopped, ...routedPluginProviders]), providers);
   // Each listed credential is one the pool really offers, with the same backend.
   for (const credential of imageProviderPlugins)
     assert.ok(
@@ -181,21 +192,17 @@ test("every provider plugin in the pool image is either stopped by a route or pr
 
 // The pool refuses and routes by its own lists; the switch card names by these. They must agree.
 const poolList = new URL("../../src/pool/route-assignments.ts", import.meta.url);
-const sorted = (items: Iterable<string>) => [...new Set(items)].sort();
-const poolNamesBoth = () =>
-  existsSync(poolList) &&
-  ["pluginProviders", "routedPluginProviders"].every((name) =>
-    readFileSync(poolList, "utf8").includes(`export const ${name}`),
-  );
 test(
   "the backends named here are exactly the ones the pool refuses and the ones it routes",
-  { skip: poolNamesBoth() ? false : "the pool's plugin lists have not landed yet" },
+  // Skips only while the pool's file is absent: once it exists, a missing list is a failure.
+  { skip: existsSync(poolList) ? false : "the pool's plugin lists have not landed yet" },
   async () => {
     const pool = (await import(poolList.href)) as {
       pluginProviders?: Iterable<string>;
       routedPluginProviders?: Iterable<string>;
     };
-    assert.ok(pool.pluginProviders && pool.routedPluginProviders);
+    assert.ok(pool.pluginProviders, "the pool names the plugins it refuses");
+    assert.ok(pool.routedPluginProviders, "the pool names the plugins it routes");
     assert.deepEqual(
       sorted(pool.pluginProviders),
       sorted(pluginCalledCredentials.map((credential) => credential.backend)),
