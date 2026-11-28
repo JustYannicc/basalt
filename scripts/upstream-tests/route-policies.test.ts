@@ -20,6 +20,9 @@ const { migrateRoutePolicies, routePolicyRevision } = (await import(
 const { resolveRoute, routeSpecificity } = (await import(
   new URL(`${implementation}route-policy-evaluation.ts`, upstream).href
 )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policy-evaluation.ts");
+const { offeredExits } = (await import(
+  new URL(`${implementation}route-policies.ts`, upstream).href
+)) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policies.ts");
 const { RouteNotPermitted, RouteUnavailable } = (await import(
   new URL("apps/hosted/server/src/contracts/route-policies.ts", upstream).href
 )) as typeof import("../../.upstream/apps/hosted/server/src/contracts/route-policies.ts");
@@ -342,6 +345,80 @@ test("switching off asks the gateway first, so a refusal keeps the rule and a re
       const off = yield* commands(sql, owner, routes).switchOff(home);
       assert.equal(off.policy?.revoked, true);
       assert.deepEqual(routes.selected, [{ ...home, exitId: null, whenDown: "stop" }]);
+    }),
+  ));
+
+/** A gateway stand-in that runs `meanwhile` inside one selection, as a second tab would. */
+const interleaving = (when: (settings: Settings) => boolean) => {
+  const held: Settings[] = [];
+  let meanwhile: Effect.Effect<unknown, unknown> | undefined;
+  return {
+    held,
+    during: (effect: Effect.Effect<unknown, unknown>) => {
+      meanwhile = effect;
+    },
+    select: (settings: Settings) =>
+      Effect.gen(function* () {
+        held.push(settings);
+        if (meanwhile && when(settings)) {
+          const run = meanwhile;
+          meanwhile = undefined;
+          yield* Effect.orDie(run);
+        }
+        return settings;
+      }),
+  };
+};
+
+test("a switch-off that runs while a switch-on selects wins: no default through a route with no exit", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      const routes = interleaving((settings) => settings.exitId !== null);
+      const rules = commands(sql, owner, routes);
+      routes.during(rules.switchOff(home));
+      const refused = yield* Effect.flip(
+        rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" }),
+      );
+      assert.equal(refused._tag, "RoutePolicyConflict");
+      assert.deepEqual(routes.held.at(-1), { ...home, exitId: null, whenDown: "stop" });
+      assert.equal((yield* rules.resolve({})).route, "direct");
+      // Switching on again, alone, works.
+      yield* rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
+      assert.equal((yield* rules.resolve({})).route !== "direct", true);
+    }),
+  ));
+
+test("a switch-on that runs while a switch-off selects leaves the exit on and no default, and says so", () =>
+  run((sql) =>
+    Effect.gen(function* () {
+      const routes = interleaving((settings) => settings.exitId === null);
+      const rules = commands(sql, owner, routes);
+      yield* rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
+      routes.during(rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" }));
+      yield* rules.switchOff(home);
+      // The gateway holds the exit, the default is revoked: on, with nothing sent by default.
+      assert.deepEqual(routes.held.at(-1), { ...home, exitId: "exit-home", whenDown: "stop" });
+      assert.equal((yield* rules.resolve({})).route, "direct");
+      // The Routes section derives on and off from the gateway's exit, never from the default.
+      const exit = { id: "exit-home", name: "exit", online: true, lastSeen: null };
+      const offer = offeredExits(
+        { exits: [exit], selected: { exitId: "exit-home", whenDown: "stop" } },
+        {
+          state: "active",
+          reason: null,
+          exitName: "exit",
+          path: "direct",
+          relayRegion: null,
+          checkedAt: 1,
+          whenDown: "stop",
+          tailnet: null,
+          since: 1,
+          deviceName: null,
+          deviceId: null,
+          keyExpiry: null,
+        },
+      );
+      assert.deepEqual(offer.exit, exit);
     }),
   ));
 
