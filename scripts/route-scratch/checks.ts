@@ -14,12 +14,12 @@ export interface CheckOptions {
   readonly idleMs: number;
 }
 
-type Reply = { status: number; body: Record<string, unknown> };
-const routed = (reply: Reply) =>
+export type Reply = { status: number; body: Record<string, unknown> };
+export const routed = (reply: Reply) =>
   (reply.body.reading as { state?: string } | undefined)?.state === "active";
 
-export async function runChecks({ origin, key, idleMs }: CheckOptions) {
-  // The checks call only the scratch stage's own Worker, nothing else on workers.dev or beyond.
+/** The checks call only the scratch stage's own Worker, nothing else on workers.dev or beyond. */
+export function assertScratchOrigin(origin: string) {
   const target = new URL(origin);
   if (
     !/^basalt-route-scratch-[12]-pool\.[a-z0-9-]+\.workers\.dev$/u.test(target.hostname) ||
@@ -30,6 +30,10 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     target.pathname !== "/"
   )
     throw new Error("Refusing a target outside the scratch stage");
+}
+
+/** Records each check's pass or fail and prints only that; an exception is a fail. */
+export function checkRecorder(log: (line: string) => void = (line) => console.log(line)) {
   const results: Record<string, boolean> = {};
   const check = async (name: string, work: () => Promise<boolean>) => {
     try {
@@ -37,10 +41,15 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     } catch {
       results[name] = false;
     }
-    console.log(JSON.stringify({ check: name, passed: results[name] }));
+    log(JSON.stringify({ check: name, passed: results[name] }));
+    return results[name];
   };
+  return { results, check };
+}
 
-  async function acquire(action: string, extra: object = {}): Promise<Reply> {
+/** The stage's two signed doors: route acquisitions as the tools service, and the harness paths. */
+export function scratchClient(origin: string, key: string) {
+  async function acquire(action: string, extra: object = {}, timeoutMs = 60_000): Promise<Reply> {
     const at = Date.now();
     const person = ["start", "status", "cancel"].includes(action)
       ? { owner: scratchOwner }
@@ -56,7 +65,7 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     const response = await fetch(`${origin}/route/v1/acquisitions`, {
       method: "POST",
       body: JSON.stringify({ envelope: await signEnvelope(key, "sbra1", claims) }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   }
@@ -65,9 +74,8 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     const auth = await signEnvelope(key, harnessPurpose, { at, expiresAt: at + 25_000 });
     return `${origin.replace(/^https?/u, scheme === "ws" ? "wss" : "https")}${path}?auth=${encodeURIComponent(auth)}`;
   }
-
-  await check("the stage answers", async () => {
-    // A fresh workers.dev name can take a moment to route; the receiver's own refusal proves it does.
+  /** A fresh workers.dev name can take a moment to route; the receiver's own refusal proves it does. */
+  async function answers() {
     for (let attempt = 0; attempt < 60; attempt += 1) {
       const response = await fetch(`${origin}/route/v1/acquisitions`, {
         method: "POST",
@@ -81,7 +89,16 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
     return false;
-  });
+  }
+  return { acquire, harness, answers };
+}
+
+export async function runChecks({ origin, key, idleMs }: CheckOptions) {
+  assertScratchOrigin(origin);
+  const { results, check } = checkRecorder();
+  const { acquire, harness, answers } = scratchClient(origin, key);
+
+  await check("the stage answers", answers);
   if (!results["the stage answers"]) return results;
   await check("sign-in link issued", async () => {
     const start = await acquire("start", { app: "tailscale" });
@@ -143,7 +160,7 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
 }
 
 /** The Home peer relay wire from the pool's side: credit-limited binary frames plus fin. */
-function tunnel(url: string) {
+export function tunnel(url: string) {
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
   let credit = 0;

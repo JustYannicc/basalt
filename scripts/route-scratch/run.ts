@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
 import { operate, publicFailure } from "./operate.ts";
-import { guard, type Stage } from "./settings.ts";
+import { exitRun, exitStage } from "./exit-run.ts";
+import { guard, runBudgetMinutes, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
 
 const cloud = fileURLToPath(new URL("../../.upstream/apps/hosted/cloud", import.meta.url));
@@ -59,26 +60,48 @@ export function releaseStack(
 if (import.meta.main) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const token = process.env.CLOUDFLARE_API_TOKEN;
+  const idleMs = Number(process.env.ROUTE_SCRATCH_IDLE_MS ?? 600_000);
+  // The run step stops itself before its own limit, so the machine's life stays in its budget.
+  const deadline = Date.now() + runBudgetMinutes * 60_000;
   try {
     const { stage, mode } = guard(process.env, { credentialsLoaded: true });
     if (!accountId || !token) throw new Error("Missing Cloudflare credential");
-    const passed = await operate(stage, mode, {
-      account: scratchAccount(
-        {
-          accountId,
-          token,
-          ...(mode === "destroy" ? { deadline: Date.now() + teardownBudgetMs } : {}),
-        },
-        stage,
-      ),
-      stack: releaseStack(cloud),
-      checks: (origin, key) =>
-        runChecks({ origin, key, idleMs: Number(process.env.ROUTE_SCRATCH_IDLE_MS ?? 600_000) }),
-      log: (line) => console.log(line),
-    });
-    if (!passed) process.exitCode = 1;
+    const exit = await exitStage(stage, mode, process.env);
+    // The release entry's child inherits this environment, so the stack reads its inputs there.
+    if (exit) Object.assign(process.env, exit.stackEnv);
+    try {
+      const passed = await operate(stage, mode, {
+        account: scratchAccount(
+          {
+            accountId,
+            token,
+            ...(mode === "destroy" ? { deadline: Date.now() + teardownBudgetMs } : {}),
+          },
+          stage,
+        ),
+        stack: releaseStack(cloud),
+        checks: (origin, key) =>
+          exit?.prepared
+            ? exitRun({
+                origin,
+                key,
+                boat: exit.boat,
+                name: exit.name,
+                stage: exit.prepared,
+                log: (line) => console.log(line),
+                idleMs,
+                deadline,
+              })
+            : runChecks({ origin, key, idleMs }),
+        log: (line) => console.log(line),
+        ...(exit ? { outside: exit.outside } : {}),
+      });
+      if (!passed) process.exitCode = 1;
+    } finally {
+      await exit?.prepared?.authority.remove();
+    }
   } catch (error) {
-    console.error(publicFailure(error, [accountId, token]));
+    console.error(publicFailure(error, [accountId, token, process.env.BOAT_API_TOKEN]));
     process.exitCode = 1;
   }
 }

@@ -1,15 +1,17 @@
 name: Route scratch stage
-run-name: Route scratch / ${{ inputs.stage }} / ${{ inputs.mode }}
+run-name: ${{ github.event_name == 'schedule' && 'Route scratch / Boat sweep' || format('Route scratch / {0} / {1}', inputs.stage, inputs.mode) }}
 
 # One scratch stage for the exit-node route proof, dispatched by hand from main with the
 # coordinator's written go. Every deploy is followed by a destroy and a read-back that the stage
 # owns nothing, whatever happened before it. Nothing is uploaded: state, plans and logs stay on the
-# runner.
+# runner. A daily sweep deletes any Boat machine a lost runner left behind.
 on:
+  schedule:
+    - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       stage:
-        description: test-route-scratch-1 (route gateway with a stand-in image) or test-route-scratch-2 (with an outside exit node; not built yet)
+        description: test-route-scratch-1 (route gateway with a stand-in image) or test-route-scratch-2 (with the exit node and control server on one Boat machine)
         required: true
         type: choice
         options: [test-route-scratch-1, test-route-scratch-2]
@@ -26,7 +28,8 @@ on:
 permissions:
   contents: read
 
-# One scratch run at a time: two would destroy each other's stage.
+# One scratch run at a time: two would destroy each other's stage, and a sweep would take a live
+# machine.
 concurrency:
   group: route-scratch
   cancel-in-progress: false
@@ -34,7 +37,7 @@ concurrency:
 jobs:
   # No credential is loaded in this job, and every other dispatched job needs it.
   gate:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -102,15 +105,95 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ROUTE_SCRATCH_MODE: destroy
 
-  # TODO(integrator, s1380): the exit-node run, with its outside exit node. Until it is built this
-  # job refuses, before any credential is loaded.
+  # The exit-node run (s1380): the token reaches only the sweeps, the run and the destroy. The
+  # Boat machine lives at most 90 minutes on Boat's own clock, and the run step's timeout leaves the
+  # destroy and the final sweep well inside it.
   stage-2:
     needs: gate
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-2'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 130
+    environment:
+      name: route-scratch
+      deployment: false
+    env:
+      ROUTE_SCRATCH_STAGE: ${{ needs.gate.outputs.stage }}
+      ROUTE_SCRATCH_MODE: ${{ needs.gate.outputs.mode }}
+      ROUTE_SCRATCH_GO: ${{ inputs.go }}
     steps:
-      - name: Refuse the stage that is not built yet
-        run: |
-          echo "test-route-scratch-2 is not built yet"
-          exit 1
+      - name: Refuse every ref but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Prepare the deployment toolchain
+        timeout-minutes: 25
+        run: npm run prepare:upstream
+      # The pool image builds here, as production builds it, and needs the runner's spare disk.
+      - name: Free runner build disk
+        timeout-minutes: 5
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android
+      - name: Delete any machine of this test that Boat still holds
+        timeout-minutes: 5
+        run: node scripts/route-scratch/sweep.ts
+        env:
+          BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
+      - name: Check Boat's API against what the run assumes
+        if: needs.gate.outputs.mode != 'destroy'
+        timeout-minutes: 8
+        run: node scripts/route-scratch/probe.ts
+        env:
+          BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
+      - name: Deploy, then run the checks or read back the deployment
+        if: needs.gate.outputs.mode != 'destroy'
+        timeout-minutes: 55
+        run: node scripts/route-scratch/run.ts
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
+      - name: Destroy the stage and read back that nothing is left
+        if: always() && needs.gate.result == 'success'
+        timeout-minutes: 12
+        run: node scripts/route-scratch/run.ts
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
+          ROUTE_SCRATCH_MODE: destroy
+      # Exits non-zero unless Boat returns no machine of this test, which fails the job.
+      - name: Sweep and read back that Boat holds no machine of this test
+        if: always() && needs.gate.result == 'success'
+        timeout-minutes: 5
+        run: node scripts/route-scratch/sweep.ts
+        env:
+          BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
+
+  # The backstop for a run whose runner was lost before its own destroy and sweep ran.
+  boat-sweep:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: route-scratch
+      deployment: false
+    steps:
+      - name: Refuse every ref but main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+      - name: Sweep and read back that Boat holds no machine of this test
+        timeout-minutes: 5
+        run: node scripts/route-scratch/sweep.ts
+        env:
+          BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
