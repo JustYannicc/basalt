@@ -10,6 +10,13 @@ import {
  * a place on time alone.
  */
 export type PhaseBound = "start_unproven" | "drain_unproven" | "absence_unproven";
+/**
+ * How far a start quarantined without an identity got, as the fleet inspect reads it: its selection
+ * committed (`activated`), its endpoint recorded its attestation but nothing was selected
+ * (`attested`), or `neither`.
+ */
+export const firstStarts = ["activated", "attested", "neither"] as const;
+export type FirstStart = (typeof firstStarts)[number];
 
 /** A start answers within the container's startup allowance plus its activation, as a restart's does. */
 export const startingBoundMs = restartStartBoundMs;
@@ -49,6 +56,8 @@ export function pastBound(row: PhaseRow, now: number) {
 
 /** The fleet alarm's cadence while any row still has work to do. */
 export const upkeepCadenceMs = 2_000;
+/** How long a cell's health read may take; one the fleet alarm starts is answered by then. */
+export const cellHealthReadMs = 2_000;
 
 interface WakeRow extends PhaseRow {
   active: number;
