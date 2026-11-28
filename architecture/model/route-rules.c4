@@ -1,7 +1,7 @@
 model {
   extend basalt.toolsGateway {
     routeAcquisition = part "Route acquisition" {
-      description "An app can offer a network route. The Tailscale app's tailnet device is a host-acquired interactive method with no app handlers: its driver sends signed envelopes to the Basalt Worker's route gateway for sign-in, checks, exits, selection and removal. The driver assigns the route id at start, and the saved account's ref is that id. Sign-in steps carry the connecting person as the owner; saved-account steps carry only the organization and the account, so background checks need no person. Refusals carry reason codes, never tailnet, device or exit names."
+      description "An app can offer a network route. The tailnet device, the Tailscale app's second connection once the route gateway ships, is a host-acquired interactive method with no app handlers: its driver sends signed envelopes to the Basalt Worker's route gateway for sign-in, checks, exits, selection and removal. The driver assigns the route id at start, and the saved account's ref is that id. Sign-in steps carry the connecting person as the owner; saved-account steps carry only the organization and the account, so background checks need no person. Refusals carry reason codes, never tailnet, device or exit names."
       metadata { code ".upstream/apps/hosted/server/src/implementation/route-acquisition.ts|.upstream/apps/hosted/server/src/implementation/route-acquisition-contract.ts" }
     }
     routeRules = part "Route rules" {
