@@ -55,6 +55,7 @@ const [routed, unrouted, refusedRef, downRef, oauthRouted, oauthDirect, teammate
 ].map(reference);
 const typesafeRoute = "rt_" + "t".repeat(26);
 const typesafeRef = reference(20);
+const customEndpoint = reference(21);
 
 function docker(args: string[], timeout = 60_000): string {
   const result = spawnSync("docker", args, { encoding: "utf8", timeout });
@@ -424,6 +425,41 @@ test("routed credentials and sign-ins leave only through their route, refused ro
     // No rules anywhere: a new credential's first token refresh and first model call go exactly
     // as on main. Nothing waits, nothing names a route, no tunnel opens.
     await reset();
+    // A custom endpoint account exactly as the host writes it (patches/0778): no `thinking`. The
+    // pinned Home's read-back adds per-model fields of its own; pinning it here turns a pin that
+    // changes it red in this rig, not in production (28-11: every such link answered 503).
+    const customGroup = {
+      name: `basalt-custom-${customEndpoint}`,
+      "base-url": "http://models.example.test:9000/v1",
+      models: [{ name: "custom-model", alias: "custom-model" }],
+    };
+    const customStarted = Date.now();
+    const customMirrored = await mirror(customEndpoint, "upsert", {
+      type: "config",
+      family: "openai-compatibility",
+      token: "custom-model-key",
+      group: customGroup,
+    }).catch((error: unknown) => error);
+    console.log("ROUTE_RIG_CUSTOM_ENDPOINT_MIRROR_MS", Date.now() - customStarted);
+    // HomeClient.data takes objects only; a family is a list.
+    const compatible = (await (
+      await home.response("/config/api-keys/openai-compatibility")
+    ).json()) as { name: string }[];
+    const customHeld = compatible.find((group) => group.name === customGroup.name);
+    console.log("ROUTE_RIG_CUSTOM_ENDPOINT_READBACK", JSON.stringify(customHeld));
+    if (customMirrored) throw customMirrored;
+    assert.deepEqual(customHeld, {
+      ...customGroup,
+      models: [
+        {
+          name: "custom-model",
+          alias: "custom-model",
+          thinking: { levels: ["low", "medium", "high"] },
+        },
+      ],
+      keys: [{ id: customEndpoint, "api-key": "custom-model-key" }],
+    });
+    await mirror(customEndpoint, "remove", { type: "config", family: "openai-compatibility" });
     await mirror(unrouted, "upsert", apiKey("direct-model", "direct-model-key"));
     await mirror(early, "upsert", { ...expired, type: "codex" });
     await membership([unrouted, early]);
