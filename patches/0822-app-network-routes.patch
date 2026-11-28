@@ -404,7 +404,7 @@ new file mode 100644
 diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
 --- a/apps/hosted/server/package.json
 +++ b/apps/hosted/server/package.json
-@@ -65,6 +65,7 @@
+@@ -67,6 +67,7 @@
      "./pool-models": "./src/implementation/pool-models.ts",
      "./tool-policies": "./src/contracts/tool-policies.ts",
      "./tool-policy-schema": "./src/implementation/tool-policy-schema.ts",

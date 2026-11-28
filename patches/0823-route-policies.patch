@@ -1824,7 +1824,7 @@ diff --git a/apps/hosted/server/src/implementation/resource-lifecycle.ts b/apps/
 diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
 --- a/apps/hosted/server/package.json
 +++ b/apps/hosted/server/package.json
-@@ -64,7 +64,11 @@
+@@ -66,7 +66,11 @@
      "./hosted-routes/contracts": "./src/contracts/hosted-routes.ts",
      "./pool-models": "./src/implementation/pool-models.ts",
      "./tool-policies": "./src/contracts/tool-policies.ts",
@@ -1866,7 +1866,7 @@ diff --git a/apps/hosted/cloud/src/implementation/migrations.ts b/apps/hosted/cl
 diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
 --- a/apps/hosted/cloud/src/main.ts
 +++ b/apps/hosted/cloud/src/main.ts
-@@ -75,6 +75,10 @@
+@@ -83,6 +83,10 @@
    poolMembershipReadPath,
    readNativePoolMembership,
  } from "@executor-js/hosted-server/pool-membership";
@@ -1877,16 +1877,16 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
  import {
    poolOrganizationReadPath,
    readPoolOrganization,
-@@ -745,6 +749,9 @@
+@@ -763,6 +767,9 @@
        HttpRouter.add("POST", poolMembershipReadPath, readNativePoolMembership).pipe(
          HttpRouter.provideRequest(executor),
        ),
 +      HttpRouter.add("POST", routeResolutionPath, readPoolRouteResolutions).pipe(
 +        HttpRouter.provideRequest(executor),
 +      ),
-       HttpRouter.add("POST", poolOrganizationReadPath, readPoolOrganization).pipe(
-         HttpRouter.provideRequest(executor),
-       ),
+       HttpRouter.add(
+         "POST",
+         poolOrganizationReadPath,
 diff --git a/apps/hosted/web/src/contracts/errors.ts b/apps/hosted/web/src/contracts/errors.ts
 --- a/apps/hosted/web/src/contracts/errors.ts
 +++ b/apps/hosted/web/src/contracts/errors.ts
@@ -2074,9 +2074,9 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-registry.ts b/ap
 +import { routeMirrorHintsKey } from "./account-key-mirror.ts";
 +import type { RouteMirrorHints } from "./route-mirror-hints.ts";
  import { homeAccountRemoval } from "./account-key-mirror.ts";
+ import { mirrorFamily } from "./pool-provider-mirror.ts";
  import type { providerLoginFile } from "./provider-login-file.ts";
- import type { makeAccountImports } from "@executor-js/sdk/account-imports";
-@@ -73,6 +75,13 @@
+@@ -65,6 +67,13 @@
          input: Record<string, unknown> = {},
        ) => {
          const at = Date.now();
@@ -2090,7 +2090,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-account-registry.ts b/ap
          const envelope = await signEnvelope(Redacted.value(secret), accountAcquisitionPrefix, {
            owner: context.owner,
            operation: context.operation,
-@@ -82,6 +91,9 @@
+@@ -74,6 +83,9 @@
            at,
            expiresAt: Math.min(context.deadline, at + 30_000),
            ...input,
