@@ -73,6 +73,8 @@ async function ready(
   const at = Date.now();
   const command = {
     kind: "cell" as const,
+    // The fixture's calls run in its one pool, so the kill may cut them.
+    onlyPool: f.claims.pool,
     identity: row.identity,
     nonce: crypto.randomUUID(),
     operator: "fixture-operator",
@@ -84,7 +86,14 @@ async function ready(
 
 async function crash(
   f: Fleet,
-  command: { kind?: "cell"; identity: SlotIdentity; nonce: string; operator: string; at: number },
+  command: {
+    kind?: "cell";
+    onlyPool?: string;
+    identity: SlotIdentity;
+    nonce: string;
+    operator: string;
+    at: number;
+  },
 ) {
   return f.worker.runtimeHandoff(
     new Request("http://operations/runtime-handoff", {
@@ -284,9 +293,9 @@ test(
   },
 );
 
-/** The same packet without `kind`, naming the selected primary: the shape every primary kill has. */
+/** The same packet without `kind` or a pool, naming the selected primary: every primary kill's shape. */
 function primaryOf(f: Fleet, command: Awaited<ReturnType<typeof ready>>["command"]) {
-  const { kind: _kind, ...primary } = { ...command, identity: f.old.identity() };
+  const { kind: _kind, onlyPool: _pool, ...primary } = { ...command, identity: f.old.identity() };
   return primary;
 }
 
@@ -388,5 +397,31 @@ test(
     assert.deepEqual(reasons(), ["master"]);
     assert.deepEqual(cell.calls.signals, []);
     assert.deepEqual(f.old.calls.signals, []);
+  },
+);
+
+test(
+  "a cell's own end refuses a controller-signed cell packet that names no pool, before its health",
+  { timeout: 15_000 },
+  async (context) => {
+    const { f, cell, command, events } = await ready(context, () =>
+      Response.json(followerTopology()),
+    );
+    // What only the controller can sign, as it signs a crash that passed its own checks.
+    const authorize = (packet: Record<string, unknown>) =>
+      signEnvelope(f.old.env.POOL_DEPLOYMENT_KEY!, deploymentReadinessPrefix, {
+        command: { controllerCode: runtimeFixtureCode, action: "runtime-crash", ...packet },
+        sibling: f.old.identity(),
+        checkedAt: Date.now(),
+        expiresAt: Date.now() + 500,
+      });
+    const { onlyPool: _pool, ...unnamed } = command;
+    await assert.rejects(cell.endpoint.crash(await authorize(unnamed)));
+    assert.deepEqual(events, [], "no health read, no topology read, no signal");
+    assert.deepEqual(cell.calls.signals, []);
+    assert.equal(await cell.storage.get(crashAuditKey(command.nonce)), undefined);
+    // The same packet with its pool goes on to the cell's own checks.
+    await cell.endpoint.crash(await authorize(command)).catch(() => {});
+    assert.ok(events.includes("health"), events.join(","));
   },
 );
