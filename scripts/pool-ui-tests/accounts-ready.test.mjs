@@ -2378,7 +2378,7 @@ test(
                   'section[aria-labelledby="usage-breakdown-heading"]',
                 );
                 const labRow = breakdown
-                  .locator("li")
+                  .locator("tbody")
                   .filter({ has: frame.getByText("OpenAI", { exact: true }) });
                 await labRow.waitFor();
                 // One identity per lab: the usage row and the capacity panel draw the same image.
@@ -2646,7 +2646,7 @@ test(
             await breakdown.getByRole("heading", { name: "By model", exact: true }).waitFor();
             assert.deepEqual(
               await breakdown.evaluate((section) => {
-                const row = section.querySelector("li").getBoundingClientRect();
+                const row = section.querySelector("tr").getBoundingClientRect();
                 return [row.right <= section.getBoundingClientRect().right + 0.5];
               }),
               [true],
@@ -2679,17 +2679,21 @@ test(
           async ({ page, frame, settled }) => {
             release();
             const breakdown = frame.locator('section[aria-labelledby="usage-breakdown-heading"]');
-            await breakdown.getByText("Unknown lab", { exact: true }).waitFor();
-            await breakdown.getByText("153 requests", { exact: true }).waitFor();
             if (unknownLabRef) {
+              await breakdown.getByText("Unknown lab", { exact: true }).waitFor();
+              await breakdown.getByText("153 requests", { exact: true }).waitFor();
               assert.match(await breakdown.innerText(), /share unknown/);
               assert.doesNotMatch(await breakdown.innerText(), /failed before reaching/);
             } else {
+              // The approved table has no row for a lab the records never named: a note under it
+              // says what no row counts and why.
               await breakdown
-                .getByText("153 failed before reaching a lab.", { exact: true })
+                .getByText("No lab row counts 153 requests. 153 failed before reaching a lab.", {
+                  exact: true,
+                })
                 .waitFor();
-              assert.match(await breakdown.innerText(), /Not attributed/);
-              assert.doesNotMatch(await breakdown.innerText(), /share unknown/);
+              assert.equal(await breakdown.getByText("Unknown lab", { exact: true }).count(), 0);
+              assert.doesNotMatch(await breakdown.innerText(), /share unknown|Not attributed/);
             }
             assert.equal(
               await frame
@@ -2845,7 +2849,8 @@ test(
                 .getByText(value, { exact: true })
                 .waitFor();
             const breakdown = frame.locator('section[aria-labelledby="usage-breakdown-heading"]');
-            await breakdown.getByText("Unknown lab", { exact: true }).waitFor();
+            // Usage with no recorded lab is explained under the table, never drawn as a lab row.
+            await breakdown.getByText(/^No lab row counts /u).waitFor();
             const legacy = await legacyOverview(frame, {
               from: "2026-10-01T00:00:00Z",
               to: "2026-11-01T00:00:00Z",
@@ -3556,7 +3561,7 @@ test(
               const breakdown = frame.locator('section[aria-labelledby="usage-breakdown-heading"]');
               await breakdown.getByRole("heading", { name: "By lab", exact: true }).waitFor();
               const lab = breakdown
-                .locator("li")
+                .locator("tbody")
                 .filter({ has: frame.getByText("OpenAI", { exact: true }) });
               await lab.getByRole("button", { name: "Accounts ▸", exact: true }).waitFor();
               const before = await frame.evaluate(
@@ -3634,7 +3639,7 @@ test(
         ? exact
         : frame
             .locator('section[aria-labelledby="usage-breakdown-heading"]')
-            .locator("li")
+            .locator("tbody")
             .filter({ has: exact })
             .getByText(saved, { exact: true });
     };

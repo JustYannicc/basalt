@@ -574,7 +574,6 @@ export function SummaryOverview({
             metric={controls.metric}
             view={view}
             name={name}
-            onHistory={onHistory}
           />
           <SummaryForecasts
             summary={summary.value}

@@ -633,18 +633,23 @@ const program = Effect.gen(function* () {
     }),
   );
 
-  // Producer forecasts only; a lab without enough weeks says so instead of guessing.
+  // Producer forecasts only; a lab without enough weeks is Learning and says what it waits for.
   yield* page(() =>
     screen
-      .getByText(/No forecast yet\. It needs the last 4 full weeks in a row\./u)
+      .getByText(/Needs \d+ more full weeks? of records: it learns from the last 4 full weeks/u)
       .first()
       .waitFor(),
+  );
+  checked(
+    "a learning forecast carries the mock's Learning chip",
+    (yield* page(() => screen.getByText("Learning", { exact: true }).count())) > 0,
+    true,
   );
   checked(
     "the forecast distinguishes missing records from unknown metric values",
     (yield* page(() =>
       screen
-        .getByText(/Week of 02\.11\.2026 has 1 day with no records and 1 day with unknown /u)
+        .getByText(/the week of 2 Nov has 1 day with no records and 1 day with unknown /u)
         .count(),
     )) > 0,
     true,
@@ -847,12 +852,27 @@ const program = Effect.gen(function* () {
       );
     }),
   );
+  // The approved By lab table has no per-lab History button; History is a host tab. A lab's History
+  // stays a link: the host's page search, written as the app's own navigation writes it, carrying
+  // the lab and the shown summary's days.
+  const labHistory = () =>
+    `${app}?${new URLSearchParams({
+      page: "history",
+      pageSearch: JSON.stringify({
+        lab: "codex",
+        from: input(-1).from.slice(0, 10),
+        to: input(-1).to.slice(0, 10),
+      }),
+    })}`;
   yield* section(
-    "a lab opens History filtered and survives a reload",
+    "a lab's History link opens filtered and survives a reload",
     Effect.gen(function* () {
-      yield* page(() =>
-        screen.getByRole("button", { name: "History", exact: true }).first().click(),
+      checked(
+        "the By lab table has no per-row History button",
+        yield* page(() => screen.getByRole("button", { name: "History", exact: true }).count()),
+        0,
       );
+      yield* page(() => owner.goto(labHistory()));
       yield* page(historyLoaded);
       const filters = historyScreen.getByRole("status", { name: "History filters", exact: true });
       yield* page(() => filters.getByText("ChatGPT").waitFor());
@@ -947,9 +967,7 @@ const program = Effect.gen(function* () {
         "the 30-day range was not read",
       );
       yield* page(() => summaryUpdating.waitFor({ state: "hidden" }));
-      yield* page(() =>
-        screen.getByRole("button", { name: "History", exact: true }).first().click(),
-      );
+      yield* page(() => owner.goto(labHistory()));
       yield* page(historyLoaded);
       const rows = historyScreen
         .getByRole("region", { name: "Request history", exact: true })
