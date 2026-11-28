@@ -596,6 +596,15 @@ test("pool carries bind the exact source, patch bytes and manual retirement proo
           patch.retirement.requires,
           /non-streamed credential-scoped unknown-outcome regression/,
         );
+      } else if (patch.identity === "cliproxy-node-dispatch-reply-wait") {
+        assert.equal(name, "node");
+        assert.equal(patch.file, "0827-node-dispatch-reply-wait.patch");
+        assert.match(patch.retirement.requires, /past the caller's own deadline/);
+        assert.match(patch.retirement.requires, /settles a rebalance for as long/);
+        assert.match(
+          patch.retirement.requires,
+          /silent-past-the-bound and rebalance-settle regressions/,
+        );
       } else if (patch.identity === "cliproxy-node-tunnel-initial-list-test") {
         assert.equal(name, "node");
         assert.equal(patch.file, "0768-node-tunnel-initial-list-test.patch");
