@@ -1,7 +1,7 @@
 model {
   extend basalt.toolsGateway.routeScreens {
     metadata {
-      constraint "Route screens change routing only through the route rules service: the switch, the exit picker and the Blocker's choices never flip before the service answers, so a refused change leaves the screen as it was. The App tab appears only for an app whose own screen is absent, and only once the caller's routes are known; an app with its own screen never reads the routes. The default rule is the switch: revoking it switches the route off in order. A route raises a Blocker only while a rule sends calls through it. Names of tailnets, devices and exits come only from the caller's own reads."
+      constraint "Route screens change routing only through the route rules service: the switch, the exit picker and the Blocker's choices never flip before the service answers, so a refused change leaves the screen as it was. The App tab appears only for an app whose own screen is absent, and only once the caller's routes are known; an app with its own screen never reads the routes. The default rule is the switch: revoking it switches the route off in order. A route raises a Blocker only while a rule sends calls through it: when it is down with Stop, or switched off. The rule editor and Restore refuse a switched-off route, whose calls are refused rather than sent direct. Names of tailnets, devices and exits come only from the caller's own reads."
     }
   }
 }

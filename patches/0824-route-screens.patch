@@ -241,7 +241,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,249 @@
 +import { useState, type ReactNode } from "react";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Button } from "@executor-js/ui/components/button";
@@ -259,7 +259,6 @@ new file mode 100644
 +
 +export {
 +  exitName,
-+  exitsUnreadable,
 +  gatewayAnswered,
 +  relayCity,
 +  routeCondition,
@@ -496,7 +495,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/a
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,126 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +/** Tailscale relay regions by their short code; an unknown code shows as itself. */
@@ -570,10 +569,6 @@ new file mode 100644
 +  account: string,
 +) => rules.filter((rule) => !rule.revoked && rule.route !== "direct" && rule.route.account === account).length;
 +
-+/** The gateway couldn't list the tailnet's exits, so an empty list says nothing about them. */
-+export const exitsUnreadable = (reading: Reading) =>
-+  reading.reason === "route_gateway_unavailable" || reading.reason === "route_status_unavailable";
-+
 +/** The exit the route is set to, by the gateway's name for it when it has one. */
 +export const exitName = (route: RouteOffer) =>
 +  route.reading.exitName ?? route.exit?.name ?? "your exit node";
@@ -631,7 +626,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-section.tsx
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,442 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Link, useNavigate } from "@tanstack/react-router";
@@ -665,7 +660,6 @@ new file mode 100644
 +  RouteMoment,
 +  RouteReadingCard,
 +  exitName,
-+  exitsUnreadable,
 +  routeCondition,
 +  routeSectionId,
 +  rulesThrough,
@@ -889,12 +883,17 @@ new file mode 100644
 +  const switchOn = useAtomSet(switchRouteOnAtom(organization), { mode: "promiseExit" });
 +  const switchOff = useAtomSet(switchRouteOffAtom(organization), { mode: "promiseExit" });
 +  const setRoute = useAtomSet(setRouteAtom(organization), { mode: "promiseExit" });
-+  const on = (route.exit?.id ?? null) !== null;
++  // An exits read that failed hides the selection too, so the reading says whether it's on.
++  const on =
++    route.exit !== null || (route.exits === null && routeCondition(route.reading) !== "off");
 +  const [picked, setPicked] = useState<string | null>(route.exit?.id ?? null);
 +  const [pending, setPending] = useState(false);
 +  const [error, setError] = useState<string>();
 +  const selected = on ? (route.exit?.id ?? null) : picked;
-+  const exit = route.exits.find((entry) => entry.id === selected);
++  // While the exits can't be read, the switch stays, named by the gateway's last word.
++  const exit = route.exits?.find((entry) => entry.id === selected) ??
++    route.exit ??
++    (on ? { id: null, name: exitName(route) } : undefined);
 +  const stops = unsupportedNote(route.unsupported, poolName);
 +  const run = async <A,>(step: () => Promise<Exit.Exit<A, HostedError>>) => {
 +    setPending(true);
@@ -925,7 +924,7 @@ new file mode 100644
 +      </p>
 +      <ExitPicker
 +        exits={route.exits}
-+        unreadable={exitsUnreadable(route.reading)}
++        selectedName={route.reading.exitName}
 +        selected={selected}
 +        disabled={pending}
 +        label={`Exit node for ${route.label}`}
@@ -958,18 +957,21 @@ new file mode 100644
 +                  const off = await run(() => switchOff({ account: route.account }));
 +                  if (Exit.isSuccess(off)) {
 +                    onAdded(undefined);
-+                    setPicked(exit.id);
++                    setPicked(exit.id ?? null);
 +                  }
 +                  return;
 +                }
++                const exitId = exit.id;
++                if (exitId === null) return;
 +                const result = await run(() =>
-+                  switchOn({ account: route.account, exitId: exit.id, whenDown: "stop" }),
++                  switchOn({ account: route.account, exitId, whenDown: "stop" }),
 +                );
 +                if (Exit.isSuccess(result)) onAdded(result.value);
 +              }}
 +            />
 +          </div>
-+          {on && (
++          {/* Changing when-down keeps the exit, so it waits until the exit is known again. */}
++          {on && exit.id !== null && (
 +            <WhenDownChoice
 +              exit={exit.name}
 +              group={route.account}
@@ -1071,10 +1073,10 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,99 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
-+type RouteExit = RouteOffer["exits"][number];
++type RouteExit = NonNullable<RouteOffer["exits"]>[number];
 +import { cn } from "@executor-js/ui/lib/utils";
 +import { RelativeMoment, RouteDot, RouteMoment } from "./route-reading.tsx";
 +
@@ -1103,16 +1105,17 @@ new file mode 100644
 + */
 +export function ExitPicker({
 +  exits,
-+  unreadable = false,
++  selectedName = null,
 +  selected,
 +  current = selected,
 +  disabled,
 +  label,
 +  onSelect,
 +}: {
-+  readonly exits: readonly RouteExit[];
-+  /** The gateway couldn't list the exits, so an empty list means unknown, not none. */
-+  readonly unreadable?: boolean;
++  /** Null when the gateway couldn't list them: unknown, not none. */
++  readonly exits: readonly RouteExit[] | null;
++  /** The exit the route is set to, by the gateway's last word, for when the list can't be read. */
++  readonly selectedName?: string | null;
 +  readonly selected: string | null;
 +  /** The exit the route uses now, when the picker is choosing a different one. */
 +  readonly current?: string | null;
@@ -1120,12 +1123,18 @@ new file mode 100644
 +  readonly label: string;
 +  readonly onSelect: (id: string) => void;
 +}) {
++  if (exits === null)
++    return (
++      <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">
++        The exit nodes can't be read right now.
++        {selectedName !== null && ` This route is set to ${selectedName}.`} They show here again
++        once Signalbox reaches your tailnet.
++      </p>
++    );
 +  if (exits.length === 0)
 +    return (
 +      <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">
-+        {unreadable
-+          ? "The exit nodes can't be read right now. They show here again once Signalbox reaches your tailnet."
-+          : "Your tailnet offers no exit nodes yet. Turn on an exit node in Tailscale, and it shows here."}
++        Your tailnet offers no exit nodes yet. Turn on an exit node in Tailscale, and it shows here.
 +      </p>
 +    );
 +  return (
@@ -1168,7 +1177,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-rules.tsx b/apps/hos
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-rules.tsx
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,204 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import type { RouteOffer, RoutePolicy } from "@executor-js/hosted-server/route-policies";
@@ -1199,7 +1208,9 @@ new file mode 100644
 +  const offer = routes.find((entry) => entry.account === route.account);
 +  return offer === undefined
 +    ? "A route you no longer have"
-+    : `${offer.label} via ${exitName(offer)}`;
++    : routeOff(offer)
++      ? `${offer.label} · off, so its calls are paused`
++      : `${offer.label} via ${exitName(offer)}`;
 +};
 +
 +export function targetLabel(directory: Directory, rule: Pick<RoutePolicy, "target" | "workflow">) {
@@ -1640,7 +1651,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-blocker.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-blocker.tsx
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,284 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Option, Exit } from "effect";
@@ -1664,7 +1675,6 @@ new file mode 100644
 +  RouteDay,
 +  RouteMoment,
 +  exitName,
-+  exitsUnreadable,
 +  gatewayAnswered,
 +  routeCondition,
 +  routeOff,
@@ -1808,7 +1818,7 @@ new file mode 100644
 +    if (Exit.isFailure(result)) setError(appError(result.cause));
 +    else setPicking(false);
 +  };
-+  const choice = route.exits.find((entry) => entry.id === picked);
++  const choice = route.exits?.find((entry) => entry.id === picked);
 +  const selected = route.exit;
 +  return (
 +    <article
@@ -1854,7 +1864,7 @@ new file mode 100644
 +          <p className="text-sm font-medium">Send everything through</p>
 +          <ExitPicker
 +            exits={route.exits}
-+            unreadable={exitsUnreadable(route.reading)}
++            selectedName={route.reading.exitName}
 +            selected={picked}
 +            current={route.exit?.id ?? null}
 +            disabled={pending}
@@ -1930,7 +1940,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-accounts.tsx b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-accounts.tsx
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,163 @@
 +import { useAtomValue } from "@effect/atom-react";
 +import type { AccountUsageRouting } from "apps/contracts";
 +import { Link } from "@tanstack/react-router";
@@ -2008,7 +2018,9 @@ new file mode 100644
 +          own.reading.deviceName === null
 +            ? undefined
 +            : `Signalbox is device ${own.reading.deviceName}`,
-+          `Offers ${own.exits.length} ${own.exits.length === 1 ? "route" : "routes"}`,
++          own.exits === null
++            ? undefined
++            : `Offers ${own.exits.length} ${own.exits.length === 1 ? "route" : "routes"}`,
 +        ]
 +          .filter(Boolean)
 +          .join(" · ")}
@@ -2096,7 +2108,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,74 @@
 +import { Link } from "@tanstack/react-router";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Badge } from "@executor-js/ui/components/badge";
@@ -2134,7 +2146,9 @@ new file mode 100644
 +            <span>{app?.name ?? "Tailscale"}</span>
 +          </p>
 +          <h3 className="text-[15px] font-medium">
-+            Routing is off, but rules still use it. Their calls are paused.
++            {rules === 1
++              ? "Routing is off, but a rule still uses it. Its calls are paused."
++              : "Routing is off, but rules still use it. Their calls are paused."}
 +          </h3>
 +          <p className="text-sm text-muted-foreground">
 +            {ruleCount(rules)} {rules === 1 ? "sends" : "send"} calls through {route.label}.
