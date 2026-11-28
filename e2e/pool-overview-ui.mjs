@@ -371,10 +371,12 @@ const program = Effect.gen(function* () {
     screen.getByRole("heading", { name: "Do we have enough accounts?", exact: true }).waitFor(),
   );
   // Revision streams stay open; accepted content and a finished refresh mark readiness.
+  const enough = screen.getByRole("region", { name: "Do we have enough accounts?", exact: true });
   yield* page(() =>
-    screen
-      .getByRole("group", { name: /capacity\. Measured history/ })
+    enough
+      .getByRole("listitem")
       .first()
+      .getByText(/weekly left|reading/u)
       .waitFor(),
   );
   yield* page(() => summaryUpdating.waitFor({ state: "hidden" }));
@@ -396,26 +398,28 @@ const program = Effect.gen(function* () {
   checked(
     "the alert counts only real failures in the last hour",
     (yield* page(() => screen.getByRole("alert").first().innerText())).includes(
-      "3 of 40 requests failed in the last hour",
+      "3 of 40 requests in the last hour failed",
     ),
     true,
   );
 
   yield* section(
-    "honest coverage",
+    "the mock's legend line",
     Effect.gen(function* () {
-      const pills = yield* page(() =>
-        screen.getByRole("list", { name: "Coverage", exact: true }).innerText(),
-      );
+      const text = yield* page(() => screen.locator("body").innerText());
       checked(
-        "an import certificate names the interval it proves",
-        /Import complete \d{2}\.\d{2}\.\d{4} to \d{2}\.\d{2}\.\d{4}/u.test(pills),
+        "an import certificate names its span and its verified request count",
+        /Imported from CLIProxyAPI · \d{1,2} [A-Z][a-z]{2} – \d{1,2} [A-Z][a-z]{2}, [\d.]+[KM]? requests/u.test(
+          text,
+        ),
         true,
       );
       checked(
-        "unproven capture is never called days without records",
-        /Capture unproven on 1 day of \d+/u.test(pills) && !pills.includes("without records"),
-        true,
+        "the top carries no standing status block or capture chips",
+        /Recorded real-request success|Capture unproven|completeness not certified|Bring your usage with you/u.test(
+          text,
+        ),
+        false,
       );
     }),
   );
@@ -497,6 +501,11 @@ const program = Effect.gen(function* () {
           .waitFor({ state: "hidden" }),
       );
     });
+  // The overview opens on 90 days like the approved mock; the drilldown checks start from 7.
+  yield* page(() => summaryUpdating.waitFor({ state: "hidden" }));
+  const opened = calls("summary").length;
+  yield* page(() => screen.getByRole("tab", { name: "7 days", exact: true }).click());
+  yield* summaryCount(opened + 1);
   yield* section(
     "shared drilldown follows the range",
     Effect.gen(function* () {
@@ -677,18 +686,18 @@ const program = Effect.gen(function* () {
     yield* page(() => screen.getByText("This pool endpoint does not exist.").count()),
     0,
   );
-  yield* page(() => screen.locator("#capacity").getByText("OpenAI").first().waitFor());
-  yield* page(() => screen.getByRole("list", { name: "Banked resets" }).waitFor());
+  const openai = enough.getByRole("listitem", { name: "OpenAI", exact: true });
+  yield* page(() => openai.waitFor());
   checked(
     "no reset can be spent from the overview",
     yield* page(() => screen.getByRole("button", { name: /use reset/iu }).count()),
     0,
   );
   yield* section(
-    "banked-reset details without model limits",
+    "banked resets counted in their lab's row, without model limits",
     Effect.gen(function* () {
       checked(
-        "reset-only accounts need no model-limit section",
+        "the App tab has no model-limit section",
         yield* page(() =>
           screen.getByRole("region", { name: "Model limits", exact: true }).count(),
         ),
@@ -696,97 +705,43 @@ const program = Effect.gen(function* () {
       );
       for (const width of [1280, 390]) {
         yield* page(() => owner.setViewportSize({ width, height: 900 }));
-        const dialog = screen.getByRole("dialog", { name: "Banked resets", exact: true });
-        yield* page(() =>
-          screen.getByRole("button", { name: /Details of .+ banked resets/u }).click(),
-        );
-        yield* page(() =>
-          dialog.getByRole("heading", { name: inPool.label, exact: true }).waitFor(),
-        );
         checked(
-          `reset Details at ${width}px explains that nothing is spent`,
-          yield* page(() =>
-            dialog.innerText().then((text) => text.includes("Nothing is spent from here")),
+          `the lab's row counts its banked resets by kind at ${width}px`,
+          /\bresets?\b.*available/u.test(
+            (yield* page(() => enough.innerText())).replaceAll("\n", " "),
           ),
           true,
         );
         checked(
-          `reset Details at ${width}px stays within the viewport`,
+          `the capacity rows stay within the viewport at ${width}px`,
           yield* page(() =>
             owner.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
           ),
           true,
         );
-        yield* page(() => dialog.getByRole("button", { name: "Close", exact: true }).click());
       }
       yield* page(() => owner.setViewportSize({ width: 1280, height: 900 }));
     }),
   );
   yield* section(
-    "short desktop window choices keep the approved header height",
+    "every lab's row reads in accounts' worth on a phone",
     Effect.gen(function* () {
-      yield* page(() => owner.setViewportSize({ width: 1280, height: 900 }));
-      // The host resizes before its embedded document receives the new viewport.
-      yield* page(async () => {
-        const element = await owner.locator(screenFrame).elementHandle();
-        const frame = await element.contentFrame();
-        await frame.waitForFunction(() => innerWidth > 740);
-      });
-      const article = screen.getByRole("article", { name: "OpenAI", exact: true });
-      const control = article.getByRole("radiogroup", {
-        name: "OpenAI limit window",
-        exact: true,
-      });
-      yield* page(() => settled(screen));
-      const geometry = yield* page(() =>
-        control.evaluate((element) => ({
-          optionRows: new Set(
-            Array.from(
-              element.querySelectorAll("button"),
-              (button) => button.getBoundingClientRect().top,
-            ),
-          ).size,
-          switchHeight: element.getBoundingClientRect().height,
-          headerHeight: element.closest("article").firstElementChild.getBoundingClientRect().height,
-          viewportWidth: innerWidth,
-        })),
-      );
-      diagnostics.desktopCapacity = geometry;
-      checked("OpenAI window options share one row at 1280", geometry.optionRows, 1);
-      checked("OpenAI desktop switch retains its approved 32 px height", geometry.switchHeight, 32);
-      checked("OpenAI header retains its approved desktop height", geometry.headerHeight, 129.5);
-    }),
-  );
-  yield* section(
-    "xAI weekly units fit on a phone",
-    Effect.gen(function* () {
-      const control = screen.getByRole("radiogroup", { name: /^(?:grok|xai) limit window$/iu });
-      yield* page(() => control.waitFor());
       for (const scheme of ["light", "dark"]) {
         yield* page(() => owner.emulateMedia({ colorScheme: scheme }));
         yield* page(() => owner.setViewportSize({ width: 390, height: 844 }));
         yield* page(() => settled(screen));
-        yield* page(() => control.scrollIntoViewIfNeeded());
+        yield* page(() => enough.scrollIntoViewIfNeeded());
         yield* page(() =>
-          owner.screenshot({ path: join(directory, `${phase}-grok-390-${scheme}.png`) }),
+          owner.screenshot({ path: join(directory, `${phase}-enough-390-${scheme}.png`) }),
         );
-        const bounds = yield* page(() =>
-          control.evaluate((element) => ({
-            left: element.getBoundingClientRect().left,
-            right: element.getBoundingClientRect().right,
-            width: element.getBoundingClientRect().width,
-            pageWidth: document.documentElement.clientWidth,
-            pageScrollWidth: document.documentElement.scrollWidth,
-          })),
-        );
-        diagnostics[`grok-390-${scheme}`] = bounds;
+        const text = yield* page(() => enough.innerText());
         checked(
-          `xAI window switch fits at 390 in ${scheme}`,
-          bounds.right <= bounds.pageWidth,
-          true,
+          `no lab unit or plan multiplier surfaces at 390 in ${scheme}`,
+          /account-eq|Grok Pro account|Pro-eq|Plus-eq|multiplier/u.test(text),
+          false,
         );
         checked(
-          `xAI capacity keeps the page within 390 px in ${scheme}`,
+          `the capacity rows keep the page within 390 px in ${scheme}`,
           yield* page(() =>
             screen
               .locator("body")
@@ -796,21 +751,7 @@ const program = Effect.gen(function* () {
           ),
           true,
         );
-        for (const label of ["Weekly · fixed · account-eq", "Weekly · fixed · Grok Pro account"]) {
-          const option = control.getByRole("radio", { name: label, exact: true });
-          yield* page(() => option.click());
-          checked(
-            `xAI ${label} remains selectable at 390 in ${scheme}`,
-            yield* page(() => option.getAttribute("aria-checked")),
-            "true",
-          );
-        }
       }
-      checked(
-        "xAI window labels print each unit once",
-        (yield* page(() => control.getByRole("radio").allTextContents())).sort(),
-        ["Weekly · fixed · Grok Pro account", "Weekly · fixed · account-eq"],
-      );
       yield* page(() => owner.emulateMedia({ colorScheme: "light" }));
       yield* page(() => owner.setViewportSize({ width: 1280, height: 900 }));
     }),
@@ -850,7 +791,7 @@ const program = Effect.gen(function* () {
     }),
   );
   yield* shoot("forecast", screen, "#forecast-heading");
-  yield* shoot("capacity", screen, "#capacity-heading");
+  yield* shoot("capacity", screen, "#enough-heading");
 
   // History: the host's own tab, opened already filtered, loaded with authorized names.
   const historyScreen = owner.frameLocator(historyFrame);
@@ -1069,7 +1010,9 @@ const program = Effect.gen(function* () {
       );
       yield* page(() =>
         memberScreen
-          .getByText("Your requests through this pool in the last 7 days. Nobody else's show here.")
+          .getByText(
+            "Your requests through this pool in the last 90 days. Nobody else's show here.",
+          )
           .waitFor(),
       );
       checked(

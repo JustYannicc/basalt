@@ -62,6 +62,9 @@ export type RangeChoice =
   | { readonly kind: "days"; readonly days: RangeDays }
   | { readonly kind: "since"; readonly first: string };
 
+/** The approved mock opens on 90 days, where the forecast and a usual week both show. */
+export const defaultRange: RangeChoice = { kind: "days", days: 90 };
+
 export const rangeKey = (choice: RangeChoice) =>
   choice.kind === "days" ? String(choice.days) : `since ${choice.first}`;
 
@@ -422,8 +425,14 @@ export function heatHours(summary: PoolUsageSummaryResult["heatmap"]) {
  * Failures worth an alert now: real failures in the last hour. A 499 is a client that hung up,
  * never the pool failing, so it is dropped even if a producer reports it.
  */
-export function incident(incidents: PoolUsageSummaryResult["incidents"]) {
+/** An incident read older than this no longer describes "right now"; the line hides until a new one. */
+export const incidentFreshMs = 5 * 60_000;
+
+export function incident(incidents: PoolUsageSummaryResult["incidents"], now?: number) {
   if (incidents.status === "unavailable") return { state: "unknown" as const };
+  // Failures only reach the page through a re-read; without one the hour moves on.
+  if (now !== undefined && now - Date.parse(incidents.to) > incidentFreshMs)
+    return { state: "unknown" as const };
   const failures = incidents.failures
     .filter((failure) => failure.status !== 499)
     .sort((a, b) => b.count - a.count);
