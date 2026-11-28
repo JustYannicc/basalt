@@ -147,6 +147,9 @@ test("no workflow step traces commands or prints the environment", () => {
     'echo "test-route-scratch-2 is not built yet"',
   ]);
   // Secrets reach only the steps that call Cloudflare, never the gate.
-  const gate = /^ {2}gate:\n([\s\S]*?)^ {2}[a-z-]+:\n/mu.exec(workflow)?.[1] ?? "";
+  // Job names carry digits (stage-1), so the next job's header is matched with them; an empty
+  // match would pass vacuously, so the gate's own text must be found first.
+  const gate = /^ {2}gate:\n([\s\S]*?)^ {2}[a-z0-9-]+:\n/mu.exec(workflow)?.[1] ?? "";
+  assert.match(gate, /runs-on:/u, "the gate job's text was found");
   assert.doesNotMatch(gate, /secrets\./u);
 });
