@@ -2,7 +2,7 @@ diff --git a/apps/hosted/server/src/contracts/route-policies.ts b/apps/hosted/se
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/contracts/route-policies.ts
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,285 @@
 +import { AccountId, AppId, JsonObject, StorageError } from "@executor-js/sdk/core";
 +import { ApiError } from "@executor-js/utils/api-error";
 +import { Schema } from "effect";
@@ -117,7 +117,8 @@ new file mode 100644
 +    label: Schema.String,
 +    exit: Schema.NullOr(RouteExit),
 +    whenDown: RouteWhenDown,
-+    exits: Schema.Array(RouteExit),
++    /** The exit nodes the gateway listed; null when that read failed or timed out. */
++    exits: Schema.NullOr(Schema.Array(RouteExit)),
 +    reading: RouteReading,
 +    /** The person also contributes a subscription to a pool someone else contributes to. */
 +    sharesWithTeammates: Schema.Boolean,
@@ -890,7 +891,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/host
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,385 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
 +import {
 +  AccountAcquisitionHost,
@@ -1105,6 +1106,18 @@ new file mode 100644
 +    }
 +  );
 +};
++/**
++ * What one route's exits read gives the Routes section. A read that failed or timed out lists
++ * null, never an empty list, so it can't pass for a tailnet with no exit nodes yet.
++ */
++export const offeredExits = (
++  exits: typeof GatewayExits.Type | undefined,
++  reading: RouteReading,
++): Pick<RouteOffer, "exit" | "whenDown" | "exits"> => ({
++  exit: selectedExit(exits, reading),
++  whenDown: exits?.selected.whenDown ?? reading.whenDown,
++  exits: exits === undefined ? null : exits.exits,
++});
 +type RouteWhenDownValue = typeof RouteWhenDown.Type;
 +type StepContext = { readonly signal: AbortSignal; readonly deadline: number };
 +
@@ -1233,9 +1246,7 @@ new file mode 100644
 +          return {
 +            account: route.account,
 +            label: row.label ?? reading.tailnet ?? fallbackLabel,
-+            exit: selectedExit(exits, reading),
-+            whenDown: exits?.selected.whenDown ?? reading.whenDown,
-+            exits: exits?.exits ?? [],
++            ...offeredExits(exits, reading),
 +            reading,
 +            sharesWithTeammates: shares,
 +            // Disconnect only logs the device out until a reviewed delete ships, so the device

@@ -251,3 +251,32 @@ test("a selected exit missing from the list still shows, offline, under its last
   // only a name.
   assert.equal(selectedExit(undefined, reading), null);
 });
+
+test("a failed exits read lists no exits and no exit, keeping the reading; an empty read lists []", async () => {
+  const { offeredExits } = (await import(
+    new URL("route-policies.ts", implementation).href
+  )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policies.ts");
+  const reading = {
+    state: "active",
+    reason: null,
+    exitName: "exit-node-a",
+    path: "direct",
+    relayRegion: null,
+    checkedAt: 1,
+    whenDown: "direct",
+    tailnet: null,
+    since: 1,
+    deviceName: null,
+    deviceId: null,
+    keyExpiry: null,
+  } as const;
+  assert.deepEqual(offeredExits(undefined, reading), {
+    exit: null,
+    whenDown: "direct",
+    exits: null,
+  });
+  assert.deepEqual(
+    offeredExits({ exits: [], selected: { exitId: null, whenDown: "stop" } }, reading),
+    { exit: null, whenDown: "stop", exits: [] },
+  );
+});
