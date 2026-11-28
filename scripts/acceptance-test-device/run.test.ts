@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { brand } from "../../brand.ts";
 import { createRecipient, decryptArtifact, sealArtifact } from "../production-ops/artifact.ts";
-import type { AcceptanceTestDevice } from "../release/acceptance-test-device.ts";
+import { TestPoolRefused, type AcceptanceTestDevice } from "../release/acceptance-test-device.ts";
 import { keptResult, receiptIdSha256 } from "../acceptance-pool/artifact.ts";
 import { runFromEnvironment, type TestDeviceDeps } from "./run.ts";
 
@@ -468,6 +468,30 @@ test("each refusal sends nothing, signs nothing for the device, and names only i
         "test_device action=revoke outcome=refused reason=revoke_refused",
       ]);
       assertNoId(await everything(run, printed));
+      // A refusal by the pool's own check names that check, and only in its closed word.
+      const byPool: TestDeviceDeps = {
+        ...run.deps,
+        register: async () => {
+          throw new TestPoolRefused("registration", 401, "intent");
+        },
+        revoke: async () => {
+          throw new TestPoolRefused("revoke", 401, "assertion");
+        },
+      };
+      const named: string[] = [];
+      await runFromEnvironment(run.env(), byPool, (line) => named.push(line));
+      await runFromEnvironment(
+        run.env({
+          TEST_DEVICE_ACTION: "revoke",
+          POOL_ACCEPTANCE_TEST_DEVICE: JSON.stringify(device),
+        }),
+        byPool,
+        (line) => named.push(line),
+      );
+      assert.deepEqual(named, [
+        "test_device action=register outcome=refused reason=registration_refused check=intent",
+        "test_device action=revoke outcome=refused reason=revoke_refused check=assertion",
+      ]);
     } finally {
       await rm(run.root, { recursive: true, force: true });
     }
