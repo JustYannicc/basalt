@@ -55,14 +55,20 @@ function Choice<T extends string | number>({
   value,
   options,
   onChange,
+  fill = false,
 }: {
   label: string;
   value: T;
-  options: readonly { id: T; label: string }[];
+  /** `phone` is a shorter label for a phone-width row ("Since Sep"); it names the tab there too. */
+  options: readonly { id: T; label: string; phone?: string }[];
   onChange: (value: T) => void;
+  /** On a phone, a row of its own: label column, then the list across the rest, as in the mock. */
+  fill?: boolean;
 }) {
   return (
-    <div className="flex min-w-0 max-w-full items-center gap-2">
+    <div
+      className={`flex min-w-0 max-w-full items-center gap-2 ${fill ? "max-[720px]:grid max-[720px]:grid-cols-[3.25rem_minmax(0,1fr)]" : ""}`}
+    >
       <span className="text-xs text-muted-foreground">{label}</span>
       <Tabs
         className="min-w-0"
@@ -72,10 +78,23 @@ function Choice<T extends string | number>({
           if (option) onChange(option.id);
         }}
       >
-        <TabsList aria-label={label} overflow="scroll">
+        {/* A label longer than the row ("Since September" in a wide font) scrolls the list,
+            never the page. */}
+        <TabsList
+          aria-label={label}
+          overflow="scroll"
+          className={fill ? "max-[720px]:w-full" : undefined}
+        >
           {options.map((option) => (
             <TabsTrigger key={option.id} value={String(option.id)}>
-              {option.label}
+              {fill && option.phone !== undefined && option.phone !== option.label ? (
+                <>
+                  <span className="max-[720px]:hidden">{option.label}</span>
+                  <span className="hidden max-[720px]:inline">{option.phone}</span>
+                </>
+              ) : (
+                option.label
+              )}
             </TabsTrigger>
           ))}
         </TabsList>
@@ -110,8 +129,8 @@ export function FixedRange({
 }
 
 /** The since-start label names the first retained month, or says the window is capped. */
-function sinceLabel(bounds: SummaryBounds, first: string) {
-  return bounds.bounded ? `Last ${maxRangeDays} days` : `Since ${formatMonth(first)}`;
+function sinceLabel(bounds: SummaryBounds, first: string, month: "long" | "short" = "long") {
+  return bounds.bounded ? `Last ${maxRangeDays} days` : `Since ${formatMonth(first, month)}`;
 }
 
 function Header({
@@ -133,13 +152,14 @@ function Header({
   const sinceChoice =
     since?.choice ?? (controls.range.kind === "since" ? controls.range : undefined);
   const ranges = sinceChoice ? [...fixed, sinceChoice] : fixed;
-  const label = (choice: RangeChoice) =>
+  const label = (choice: RangeChoice, month: "long" | "short" = "long") =>
     choice.kind === "days"
       ? `${choice.days} days`
-      : sinceLabel(summaryRange(choice, now), choice.first);
+      : sinceLabel(summaryRange(choice, now), choice.first, month);
   return (
     <section className="grid min-w-0 gap-2 pt-6 pb-3">
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+      {/* A grid item sizes to its content by default; min-w-0 keeps the switches within a phone. */}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-3">
         <div className="flex items-baseline gap-3">
           <h1 className="text-lg font-semibold tracking-[-0.02em]">How much are we using?</h1>
           {updating && (
@@ -148,17 +168,23 @@ function Header({
             </span>
           )}
         </div>
-        <div className="ml-auto flex min-w-0 flex-wrap gap-x-4 gap-y-2 max-[720px]:ml-0 max-[720px]:w-full">
+        <div className="ml-auto flex min-w-0 flex-wrap gap-x-4 gap-y-2 max-[720px]:ml-0 max-[720px]:grid max-[720px]:w-full">
           <Choice
+            fill
             label="Range"
             value={rangeKey(controls.range)}
             onChange={(key) => {
               const next = ranges.find((choice) => rangeKey(choice) === key);
               if (next) controls.onRange(next);
             }}
-            options={ranges.map((choice) => ({ id: rangeKey(choice), label: label(choice) }))}
+            options={ranges.map((choice) => ({
+              id: rangeKey(choice),
+              label: label(choice),
+              phone: label(choice, "short"),
+            }))}
           />
           <Choice
+            fill
             label="Show"
             value={controls.metric}
             onChange={controls.onMetric}
@@ -169,6 +195,7 @@ function Header({
             ]}
           />
           <Choice
+            fill
             label="By"
             value={controls.by}
             onChange={controls.onBy}

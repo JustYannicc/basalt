@@ -92,7 +92,9 @@ export async function registerRehearsalAcceptanceDevice(
     owner,
     organization,
     user,
-    expiresAt: at + setupTtl,
+    // The pool accepts an intent expiring at most setupTtl after its own clock; a runner's clock
+    // may be ahead of it.
+    expiresAt: at + setupTtl - 60_000,
   });
   const envelope = await signEnvelope(input.signingKey, nativeControlPrefix, {
     action: "register",

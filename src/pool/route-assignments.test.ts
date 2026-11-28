@@ -1335,3 +1335,92 @@ test("no provider the route blocks has a usage reader", () => {
       `${provider}: a blocked provider now has a usage reader: its health check would read Service unavailable; make the blocked case answer as not checked`,
     );
 });
+
+test("a direct sign-in its host called ruleless is never held, by a late turn or a failed resolve", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const { client, keyProxy } = fakeHome();
+  const rules = scripted({});
+  let release = () => {};
+  let entered = () => {};
+  let block = false;
+  const resolver: RouteResolver = {
+    resolve: async (scope, references) => {
+      if (block) {
+        entered();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return rules.resolver.resolve(scope, references, signal());
+    },
+  };
+  const routes = new RouteAssignments(storage(), resolver, client, () => now, 20);
+  // Home created both by sign-in; only the teammate's start said hasRules:false.
+  await mirror(client, routes, mine, apiKey);
+  await mirror(client, routes, teammate, apiKey);
+  await routes.settleRuleless([teammate]);
+  await routes.prepare(scope, [], signal());
+  await routes.refresh(signal());
+  block = true;
+  const inside = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const pass = routes.refresh(signal());
+  await inside;
+  block = false;
+  await routes.prepare(scope, [mine, teammate], signal());
+  assert.equal(keyProxy(mine), routeProxyUrl(unassignedRoute));
+  assert.equal(keyProxy(teammate), "");
+  release();
+  await pass;
+  await routes.serial(async () => {});
+  rules.fail(true);
+  await routes.prepare(scope, [mine, teammate], signal());
+  assert.equal(keyProxy(teammate), "");
+  // Only the sign-in without the host's word was held.
+  assert.deepEqual(logged(errors.mock.calls, "POOL_ROUTE_MEMBER_HELD"), [{ reason: "late_turn" }]);
+});
+
+test("a ruleless sign-in a late turn held before its settle is placed direct by the settle, then released", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const { client, keyProxy } = fakeHome();
+  const rules = scripted({});
+  let release = () => {};
+  let entered = () => {};
+  let block = false;
+  const resolver: RouteResolver = {
+    resolve: async (scope, references) => {
+      if (block) {
+        entered();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return rules.resolver.resolve(scope, references, signal());
+    },
+  };
+  const routes = new RouteAssignments(storage(), resolver, client, () => now, 20);
+  await mirror(client, routes, teammate, apiKey);
+  await routes.prepare(scope, [], signal());
+  await routes.refresh(signal());
+  block = true;
+  const inside = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const pass = routes.refresh(signal());
+  await inside;
+  block = false;
+  // The membership step reaches the queue before the sign-in's settle: it is held for now.
+  await routes.prepare(scope, [teammate], signal());
+  assert.equal(keyProxy(teammate), routeProxyUrl(unassignedRoute));
+  const settled = routes.settleRuleless([teammate]);
+  // Its own turn can't place it: the resolver fails from here, so only the settle can.
+  rules.fail(true);
+  release();
+  await pass.catch(() => {});
+  await settled;
+  await routes.serial(async () => {});
+  assert.equal(keyProxy(teammate), "");
+  assert.deepEqual(logged(errors.mock.calls, "POOL_ROUTE_MEMBER_HELD"), [{ reason: "late_turn" }]);
+  assert.equal(logged(errors.mock.calls, "POOL_ROUTE_MEMBER_RELEASED").length, 1);
+});

@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "Once the node has sent Home an auth dispatch, it reads Home's answer for up to 10 s, past the caller's own deadline and the 3 s operation timeout: a busy Home costs that one call its latency instead of making the node's whole Home lifetime ambiguous, which drains every execution on the node and answers every new call 503. A planned rebalance waits for the dispatches it fenced as long as one can take to settle, so a late answer never stops the node's service run. A dispatch whose caller left before it was sent is not sent, the probe before it keeps the operation timeout, and a Home silent past the bound still ends the lifetime."
+    }
+  }
+}
