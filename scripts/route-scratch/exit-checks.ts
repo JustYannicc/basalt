@@ -160,8 +160,7 @@ export async function runExitChecks(deps: ExitCheckDependencies) {
   };
   const active = () => waitFor(async () => (await reading()).state === "active", 120_000);
   const routedOk = async (timeoutMs?: number) =>
-    (await client.cell(cellModels.routedPlain, { ...(timeoutMs ? { timeoutMs } : {}) })).status ===
-    200;
+    (await client.cell(cellModels.routedPlain, timeoutMs ? { timeoutMs } : {})).status === 200;
   /** Sequential calls for a latency sample; each one must succeed. */
   const sample = async (model: string) => {
     const times: number[] = [];
