@@ -1,0 +1,441 @@
+diff --git a/apps/hosted/server/src/implementation/route-acquisition-contract.ts b/apps/hosted/server/src/implementation/route-acquisition-contract.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-acquisition-contract.ts
+@@ -0,0 +1,127 @@
++/**
++ * The tools service's route-acquisition driver and the Basalt Worker's receiver share this wire.
++ * Both sides keep a byte-identical copy (src/route/acquisition-contract.ts in Basalt and
++ * apps/hosted/server/src/implementation/route-acquisition-contract.ts in the carry); a test fails
++ * when they differ. It has no imports, so it runs unchanged in the Worker and the tools service.
++ *
++ * Every request is one POST of `{"envelope": "<signEnvelope(POOL_APP_SIGNING_KEY, prefix, claims)>"}`
++ * to `routeAcquisitionPath`. The envelope expires at most 30 s after `at`. The receiver also opens
++ * envelopes signed with POOL_APP_SIGNING_KEY_PREVIOUS. Names of tailnets, devices and exits appear
++ * only in successful responses; errors carry reason codes only.
++ */
++export const routeAcquisitionPath = "/route/v1/acquisitions";
++export const routeAcquisitionPrefix = "sbra1";
++
++/** `rt_` plus 26 base32 characters, assigned by the driver at start and never reused. */
++export const routeIdPattern = /^rt_[a-z2-7]{26}$/u;
++
++/**
++ * The person a route belongs to: `org/<organization id>/user/<user id>`. Shaped so a level can be
++ * added later (`org/<id>/folder/<id>`). P3's resolveForAccount returns this same string.
++ */
++export const routeOwnerPattern = /^org\/[^/]+\/user\/[^/]+$/u;
++
++export const routeReasons = [
++  "route_off",
++  "route_needs_login",
++  "route_key_expired",
++  "route_not_selected",
++  "route_exit_missing",
++  "route_exit_offline",
++  "route_exit_unreachable",
++  "route_policy_denied",
++  "route_status_unavailable",
++  "route_gateway_unavailable",
++  "route_not_permitted",
++] as const;
++export type RouteReason = (typeof routeReasons)[number];
++export type RouteWhenDown = "stop" | "direct";
++
++/** I2 `Reading`. */
++export interface RouteReading {
++  readonly state: "active" | "down" | "direct_fallback" | "off" | "needs_login";
++  readonly reason: RouteReason | null;
++  readonly exitName: string | null;
++  readonly path: "direct" | "relay" | "unknown";
++  readonly relayRegion: string | null;
++  readonly checkedAt: number;
++  readonly whenDown: RouteWhenDown;
++  readonly tailnet: string | null;
++  /** Milliseconds since the epoch when `state` last changed. */
++  readonly since: number;
++  /** This route's own node name on the tailnet. */
++  readonly deviceName: string | null;
++  /** This route's own node id, the one the Tailscale API knows the device by. */
++  readonly deviceId: string | null;
++  /** Milliseconds since the epoch when the node key expires; null when it does not or is unknown. */
++  readonly keyExpiry: number | null;
++}
++
++interface Signed {
++  readonly at: number;
++  readonly expiresAt: number;
++  readonly routeId: string;
++}
++
++/**
++ * Sign-in steps, sent while a person is connecting. `owner` comes from the tools service's
++ * authenticated caller; the receiver stores it on `start` and refuses any later mismatch.
++ */
++export type RouteSessionClaims = Signed &
++  (
++    | { readonly action: "start"; readonly owner: string; readonly app: string }
++    | { readonly action: "status" | "cancel"; readonly owner: string }
++  );
++
++/**
++ * Steps on a saved account. A background check has no person, so these carry the organization and
++ * the account instead of the owner: the receiver binds `account` the first time it sees one, then
++ * refuses another account or another organization with `route_not_permitted`.
++ */
++export type RouteAccountClaims = Signed & {
++  readonly organization: string;
++  readonly account: string;
++} & (
++    | { readonly action: "check" | "reading" | "exits" | "remove" }
++    | {
++        readonly action: "select";
++        readonly exitId: string | null;
++        readonly whenDown: RouteWhenDown;
++      }
++  );
++
++export type RouteAcquisitionClaims = RouteSessionClaims | RouteAccountClaims;
++
++/** Success bodies, status 200, by action. */
++export interface RouteAcquisitionReplies {
++  /** I2 `create` then `login`. `expiresAt` is when the approval link stops working. */
++  readonly start: { readonly url: string; readonly expiresAt: number };
++  /** `connected` once the node has an identity; the receiver persists its state first. */
++  readonly status:
++    | { readonly state: "waiting" }
++    | { readonly state: "connected"; readonly tailnet: string | null }
++    | { readonly state: "failed"; readonly reason: RouteReason };
++  /** I2 `disconnect`: the device leaves the tailnet and its stored state is deleted. Idempotent. */
++  readonly cancel: Record<string, never>;
++  readonly remove: Record<string, never>;
++  readonly check: { readonly reading: RouteReading };
++  readonly reading: { readonly reading: RouteReading };
++  /** I2 `exits`, plus the route's current selection so a picker shows what is chosen. */
++  readonly exits: {
++    readonly exits: readonly {
++      readonly id: string;
++      readonly name: string;
++      readonly online: boolean;
++      /** Milliseconds since the epoch the exit was last seen; null while online or unknown. */
++      readonly lastSeen: number | null;
++    }[];
++    readonly selected: { readonly exitId: string | null; readonly whenDown: RouteWhenDown };
++  };
++  /** I2 `select`; `exitId: null` switches routing off for this route. */
++  readonly select: { readonly reading: RouteReading };
++}
++
++/** Failure bodies: 400 `bad_request`, 403 `route_not_permitted`, 503 `route_gateway_unavailable`. */
++export interface RouteAcquisitionFailure {
++  readonly error: "bad_request" | "route_not_permitted" | "route_gateway_unavailable";
++}
+diff --git a/apps/hosted/server/src/implementation/route-acquisition.ts b/apps/hosted/server/src/implementation/route-acquisition.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/server/src/implementation/route-acquisition.ts
+@@ -0,0 +1,266 @@
++/**
++ * An app can offer a network route. The Tailscale app's device method is host-acquired: its
++ * sign-in, checks and removal run here and reach the route's gateway in the Basalt Worker, the
++ * same way pool subscriptions reach Home. App code never sees the owner or the route's state.
++ */
++import {
++  accountAcquisitionDriver,
++  identifyProvider,
++  AccountAcquisitionUnavailable,
++  InteractiveConnectionFailed,
++  type AccountAcquisitionAccountContext,
++  type AccountAcquisitionContext,
++  type AccountAcquisitionRegistration,
++} from "@executor-js/sdk/core";
++import { defineProvider, interactive } from "apps";
++import { providerDeclaration } from "apps/host";
++import { ProviderError } from "apps/contracts";
++import { Crypto, Effect, Option, Redacted } from "effect";
++import { signEnvelope } from "./pool-token.ts";
++import {
++  routeAcquisitionPath,
++  routeAcquisitionPrefix,
++  routeIdPattern,
++  type RouteAcquisitionClaims,
++  type RouteAcquisitionReplies,
++  type RouteReading,
++  type RouteWhenDown,
++} from "./route-acquisition-contract.ts";
++
++/**
++ * The Tailscale app declares this same provider; identity ignores names and labels, so only the
++ * method's shape binds the two. Changing it changes the identity and needs explicit adoption.
++ */
++export const tailnetDevice = defineProvider({
++  name: "Tailnet device",
++  auth: { device: interactive({ label: "Tailscale", acquisition: "host" }) },
++});
++export const tailnetMethod = "device";
++const fallbackLabel = "Tailnet device";
++
++type Action = keyof RouteAcquisitionReplies;
++/** The claims of the contract member whose action union contains `A`, without the timestamps. */
++type Claims<A extends Action> = RouteAcquisitionClaims extends infer Member
++  ? Member extends { readonly action: infer Accepted }
++    ? A extends Accepted
++      ? Omit<Member, "action" | "at" | "expiresAt">
++      : never
++    : never
++  : never;
++/** One signed request to the Basalt Worker; the reply body is the contract's, by action. */
++export type RouteWire = <A extends Action>(
++  action: A,
++  claims: Claims<A>,
++  context: { readonly signal: AbortSignal; readonly deadline: number },
++) => Promise<RouteAcquisitionReplies[A]>;
++
++const record = (value: unknown): value is Record<string, unknown> =>
++  typeof value === "object" && value !== null && !Array.isArray(value);
++const readingShape = (value: unknown) =>
++  record(value) && record(value.reading) && typeof value.reading.state === "string";
++/** The minimum each reply must carry before its fields are read; anything else fails closed. */
++const replyShapes: { readonly [A in Action]: (value: unknown) => boolean } = {
++  start: (value) =>
++    record(value) && typeof value.url === "string" && typeof value.expiresAt === "number",
++  status: (value) =>
++    record(value) && ["waiting", "connected", "failed"].includes(String(value.state)),
++  cancel: record,
++  remove: record,
++  check: readingShape,
++  reading: readingShape,
++  select: readingShape,
++  exits: (value) => record(value) && Array.isArray(value.exits) && record(value.selected),
++};
++const failed = (
++  errorClass: "transport" | "home_rejected" | "home_unavailable" | "invalid_response",
++  retryable: boolean,
++) =>
++  new InteractiveConnectionFailed({
++    reason: "step",
++    receipt: { phase: "request", errorClass, retryable },
++  });
++
++/** Closed refusals become typed failures; bodies other than the reason code are never read. */
++export const routeWire =
++  (options: {
++    readonly origin: string;
++    readonly signingKey: Redacted.Redacted<string>;
++    readonly fetch: typeof globalThis.fetch;
++  }): RouteWire =>
++  async (action, claims, context) => {
++    const at = Date.now();
++    const envelope = await signEnvelope(
++      Redacted.value(options.signingKey),
++      routeAcquisitionPrefix,
++      {
++        action,
++        ...claims,
++        at,
++        expiresAt: Math.min(context.deadline, at + 30_000),
++      },
++    );
++    const remaining = Math.max(1, context.deadline - at - 500);
++    const response = await options
++      .fetch(new URL(routeAcquisitionPath, options.origin), {
++        method: "POST",
++        headers: { "content-type": "application/json" },
++        body: JSON.stringify({ envelope }),
++        signal: AbortSignal.any([context.signal, AbortSignal.timeout(remaining)]),
++      })
++      .catch(() => undefined);
++    if (response === undefined) throw failed("transport", true);
++    if (response.ok) {
++      const body: unknown = await response.json().catch(() => undefined);
++      if (!replyShapes[action](body)) throw failed("invalid_response", true);
++      return body as RouteAcquisitionReplies[typeof action];
++    }
++    const error: unknown = await response.json().catch(() => undefined);
++    const code = record(error) ? error.error : undefined;
++    // A refusal or a malformed request does not change by retrying; an unavailable gateway may.
++    if (code === "route_not_permitted") throw failed("home_rejected", false);
++    if (code === "bad_request") throw failed("invalid_response", false);
++    throw failed("home_unavailable", true);
++  };
++
++/** A cold gateway answers start and select within about 35 s; the rest answer locally. */
++export const routeStepTimeoutMs = 45_000;
++
++const base32 = "abcdefghijklmnopqrstuvwxyz234567";
++/** `rt_` plus 26 base32 characters; opaque and never reused. */
++export const newRouteId = () =>
++  `rt_${Array.from(crypto.getRandomValues(new Uint8Array(26)), (byte) => base32[byte & 31]).join("")}`;
++
++/** The owner I2 stores: the person connecting, inside the organization that owns the account. */
++const sessionOwner = (context: AccountAcquisitionContext) => {
++  if (context.actor === undefined || !context.owner.startsWith("organization:"))
++    throw new AccountAcquisitionUnavailable({ reason: "unsupported" });
++  return `org/${context.owner.slice("organization:".length)}/user/${context.actor}`;
++};
++const accountClaims = (context: AccountAcquisitionAccountContext) => {
++  const routeId = Redacted.value(context.reference);
++  if (!routeIdPattern.test(routeId) || !context.owner.startsWith("organization:"))
++    throw new AccountAcquisitionUnavailable({ reason: "binding" });
++  return {
++    routeId,
++    organization: context.owner.slice("organization:".length),
++    account: context.binding.account,
++  };
++};
++/**
++ * Signing in again reuses the saved route, so its session is marked: cancelling that attempt must
++ * not disconnect a device the person still has, only abandon the new approval.
++ */
++const again = "~again";
++const session = (input: { readonly session: string }) => {
++  const reconnect = input.session.endsWith(again);
++  const routeId = reconnect ? input.session.slice(0, -again.length) : input.session;
++  if (!routeIdPattern.test(routeId)) throw new AccountAcquisitionUnavailable({ reason: "binding" });
++  return { routeId, reconnect };
++};
++
++/** Signing in needs a person; a reading that cannot route says so as an account failure. */
++const readingFailure = (reading: RouteReading) =>
++  reading.state === "needs_login"
++    ? new ProviderError({ reason: "unauthorized" })
++    : reading.reason === "route_gateway_unavailable"
++      ? new ProviderError({ reason: "unavailable" })
++      : undefined;
++
++/** The driver behind the Tailscale app's device method. */
++export const routeAcquisition = (wire: RouteWire, app: string) =>
++  accountAcquisitionDriver<AccountAcquisitionAccountContext>({
++    id: "basalt-route",
++    revision: "route-v1",
++    start: async (context, reconnect) => {
++      // Signing in again keeps the route and its device: the gateway asks for a new approval.
++      const routeId = reconnect === undefined ? newRouteId() : accountClaims(reconnect).routeId;
++      const owner = sessionOwner(context);
++      const started = await wire("start", { routeId, owner, app }, context);
++      return {
++        session: reconnect === undefined ? routeId : `${routeId}${again}`,
++        url: started.url,
++        expiresAt: started.expiresAt,
++        message:
++          "Approve this device in Tailscale. Nothing joins your tailnet until you approve it.",
++      };
++    },
++    status: async (context, input) => {
++      const { routeId } = session(input);
++      const status = await wire("status", { routeId, owner: sessionOwner(context) }, context);
++      if (status.state === "waiting") return { state: "waiting" };
++      if (status.state === "failed")
++        return {
++          state: "failed",
++          message:
++            status.reason === "route_not_permitted"
++              ? "This sign-in belongs to someone else. Start again."
++              : "The device was not approved in time. Start again to get a new link.",
++        };
++      return {
++        state: "connected",
++        ref: routeId,
++        accountInfo: { displayName: status.tailnet ?? fallbackLabel },
++      };
++    },
++    cancel: async (context, input) => {
++      const { routeId, reconnect } = session(input);
++      if (reconnect) return;
++      await wire("cancel", { routeId, owner: sessionOwner(context) }, context);
++    },
++    remove: async (context) => {
++      await wire("remove", { ...accountClaims(context) }, context);
++    },
++    check: async (context) => {
++      const { reading } = await wire("check", { ...accountClaims(context) }, context);
++      const failure = readingFailure(reading);
++      if (failure !== undefined) throw failure;
++      return { accountInfo: { displayName: reading.tailnet ?? fallbackLabel } };
++    },
++  });
++
++/** What the tools service asks of one saved route account outside sign-in. */
++export const routeAccountCalls = (wire: RouteWire, context: AccountAcquisitionAccountContext) => {
++  const claims = accountClaims(context);
++  return {
++    exits: () => wire("exits", { ...claims }, context),
++    reading: () => wire("reading", { ...claims }, context),
++    select: (exitId: string | null, whenDown: RouteWhenDown) =>
++      wire("select", { ...claims, exitId, whenDown }, context),
++  };
++};
++
++/**
++ * The registration a host adds when it serves routes. Without the signing key the method stays
++ * declared but unavailable, as pool subscriptions do.
++ */
++export const routeAcquisitionRegistration = (
++  key: Option.Option<Redacted.Redacted<string>>,
++  origin: string,
++  options: { readonly app: string; readonly fetch?: typeof globalThis.fetch },
++) =>
++  Effect.gen(function* () {
++    if (Option.isNone(key)) return [];
++    const crypto = yield* Crypto.Crypto;
++    const definition = yield* providerDeclaration(tailnetDevice);
++    const identified = yield* identifyProvider(definition, crypto);
++    const fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
++    const driver = routeAcquisition(
++      routeWire({ origin, signingKey: key.value, fetch }),
++      options.app,
++    );
++    return [
++      {
++        provider: identified.identity,
++        method: tailnetMethod,
++        capabilities: ["network-route"],
++        capabilityLabels: { "network-route": "Network route" },
++        current: true,
++        // Trusted Basalt code reads the ref, the route id, to reach this account's gateway.
++        exposeHostReference: true,
++        // Joining starts the route's gateway on demand, which can take about 35 s.
++        stepTimeoutMs: routeStepTimeoutMs,
++        driver,
++        fetch,
++      },
++    ] satisfies AccountAcquisitionRegistration[];
++  });
+diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
+--- a/apps/hosted/server/package.json
++++ b/apps/hosted/server/package.json
+@@ -67,6 +67,7 @@
+     "./pool-models": "./src/implementation/pool-models.ts",
+     "./tool-policies": "./src/contracts/tool-policies.ts",
+     "./tool-policy-schema": "./src/implementation/tool-policy-schema.ts",
++    "./route-acquisition": "./src/implementation/route-acquisition.ts",
+     "./pool-removal-intent": "./src/implementation/pool-removal-intent.ts"
+   },
+   "dependencies": {
+diff --git a/apps/hosted/cloud/src/infrastructure/executor.ts b/apps/hosted/cloud/src/infrastructure/executor.ts
+--- a/apps/hosted/cloud/src/infrastructure/executor.ts
++++ b/apps/hosted/cloud/src/infrastructure/executor.ts
+@@ -1,5 +1,6 @@
+ import { bindPoolMembershipReferenceRuntime } from "@executor-js/hosted-server/pool-membership";
+ import { poolModels } from "@executor-js/hosted-server/pool-models";
++import { routeAcquisitionRegistration } from "@executor-js/hosted-server/route-acquisition";
+ import { cloudEgress } from "./egress.ts";
+ export { cloudEgress } from "./egress.ts";
+ /** Cloud composition: Postgres is authoritative; no organization data is stored in a DO. */
+@@ -88,10 +89,15 @@
+   const origin = yield* cloudOrigin.pipe(Effect.orDie);
+   const poolSigningKey = yield* Config.Redacted("POOL_APP_SIGNING_KEY").pipe(Config.option);
+   const poolOrigin = (yield* cloudHosts.pipe(Effect.orDie)).browser;
+-  const acquisition = yield* poolAccountRegistry(poolSigningKey, poolOrigin, imports).pipe(
++  const pooled = yield* poolAccountRegistry(poolSigningKey, poolOrigin, imports).pipe(
+     Effect.provide(BrowserCrypto.layer),
+     Effect.orDie,
+   );
++  // An app can offer a network route: the Tailscale device's sign-in runs on the route gateway.
++  const routes = yield* routeAcquisitionRegistration(poolSigningKey, poolOrigin, {
++    app: "tailscale",
++  }).pipe(Effect.provide(BrowserCrypto.layer), Effect.orDie);
++  const acquisition = { ...pooled, registrations: [...pooled.registrations, ...routes] };
+   const accessLifecycle = poolAccessLifecycle(poolSigningKey, poolOrigin);
+   // New app webhooks register on the canonical API origin (`api.` once it is canonical); every
+   // origin keeps delivering, so existing subscriptions keep the URL they stored.

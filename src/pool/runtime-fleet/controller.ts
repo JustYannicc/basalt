@@ -338,9 +338,11 @@ export class RuntimeFleet {
       (await this.deps.legacyActive()) + rows.reduce((sum, row) => sum + row.active, 0),
     );
     const minimum = this.deps.now() < ((await this.deps.recentDemandUntil?.()) ?? 0) ? 1 : 0;
+    // Rounded up: ready cells take every call and the root only what none can (fleetRouting), so
+    // the cells alone must cover the demand, and a partial share is a cell to ask for.
     return Math.min(
       this.deps.maximum,
-      Math.max(minimum, Math.floor(active / this.deps.targetActive)),
+      Math.max(minimum, Math.ceil(active / this.deps.targetActive)),
     );
   }
   private async start(target: SlotTarget) {
