@@ -241,6 +241,44 @@ const program = Effect.gen(function* () {
           .map((animation) => animation.finished.catch(() => undefined)),
       ),
     );
+  // The outermost elements reaching past the frame's width, or "" when the page fits.
+  const overflowAt = (frame) =>
+    frame.locator("body").evaluate((body) => {
+      const width = document.documentElement.clientWidth;
+      if (document.documentElement.scrollWidth <= width) return "";
+      // An SVG clips its own content, so only the SVG itself can widen the page.
+      const wide = [...body.querySelectorAll("*")].filter(
+        (element) => !element.ownerSVGElement && element.getBoundingClientRect().right > width + 1,
+      );
+      return wide
+        .filter((element) => !wide.includes(element.parentElement))
+        .slice(0, 5)
+        .map(
+          (element) =>
+            `${element.tagName.toLowerCase()} "${(element.textContent ?? "").replace(/\s+/g, " ").slice(0, 60)}" right=${Math.round(element.getBoundingClientRect().right)} class=${String(element.className?.baseVal ?? element.className).slice(0, 80)}`,
+        )
+        .join(" | ");
+    });
+  // System fallback fonts differ by platform; a wider face must not widen the page either.
+  const fallbackOverflowAt = async (frame) => {
+    const body = frame.locator("body");
+    const font = await body.evaluate((element) => {
+      const previous = element.style.getPropertyValue("--font-sans");
+      element.style.setProperty("--font-sans", "Verdana, sans-serif");
+      return previous;
+    });
+    try {
+      await settled(frame);
+      return await overflowAt(frame);
+    } finally {
+      await body.evaluate((element, previous) => {
+        if (previous) element.style.setProperty("--font-sans", previous);
+        else element.style.removeProperty("--font-sans");
+      }, font);
+    }
+  };
+  // A failed fit names what reaches past the frame, so a red run says why.
+  const fits = (name, wide) => checked(wide === "" ? name : `${name}: ${wide}`, wide, "");
   const shoot = (name, frame, anchor) =>
     Effect.gen(function* () {
       for (const scheme of ["light", "dark"])
@@ -253,25 +291,15 @@ const program = Effect.gen(function* () {
           yield* page(() => settled(frame));
           // Phone width has a side gutter and no horizontal page scroll. Content an SVG clips
           // doesn't scroll the page, so the page's own scroll width decides.
-          const scroll = yield* page(() =>
-            frame.locator("body").evaluate(() => {
-              const limit = document.documentElement.clientWidth;
-              return {
-                overflow: document.documentElement.scrollWidth - limit,
-                wider: Array.from(document.body.querySelectorAll("*"))
-                  .filter((element) => element.getBoundingClientRect().right > limit + 1)
-                  .slice(0, 5)
-                  .map((element) => element.tagName.toLowerCase()),
-              };
-            }),
-          );
           if (width === 390 && phase === "after") {
-            diagnostics[`${name}-${scheme}-wider`] = scroll.wider;
-            checked(
-              `${name} has no horizontal scroll at 390 in ${scheme}`,
-              scroll.overflow <= 0,
-              true,
-            );
+            const wide = yield* page(() => overflowAt(frame));
+            diagnostics[`${name}-${scheme}-wider`] = wide;
+            fits(`${name} has no horizontal scroll at 390 in ${scheme}`, wide);
+            if (frame === screen && scheme === "dark")
+              fits(
+                `${name} has no horizontal scroll at 390 with a fallback font`,
+                yield* page(() => fallbackOverflowAt(frame)),
+              );
           }
           yield* page(() =>
             anchor === undefined
@@ -623,7 +651,7 @@ const program = Effect.gen(function* () {
     Effect.gen(function* () {
       const summaries = calls("summary").length;
       const pairs = capacityAsks.length;
-      yield* page(() => screen.getByRole("tab", { name: "Since May", exact: true }).click());
+      yield* page(() => screen.getByRole("tab", { name: "Since September", exact: true }).click());
       yield* summaryCount(summaries + 1);
       // Capacity is read beside the summary; wait for it rather than for a fixed time.
       yield* until(
@@ -632,16 +660,14 @@ const program = Effect.gen(function* () {
         "the since-start range did not read capacity once",
       );
       const asked = input(-1);
+      // Zurich midnight of 3 September, still summer time.
+      const firstDay = retainedFirstAt.slice(0, 10);
       checked(
         "the since-start range starts at the first retained Zurich day",
         asked.from,
-        "2026-05-02T22:00:00.000Z",
+        new Date(`${firstDay}T00:00:00+02:00`).toISOString(),
       );
-      checked(
-        "it is the retained start, not the training coverage",
-        retainedFirstAt.slice(0, 10),
-        "2026-05-03",
-      );
+      checked("it is the retained start, not the training coverage", firstDay.slice(5), "09-03");
       const pair = capacityAsks.at(-1);
       checked("capacity pairs with the same end", pair.to, Date.parse(asked.to));
       checked(
@@ -1022,6 +1048,23 @@ const program = Effect.gen(function* () {
       yield* showing(5, "Page 1");
       checks.push("applying the same dates starts at the first page too");
       yield* shoot("history-reloaded", historyScreen);
+    }),
+  );
+  yield* section(
+    "a fresh phone-width load fits, in both fonts",
+    Effect.gen(function* () {
+      // The widest header a pool can show: "Since Sep" in Range on a phone, "Model" in By.
+      yield* page(() => owner.setViewportSize({ width: 390, height: 844 }));
+      yield* page(() => owner.goto(`${app}?view=app`).then(() => heading.waitFor()));
+      yield* page(() => screen.getByRole("tab", { name: "Since Sep", exact: true }).waitFor());
+      yield* page(() => summaryUpdating.waitFor({ state: "hidden" }));
+      yield* page(() => settled(screen));
+      fits("a fresh 390 load has no horizontal scroll", yield* page(() => overflowAt(screen)));
+      fits(
+        "a fresh 390 load has no horizontal scroll with a fallback font",
+        yield* page(() => fallbackOverflowAt(screen)),
+      );
+      yield* page(() => owner.setViewportSize({ width: 1280, height: 900 }));
     }),
   );
   yield* section(

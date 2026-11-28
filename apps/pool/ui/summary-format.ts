@@ -63,8 +63,8 @@ const dayMonth = new Intl.DateTimeFormat("en-GB", {
 });
 /** "5 May": a day-first short date for spans inside one line. */
 export const formatDayMonth = (day: string) => dayMonth.format(noon(day));
-export const formatMonth = (day: string) =>
-  new Intl.DateTimeFormat("en", { month: "long", timeZone: "UTC" }).format(noon(day));
+export const formatMonth = (day: string, month: "long" | "short" = "long") =>
+  new Intl.DateTimeFormat("en", { month, timeZone: "UTC" }).format(noon(day));
 
 export const plural = (n: number, one: string, many: string) =>
   `${formatCount(n)} ${n === 1 ? one : many}`;
