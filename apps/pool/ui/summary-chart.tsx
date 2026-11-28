@@ -143,7 +143,9 @@ export function SummaryChart({
             <svg
               role="img"
               aria-label={`${label}, ${days.length} days${ahead.length ? `, then a ${ahead.length}-day forecast${band ? " with its 80% range" : ""}` : ""}`}
-              width={width}
+              // The frame's width, never a pixel width: after a shrink a stale one overflows the
+              // frame, and scrolls the page sideways, until the observer reports the new width.
+              width="100%"
               height={H}
               className="block text-muted-foreground"
             >
