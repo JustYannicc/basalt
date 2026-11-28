@@ -1,4 +1,5 @@
 import { Button, Tabs, TabsList, TabsTrigger } from "apps/ui";
+import type { ReactNode } from "react";
 import type { PoolView, Provider } from "../contract.ts";
 import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import type { PoolApi } from "./api.ts";
@@ -14,13 +15,14 @@ import {
   formatDay,
   formatDayMonth,
   formatDelta,
-  formatMetric,
   formatMonth,
   formatShare,
+  formatShort,
   metricLabel,
   plural,
 } from "./summary-format.ts";
 import {
+  busiestWeekday,
   cacheShare,
   calendarDays,
   dayTotal,
@@ -320,37 +322,100 @@ function Spark({ values }: { values: readonly (number | null)[] }) {
 }
 
 function Kpi(props: {
+  /** The tile's accessible name; the visible label can be shorter. */
+  name: string;
   label: string;
+  period: string;
   value: string;
-  change: number | null;
-  note?: string | undefined;
-  spark: readonly (number | null)[];
+  line: ReactNode;
+  /** A sparkline, or the share a thin bar shows instead. */
+  spark?: readonly (number | null)[];
+  bar?: number;
 }) {
-  const change = formatDelta(props.change);
   return (
     <section
-      aria-label={props.label}
-      className="grid min-w-0 content-start gap-1 rounded-lg border px-4 pt-3 pb-2"
+      aria-label={props.name}
+      className="grid min-w-0 content-start gap-0.5 rounded-lg border px-3.5 pt-3 pb-2.5"
     >
-      <span className="text-xs text-muted-foreground">{props.label}</span>
-      <span className="truncate text-2xl font-semibold tracking-[-0.02em] tabular-nums">
+      <span className="flex justify-between gap-2 text-xs text-muted-foreground">
+        <span>{props.label}</span>
+        <span>{props.period}</span>
+      </span>
+      <span className="truncate text-[22px] font-semibold tracking-[-0.02em] tabular-nums max-[720px]:text-[19px]">
         {props.value}
       </span>
-      <span
-        className="truncate text-xs text-muted-foreground"
-        title={props.note ? `${change ?? ""} ${props.note}`.trim() : undefined}
-      >
-        {change === null ? "no earlier range to compare" : `${change} vs previous`}
-        {props.note ? ` · ${props.note}` : ""}
-      </span>
-      <span className="text-muted-foreground/70">
-        <Spark values={props.spark} />
-      </span>
+      <span className="text-xs text-muted-foreground text-pretty">{props.line}</span>
+      {props.bar === undefined ? (
+        <span className="mt-1.5 text-muted-foreground/70">
+          <Spark values={props.spark ?? []} />
+        </span>
+      ) : (
+        <span
+          aria-hidden="true"
+          className="mt-3.5 block h-1.5 overflow-hidden rounded-full bg-muted"
+        >
+          <span
+            className="block h-full bg-foreground/80"
+            style={{ width: `${Math.round(props.bar * 100)}%` }}
+          />
+        </span>
+      )}
     </section>
   );
 }
 
-function Kpis({ summary, metric }: { summary: PoolUsageSummaryResult; metric: Metric }) {
+/** "+547% vs the 90 days before", coloured like the approved mock: up in amber, down in green. */
+function Change({
+  current,
+  value,
+  days,
+  note,
+}: {
+  /** This range's total; when it is unknown the line says so instead of blaming the days before. */
+  current: number | null;
+  value: number | null;
+  days: number;
+  note?: string;
+}) {
+  const change = formatDelta(value);
+  return (
+    <>
+      {change !== null
+        ? null
+        : current === null
+          ? "no total to compare"
+          : `nothing in the ${days} days before to compare`}
+      {change === null ? null : (
+        <>
+          <span
+            className={
+              value! > 0.005
+                ? "text-warning"
+                : value! < -0.005
+                  ? "text-emerald-600 dark:text-emerald-400"
+                  : ""
+            }
+          >
+            {change}
+          </span>{" "}
+          vs the {days} days before
+        </>
+      )}
+      {note ? ` · ${note}` : ""}
+    </>
+  );
+}
+
+function Kpis({
+  summary,
+  metric,
+  period,
+}: {
+  summary: PoolUsageSummaryResult;
+  metric: Metric;
+  /** "last 90 days", or "since 5 May" for the since-start range, as By lab names it. */
+  period: string;
+}) {
   // The selected calendar, not just the days that had usage, so a quiet week averages honestly.
   const calendar = {
     from: summary.from,
@@ -366,43 +431,74 @@ function Kpis({ summary, metric }: { summary: PoolUsageSummaryResult; metric: Me
   const dayCount = Math.max(1, calendarDays(summary.from, summary.to).length);
   const chosen = total(summary.daily, metric);
   const selected = chosen.value;
+  // The line names requests, so the busiest day is by requests, over whole days only.
+  const busiest = busiestWeekday(
+    stack(summary.daily, "provider", "requests", calendar).days.filter((day) => !day.partial),
+  );
+  const atLeast = (part: { missing: number; value: number | null }) =>
+    part.missing > 0 && part.value !== null ? "≥ " : "";
   return (
-    <div className="mb-6 grid grid-cols-4 gap-3 max-[720px]:grid-cols-2">
+    <div className="mb-2.5 grid grid-cols-4 gap-2.5 max-[720px]:grid-cols-2">
       <Kpi
+        name="Est. cost"
         label="Est. cost"
-        value={`${cost.missing > 0 && cost.value !== null ? "≥ " : ""}${formatMetric("cost", cost.value)}`}
-        change={delta(cost.value, before("cost"))}
-        note={cost.missing > 0 ? `${formatCount(cost.missing)} unpriced` : undefined}
+        period={period}
+        value={`${atLeast(cost)}${formatShort("cost", cost.value)}`}
+        line={
+          <Change
+            current={cost.value}
+            value={delta(cost.value, before("cost"))}
+            days={dayCount}
+            note={cost.missing > 0 ? `${formatCount(cost.missing)} unpriced` : undefined}
+          />
+        }
         spark={days("cost")}
       />
       <Kpi
+        name="Requests"
         label="Requests"
-        value={formatMetric("requests", requests.value)}
-        change={delta(requests.value, before("requests"))}
+        period={period}
+        value={formatShort("requests", requests.value)}
+        line={
+          <Change
+            current={requests.value}
+            value={delta(requests.value, before("requests"))}
+            days={dayCount}
+          />
+        }
         spark={days("requests")}
       />
       <Kpi
+        name="Tokens"
         label="Tokens"
-        value={`${tokens.missing > 0 && tokens.value !== null ? "≥ " : ""}${formatMetric("tokens", tokens.value)}`}
-        change={delta(tokens.value, before("tokens"))}
-        note={
-          [
-            tokens.missing > 0
-              ? `known for all but ${plural(tokens.missing, "request", "requests")}`
-              : null,
-            share.share === null
-              ? null
-              : `${formatShare(share.share)} cache${share.partial ? " of fully counted days" : ""}`,
-          ]
-            .filter(Boolean)
-            .join(" · ") || undefined
-        }
-        spark={days("tokens")}
+        period={period}
+        value={`${atLeast(tokens)}${formatShort("tokens", tokens.value)}`}
+        line={[
+          share.share === null
+            ? null
+            : `${formatShare(share.share)} cache reads${share.partial ? " of fully counted days" : ""}`,
+          share.share === null ? null : `${formatShort("tokens", share.fresh)} fresh in + out`,
+          tokens.missing > 0
+            ? `known for all but ${plural(tokens.missing, "request", "requests")}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+        {...(share.share === null ? { spark: days("tokens") } : { bar: share.share })}
       />
       <Kpi
-        label={`${metricLabel[metric]} per day`}
-        value={`${chosen.missing > 0 && selected !== null ? "≥ " : ""}${formatMetric(metric, selected === null ? null : selected / dayCount)}`}
-        change={delta(selected, before(metric))}
+        name={`${metricLabel[metric]} per day`}
+        label="Per day"
+        period="average"
+        value={`${atLeast(chosen)}${formatShort(metric, selected === null ? null : selected / dayCount)}`}
+        line={[
+          requests.value === null
+            ? null
+            : `${formatShort("requests", requests.value / dayCount)} requests`,
+          busiest === null ? null : `busiest ${busiest}`,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
         spark={days(metric)}
       />
     </div>
@@ -461,7 +557,15 @@ export function SummaryOverview({
       ) : (
         <div data-summary-as-of={summary.value.asOf ?? ""}>
           <Legend summary={summary.value} />
-          <Kpis summary={summary.value} metric={controls.metric} />
+          <Kpis
+            summary={summary.value}
+            metric={controls.metric}
+            period={
+              controls.range.kind === "since"
+                ? `since ${formatDayMonth(summary.value.from)}`
+                : `last ${calendarDays(summary.value.from, summary.value.to).length} days`
+            }
+          />
           <SummaryChart summary={summary.value} by={shownBy} metric={controls.metric} name={name} />
           <SummaryBreakdown
             api={api}

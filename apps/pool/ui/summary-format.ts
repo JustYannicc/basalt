@@ -21,6 +21,23 @@ export function formatMetric(metric: Metric, value: number | null): string {
 }
 
 export const formatCount = (value: number) => whole.format(value);
+
+const short = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 });
+/**
+ * The approved mock's short figures for tiles and axes: "$70.0k", "$778", "1.65M", "282B".
+ * Unknown reads as a dash, like `formatMetric`.
+ */
+export function formatShort(metric: Metric, value: number | null): string {
+  if (value === null) return "—";
+  const amount = Math.max(0, value);
+  // The mock writes thousands in lower case: "911k", "18k".
+  if (metric !== "cost") return short.format(amount).replace("K", "k");
+  if (amount >= 1e6) return `$${(amount / 1e6).toFixed(1)}M`;
+  if (amount >= 1e3) return `$${(amount / 1e3).toFixed(1)}k`;
+  if (amount >= 100) return `$${Math.round(amount)}`;
+  if (amount === 0) return "$0";
+  return amount >= 1 ? `$${amount.toFixed(2)}` : cost(amount);
+}
 export const formatShare = (value: number) => percent.format(value);
 
 /** "+12%", "−4%", or "no change"; null when there is nothing to compare with. */

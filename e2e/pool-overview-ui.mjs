@@ -557,12 +557,14 @@ const program = Effect.gen(function* () {
               : 0),
           0,
         );
-      const perDay = new Intl.NumberFormat("en", {
-        style: "currency",
-        currency: "USD",
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      }).format(spent / 30);
+      // The tile's short figure, as the approved mock writes it: "$778", "$12.40", "$1.2k".
+      const average = spent / 30;
+      const perDay =
+        average >= 1e3
+          ? `$${(average / 1e3).toFixed(1)}k`
+          : average >= 100
+            ? `$${Math.round(average)}`
+            : `$${average.toFixed(2)}`;
       checked(
         "a sparse 30-day range averages over all 30 calendar days",
         (yield* page(() =>

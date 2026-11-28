@@ -166,8 +166,12 @@ test("cache share leaves out partly counted days and says so", () => {
       tokens: { ...whole.details!.tokens, total: { sum: "50", known: 5, missing: 5 } },
     },
   };
-  assert.deepEqual(cacheShare([group("codex", [whole])]), { share: 1, partial: false });
-  assert.deepEqual(cacheShare([group("codex", [whole, partly])]), { share: 1, partial: true });
+  assert.deepEqual(cacheShare([group("codex", [whole])]), { share: 1, fresh: 0, partial: false });
+  assert.deepEqual(cacheShare([group("codex", [whole, partly])]), {
+    share: 1,
+    fresh: 0,
+    partial: true,
+  });
 });
 
 test("an unknown day splits a sparkline instead of reading as zero", () => {
