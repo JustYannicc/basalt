@@ -343,7 +343,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policy-store.ts b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policy-store.ts
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,175 @@
 +import { Effect, Schema } from "effect";
 +import { SqlClient } from "effect/sql";
 +import { StorageError } from "@executor-js/sdk/core";
@@ -383,7 +383,32 @@ new file mode 100644
 +    singleton boolean primary key default true check (singleton), revision bigint not null
 +  )`;
 +  yield* sql`insert into hosted_route_policy_revision (singleton, revision) values (true, 0) on conflict do nothing`;
++  // One counter per route account, bumped by every switch-off, so a switch-on that selected its
++  // exit before a switch-off ran can tell and write no default through a route with no exit.
++  yield* sql`create table if not exists hosted_route_switches (
++    account text primary key, organization_id text not null references organization(id) on delete cascade,
++    sequence bigint not null
++  )`;
 +});
++
++/** How many times the route has been switched off; 0 for one never switched off. */
++export const routeSwitchSequence = (sql: SqlClient.SqlClient, account: string) =>
++  sql`select sequence::text as sequence from hosted_route_switches where account = ${account}`.pipe(
++    Effect.flatMap(
++      Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ sequence: Schema.String }))),
++    ),
++    Effect.map((rows) => Number(rows[0]?.sequence ?? "0")),
++    Effect.mapError(() => new StorageError()),
++  );
++
++/** Records a switch-off inside the caller's transaction. */
++export const bumpRouteSwitch = (sql: SqlClient.SqlClient, owner: RouteOwner, account: string) =>
++  sql`insert into hosted_route_switches (account, organization_id, sequence)
++    values (${account}, ${owner.organization}, 1)
++    on conflict (account) do update set sequence = hosted_route_switches.sequence + 1`.pipe(
++    Effect.asVoid,
++    Effect.mapError(() => new StorageError()),
++  );
 +
 +/** Serializes one owner's rule writes inside the caller's transaction. */
 +export const lockRouteOwner = (sql: SqlClient.SqlClient, owner: RouteOwner) =>
@@ -498,7 +523,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policy-commands.ts b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policy-commands.ts
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,396 @@
 +import { Clock, Effect, Schema } from "effect";
 +import type { SqlClient } from "effect/sql";
 +import { AppId, StorageError } from "@executor-js/sdk/core";
@@ -518,12 +543,14 @@ new file mode 100644
 +import type { OrganizationForbidden } from "../contracts/organization.ts";
 +import { resolveRoute, type RouteQuery } from "./route-policy-evaluation.ts";
 +import {
++  bumpRouteSwitch,
 +  readRoutePolicies,
 +  readRoutePoliciesThrough,
 +  readRoutePolicy,
 +  lockRouteOwner,
 +  routePolicyHistory,
 +  routePolicyRevision,
++  routeSwitchSequence,
 +  writeRoutePolicy,
 +  type RouteOwner,
 +} from "./route-policy-store.ts";
@@ -678,10 +705,15 @@ new file mode 100644
 +        origin: "default",
 +      };
 +      yield* check(values);
++      const switched = yield* routeSwitchSequence(sql, route.account);
 +      yield* routes.select(settings);
 +      return yield* transaction(
 +        Effect.gen(function* () {
 +          yield* routeExists(route);
++          // A switch-off that ran after this selection has left the route with no exit; a default
++          // written now would send everything to a route that refuses it.
++          if ((yield* routeSwitchSequence(sql, route.account)) !== switched)
++            return yield* new RoutePolicyConflict();
 +          const old = yield* defaultRow(true);
 +          if (old !== undefined && !old.revoked && sameRoute(old.route, route)) return old;
 +          return yield* store(old, values, "switched_on");
@@ -701,6 +733,7 @@ new file mode 100644
 +      yield* routes.select({ account: route.account, exitId: null, whenDown: "stop" });
 +      const revoked = yield* transaction(
 +        Effect.gen(function* () {
++          yield* bumpRouteSwitch(sql, owner, route.account);
 +          const old = yield* defaultRow(true);
 +          if (old === undefined || old.revoked || !sameRoute(old.route, route)) return null;
 +          return yield* store(old, old, "switched_off", true);
