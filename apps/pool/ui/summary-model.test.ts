@@ -275,3 +275,18 @@ test("hourly values name unrecorded tokens instead of a zero", () => {
     ],
   );
 });
+
+test("a failing hour stops reading as now once its read is a few minutes old", () => {
+  const read = {
+    from: "2026-11-26T09:00:00.000Z",
+    to: "2026-11-26T10:00:00.000Z",
+    status: "available" as const,
+    requests: 20,
+    failed: 4,
+    failures: [{ status: 503, count: 4 }],
+  };
+  const at = Date.parse(read.to);
+  assert.equal(incident(read, at + 60_000).state, "failing");
+  assert.equal(incident(read, at + 5 * 60_000).state, "failing");
+  assert.equal(incident(read, at + 5 * 60_000 + 1).state, "unknown");
+});

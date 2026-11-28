@@ -1,26 +1,18 @@
-import { useState } from "react";
-import { AccountLimitsDialog, ModelLimits, modelLimitAccounts } from "./account-limits-view.tsx";
 import { Button, Tabs, TabsList, TabsTrigger } from "apps/ui";
-import { Button as InlineButton } from "./controls.tsx";
 import type { PoolView, Provider } from "../contract.ts";
 import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import type { PoolApi } from "./api.ts";
+import { EnoughAccounts } from "./enough-accounts-view.tsx";
 import { labIdentity } from "./lab-name.ts";
 import { summaryLabName } from "./summary-names.ts";
-import { CapacitySection } from "./capacity-view.tsx";
-import { capacityInputs } from "./account-view.ts";
-import { accountWindows } from "./account-limits.ts";
-import { overviewAccounts } from "./overview-accounts.ts";
-import { bankedResetLine } from "./overview-attention.ts";
-import { currentCapacity } from "./overview-snapshot.ts";
 import { SummaryBreakdown } from "./summary-breakdown.tsx";
 import { SummaryChart } from "./summary-chart.tsx";
 import type { SummaryState } from "./summary-data.ts";
 import { SummaryForecasts } from "./summary-forecast.tsx";
-import { SummaryReliability } from "./summary-reliability.tsx";
 import {
   formatCount,
   formatDay,
+  formatDayMonth,
   formatDelta,
   formatMetric,
   formatMonth,
@@ -36,7 +28,6 @@ import {
   incident,
   knownRuns,
   maxRangeDays,
-  pricing,
   rangeKey,
   sinceOption,
   stack,
@@ -145,44 +136,46 @@ function Header({
       ? `${choice.days} days`
       : sinceLabel(summaryRange(choice, now), choice.first);
   return (
-    <section className="grid min-w-0 gap-4 pt-8 pb-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h1 className="text-2xl font-semibold tracking-[-0.025em]">How much are we using?</h1>
-        {updating && (
-          <span role="status" className="text-xs text-muted-foreground">
-            Updating…
-          </span>
-        )}
-      </div>
-      <div className="flex min-w-0 flex-wrap gap-x-5 gap-y-2">
-        <Choice
-          label="Range"
-          value={rangeKey(controls.range)}
-          onChange={(key) => {
-            const next = ranges.find((choice) => rangeKey(choice) === key);
-            if (next) controls.onRange(next);
-          }}
-          options={ranges.map((choice) => ({ id: rangeKey(choice), label: label(choice) }))}
-        />
-        <Choice
-          label="Show"
-          value={controls.metric}
-          onChange={controls.onMetric}
-          options={[
-            { id: "cost", label: "Est. cost" },
-            { id: "tokens", label: "Tokens" },
-            { id: "requests", label: "Requests" },
-          ]}
-        />
-        <Choice
-          label="By"
-          value={controls.by}
-          onChange={controls.onBy}
-          options={[
-            { id: "provider", label: "Lab" },
-            { id: "model", label: "Model" },
-          ]}
-        />
+    <section className="grid min-w-0 gap-2 pt-6 pb-3">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+        <div className="flex items-baseline gap-3">
+          <h1 className="text-lg font-semibold tracking-[-0.02em]">How much are we using?</h1>
+          {updating && (
+            <span role="status" className="text-xs text-muted-foreground">
+              Updating…
+            </span>
+          )}
+        </div>
+        <div className="ml-auto flex min-w-0 flex-wrap gap-x-4 gap-y-2 max-[720px]:ml-0 max-[720px]:w-full">
+          <Choice
+            label="Range"
+            value={rangeKey(controls.range)}
+            onChange={(key) => {
+              const next = ranges.find((choice) => rangeKey(choice) === key);
+              if (next) controls.onRange(next);
+            }}
+            options={ranges.map((choice) => ({ id: rangeKey(choice), label: label(choice) }))}
+          />
+          <Choice
+            label="Show"
+            value={controls.metric}
+            onChange={controls.onMetric}
+            options={[
+              { id: "cost", label: "Est. cost" },
+              { id: "tokens", label: "Tokens" },
+              { id: "requests", label: "Requests" },
+            ]}
+          />
+          <Choice
+            label="By"
+            value={controls.by}
+            onChange={controls.onBy}
+            options={[
+              { id: "provider", label: "Lab" },
+              { id: "model", label: "Model" },
+            ]}
+          />
+        </div>
       </div>
       {controls.range.kind === "since" && bounds && (
         <p className="text-xs text-muted-foreground text-pretty">
@@ -198,89 +191,103 @@ function Header({
 /** Only failures happening now earn an alert; a quiet hour says nothing at all. */
 function Incident({
   summary,
+  clock,
   onHistory,
 }: {
   summary: PoolUsageSummaryResult;
+  /** The page's clock tick; an incident read older than a few minutes is not "right now". */
+  clock: number;
   onHistory: (search: Record<string, string>) => void;
 }) {
-  const now = incident(summary.incidents);
+  const now = incident(summary.incidents, clock);
   if (now.state !== "failing") return null;
-  const top = now.failures
-    .slice(0, 3)
-    .map((failure) => `${formatCount(failure.count)} × ${failure.status ?? "no status"}`)
-    .join(", ");
   return (
     <div
       role="alert"
-      className="mb-5 flex flex-wrap items-baseline gap-x-2 rounded-md border border-destructive/40 px-4 py-3 text-sm"
+      className="mt-3 flex gap-3 rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 text-sm"
     >
-      <span className="font-medium text-destructive">
-        {formatCount(now.failed)} of {plural(now.requests, "request", "requests")} failed in the
-        last hour
+      <span aria-hidden="true" className="text-warning">
+        ⚠
       </span>
-      <span className="text-muted-foreground">
-        {top}
-        {now.partial ? " · some of the hour couldn't be read" : ""}
-      </span>
-      <Button
-        size="sm"
-        variant="link"
-        className="ml-auto"
-        onClick={() =>
-          onHistory({
-            status: "failed",
-            from: summary.incidents.from.slice(0, 10),
-            to: summary.incidents.to.slice(0, 10),
-          })
-        }
-      >
-        See failed requests
-      </Button>
+      <div className="grid gap-0.5">
+        <span className="font-semibold">Requests are failing right now</span>
+        <span className="text-xs text-muted-foreground text-pretty">
+          {formatCount(now.failed)} of {plural(now.requests, "request", "requests")} in the last
+          hour failed{now.partial ? "; part of the hour couldn't be read" : ""}.{" "}
+          <Button
+            size="xs"
+            variant="link"
+            className="h-auto p-0 text-xs"
+            onClick={() =>
+              onHistory({
+                status: "failed",
+                from: summary.incidents.from.slice(0, 10),
+                to: summary.incidents.to.slice(0, 10),
+              })
+            }
+          >
+            See them in History
+          </Button>
+        </span>
+      </div>
     </div>
   );
 }
 
-function Coverage({ summary }: { summary: PoolUsageSummaryResult }) {
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 });
+
+/**
+ * The mock's legend line: where the counted requests come from, and what cost means. An import's
+ * request count shows only when its completion certificate states one.
+ */
+export function Legend({ summary }: { summary: PoolUsageSummaryResult }) {
   const sources = summary.coverage.sources;
-  const live = sources.filter((source) => source.kind !== "import");
-  const imported = sources.filter((source) => source.kind === "import");
-  const liveFrom = live
+  const liveFrom = sources
+    .filter((source) => source.kind !== "import")
     .map((source) => source.firstAt)
     .filter((at): at is string => at !== null)
     .sort()[0];
-  const money = pricing(summary.daily);
-  const history = summary.historyCoverage;
-  const gaps = history.gapDays.length;
-  const pills = [
-    live.length > 0 && (liveFrom ? `Live since ${formatDay(liveFrom)}` : "Live, no requests yet"),
-    // A completion certificate covers only its frozen interval; an import without one is unproven.
-    ...imported.map((source) =>
-      source.completion
-        ? `Import complete ${formatDay(source.completion.frozenFrom)} to ${formatDay(source.completion.frozenTo)}`
-        : source.firstAt
-          ? `Imported from ${formatDay(source.firstAt)}, completeness not certified`
-          : "Import has no records yet",
-    ),
-    gaps > 0 &&
-      `Capture unproven on ${plural(gaps, "day", "days")} of ${formatCount(gaps + history.knownDays.length)}, ${formatDay(history.from)} to ${formatDay(history.to)}`,
-  ].filter((pill): pill is string => typeof pill === "string");
+  // Days whose capture the producer couldn't prove; their totals may be missing requests.
+  const gaps = summary.historyCoverage.gapDays.length;
+  const imports = sources.filter(
+    (source) => source.kind === "import" && source.firstAt !== null && source.lastAt !== null,
+  );
   return (
-    <div className="mb-6 grid gap-2 text-xs text-muted-foreground">
-      <ul aria-label="Coverage" className="flex flex-wrap gap-1.5">
-        {pills.map((pill) => (
-          <li key={pill} className="rounded-full border px-2 py-0.5">
-            {pill}
-          </li>
-        ))}
-      </ul>
-      <p className="max-w-[44rem] text-pretty">
-        Counts every request through this pool. Cost is what the same tokens would cost at current
-        official API prices
-        {money.unpriced + money.countsOnly > 0
-          ? `; ${plural(money.unpriced + money.countsOnly, "request has", "requests have")} no price and count only as requests`
-          : ""}
-        .{summary.partial ? " Part of this range couldn't be read; totals cover what was." : ""}
-      </p>
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pb-4 text-xs text-muted-foreground">
+      {imports.map((source) => {
+        // A completion certificate counts the rows of its own frozen span, so it names that span.
+        const proof = source.completion;
+        const rows = Number(proof?.verifiedRows);
+        return (
+          <span key={source.source} className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className="size-2.5 rounded-[2px] bg-foreground/40" />
+            Imported from CLIProxyAPI · {formatDayMonth(
+              proof?.frozenFrom ?? source.firstAt!,
+            )} –{" "}
+            {formatDayMonth(proof?.frozenTo ?? source.lastAt!)}
+            {proof === undefined
+              ? ", not verified complete"
+              : Number.isFinite(rows) && rows > 0
+                ? `, ${compact.format(rows)} requests`
+                : ""}
+          </span>
+        );
+      })}
+      {liveFrom !== undefined && (
+        <span className="inline-flex items-center gap-1.5">
+          <span aria-hidden="true" className="size-2.5 rounded-[2px] bg-foreground/85" />
+          Live pool from {formatDayMonth(liveFrom)}
+        </span>
+      )}
+      <span>Counts every request, whichever account served it.</span>
+      {gaps > 0 && (
+        <span>{plural(gaps, "day", "days")} in this range may be missing requests.</span>
+      )}
+      <span>
+        Cost = what this would cost on the labs' API, at models.dev prices. Your subscriptions cost
+        less.
+      </span>
+      {summary.partial && <span>Part of this range couldn't be read; totals cover what was.</span>}
     </div>
   );
 }
@@ -427,27 +434,11 @@ export function SummaryOverview({
   /** Opens the host's History page with these filters. */
   onHistory: (search: Record<string, string>) => void;
 }) {
-  const [details, setDetails] = useState<{ title: string; ids: readonly string[] }>();
-  const detailAccounts = overviewAccounts(view).filter((account) =>
-    details?.ids.includes(account.id),
-  );
-  const modelDetails = new Set(
-    modelLimitAccounts(overviewAccounts(view)).map(({ account }) => account.id),
-  );
   const summary = state?.summary;
   const name = (provider: string | null) => summaryLabName(providers, provider);
-  // Banked resets are counted per lab and kind, never as one pooled number. Spending stays in Accounts.
-  const resets = view
-    ? [...new Set(overviewAccounts(view).map((account) => account.provider))].flatMap((lab) => {
-        const line = bankedResetLine(
-          { ...view, accounts: view.accounts.filter((account) => account.provider === lab) },
-          now,
-        );
-        return line ? [{ lab, ...line }] : [];
-      })
-    : [];
   return (
     <>
+      {summary?.ok && <Incident summary={summary.value} clock={now} onHistory={onHistory} />}
       <Header
         controls={controls}
         updating={updating}
@@ -469,9 +460,7 @@ export function SummaryOverview({
         </div>
       ) : (
         <div data-summary-as-of={summary.value.asOf ?? ""}>
-          <Incident summary={summary.value} onHistory={onHistory} />
-          <SummaryReliability summary={summary.value} />
-          <Coverage summary={summary.value} />
+          <Legend summary={summary.value} />
           <Kpis summary={summary.value} metric={controls.metric} />
           <SummaryChart summary={summary.value} by={shownBy} metric={controls.metric} name={name} />
           <SummaryBreakdown
@@ -491,60 +480,14 @@ export function SummaryOverview({
           />
         </div>
       )}
-      <CapacitySection
-        result={view === undefined ? undefined : currentCapacity(state?.capacity, view)}
-        empty={view !== undefined && overviewAccounts(view).length === 0}
-        providers={providers}
-        accounts={capacityInputs(overviewAccounts(view)).map(accountWindows)}
-        days={state?.bounds?.days ?? (controls.range.kind === "days" ? controls.range.days : 7)}
-        coherent={view !== undefined && state?.coherent === true}
-        onRetry={onRetry}
-      />
-      <ModelLimits
-        accounts={overviewAccounts(view)}
-        providers={providers}
+      <EnoughAccounts
+        api={api}
+        view={view}
+        capacity={state?.capacity}
+        summary={summary?.ok ? summary.value : undefined}
+        failed={summary?.ok === false}
         now={now}
-        onOpen={(account) => setDetails({ title: "Account limits", ids: [account.id] })}
       />
-      <AccountLimitsDialog
-        title={details?.title ?? "Account limits"}
-        accounts={detailAccounts}
-        providers={providers}
-        now={now}
-        onClose={() => setDetails(undefined)}
-      />
-      {resets.length > 0 && (
-        <ul aria-label="Banked resets" className="grid gap-1 pt-3 text-sm text-muted-foreground">
-          {resets.map((reset) => (
-            <li key={reset.lab} className="text-pretty">
-              {reset.accounts.every((account) => modelDetails.has(account.id)) ? (
-                <span>
-                  <span className="font-medium text-foreground">{name(reset.lab)}</span> banked:{" "}
-                  {reset.text}
-                </span>
-              ) : (
-                <InlineButton
-                  variant="link"
-                  size="inline"
-                  aria-label={`Details of ${name(reset.lab)} banked resets`}
-                  onClick={() =>
-                    setDetails({
-                      title: "Banked resets",
-                      ids: reset.accounts.map((account) => account.id),
-                    })
-                  }
-                >
-                  <span className="text-left font-normal whitespace-normal text-muted-foreground">
-                    <span className="font-medium text-foreground">{name(reset.lab)}</span> banked:{" "}
-                    {reset.text}
-                  </span>
-                </InlineButton>
-              )}
-            </li>
-          ))}
-          <li className="text-xs">Spend them from Accounts.</li>
-        </ul>
-      )}
     </>
   );
 }
