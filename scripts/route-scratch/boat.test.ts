@@ -37,6 +37,8 @@ interface FakeOptions {
   dropCursor?: boolean;
   deleteConflict?: (id: string) => boolean;
   operationStuck?: boolean;
+  /** Boat's answer to a command; the request it received is in `commandsSent`. */
+  exec?: () => { status: number; body: Record<string, unknown> };
 }
 
 /** Boat's API as its documentation describes it, held in memory. */
@@ -45,6 +47,7 @@ function fakeBoat(options: FakeOptions = {}) {
   const byKey = new Map<string, string>();
   const operations = new Map<string, { id: string; status: string; polls: number }>();
   const seen: { method: string; path: string; headers: Headers }[] = [];
+  const commandsSent: Record<string, unknown>[] = [];
   let created = 0;
   let reads = 0;
   let posts = 0;
@@ -84,6 +87,17 @@ function fakeBoat(options: FakeOptions = {}) {
         return json(202, { ok: true, sandbox: { state: "provisioning" } });
       }
       return json(202, { ok: true, sandbox: { id, state: "provisioning" } });
+    }
+    const command = /^\/sandboxes\/(bx_[A-Za-z0-9]+)\/commands$/u.exec(path);
+    if (command && method === "POST") {
+      if (!sandboxes.has(command[1]!)) return json(404, { code: "not_found" });
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      commandsSent.push(body);
+      const answer = options.exec?.() ?? {
+        status: 200,
+        body: { ok: true, type: "command.finished", exitCode: 0, stdout: "", stderr: "" },
+      };
+      return json(answer.status, answer.body);
     }
     const one = /^\/sandboxes\/(bx_[A-Za-z0-9]+)$/u.exec(path);
     if (one && method === "GET") {
@@ -141,7 +155,7 @@ function fakeBoat(options: FakeOptions = {}) {
     }
     return json(400, { code: "invalid_query" });
   }) as typeof globalThis.fetch;
-  return { fetch, sandboxes, seen, created: () => created, posts: () => posts };
+  return { fetch, sandboxes, seen, commandsSent, created: () => created, posts: () => posts };
 }
 
 const client = (fake: ReturnType<typeof fakeBoat>, secret = token) => {
@@ -190,6 +204,20 @@ test("one small machine is created with the hard lifetime and the test's label, 
   assert.equal(body.ttlSeconds, maxLifetimeSeconds);
   assert.deepEqual(body.labels, label);
   assert.equal(body.snapshots, false);
+  assert.equal(body.noEnv, true, "the account's secrets attach to the machine");
+  assert.equal(body.monitoring, false, "Boat keeps the command history");
+  // A policy on create needs network.write, which the run's key doesn't carry.
+  assert.equal(body.network, undefined);
+  assert.deepEqual(Object.keys(body).sort(), [
+    "labels",
+    "monitoring",
+    "name",
+    "noEnv",
+    "setupScript",
+    "snapshots",
+    "ttlSeconds",
+    "type",
+  ]);
   assert.equal(fake.created(), 1);
   await boat.remove(machine.sandboxId);
   assert.equal(await boat.read(machine.sandboxId), undefined);
@@ -349,6 +377,127 @@ test("the token travels only in the Authorization header, and no error carries i
       if (name.toLowerCase() !== "authorization")
         assert.ok(!value.includes(token), `the token reached ${name}`);
   }
+});
+
+// A command may carry a certificate and its output a pre-auth key; neither may reach an error.
+const plantedCommand = "printf '%s' 'hskey-auth-PLANTEDcmd00-secret' | true";
+const plantedOutput = "PLANTED_STDOUT hskey-auth-PLANTEDout00";
+const plantedError = "PLANTED_STDERR 100.64.0.9";
+const execFailure = (work: Promise<unknown>) =>
+  failure(work).then((error) => {
+    const text = `${error.message} ${error.stack} ${JSON.stringify(error)} ${String(error)}`;
+    for (const value of [plantedCommand, "PLANTEDcmd00", plantedOutput, plantedError])
+      assert.ok(!text.includes(value), `an exec error carried ${value}`);
+    return error;
+  });
+
+test("a command runs on the machine over Boat's command API and returns its exit code and output", async () => {
+  const fake = fakeBoat({
+    exec: () => ({
+      status: 200,
+      body: {
+        ok: true,
+        type: "command.finished",
+        success: false,
+        exitCode: 3,
+        stdout: "ran\n",
+        stderr: "warned",
+        timedOut: false,
+      },
+    }),
+  });
+  fake.sandboxes.set("bx_exec0001", ours("basalt-route-scratch-e", "bx_exec0001"));
+  const result = await client(fake).exec("bx_exec0001", "echo hi", { timeoutSeconds: 90 });
+  assert.deepEqual(result, { exitCode: 3, stdout: "ran\n", stderr: "warned" });
+  assert.deepEqual(fake.commandsSent, [{ command: "echo hi", timeoutSeconds: 90 }]);
+  const sent = fake.seen.at(-1)!;
+  assert.equal(sent.method, "POST");
+  assert.equal(sent.path, "/api/v1/sandboxes/bx_exec0001/commands");
+});
+
+test("a command Boat refuses is boat_exec_failed with its status and code, and carries no command or output", async () => {
+  const fake = fakeBoat({
+    exec: () => ({
+      status: 502,
+      body: {
+        ok: false,
+        code: "boat_direct_failed",
+        message: plantedOutput,
+        stdout: plantedOutput,
+      },
+    }),
+  });
+  fake.sandboxes.set("bx_exec0002", ours("basalt-route-scratch-e", "bx_exec0002"));
+  const error = await execFailure(
+    client(fake).exec("bx_exec0002", plantedCommand, { timeoutSeconds: 30 }),
+  );
+  assert.equal(error.code, "boat_exec_failed");
+  assert.equal(error.status, 502);
+  // Boat's own code is dropped when it could be confused with ours.
+  assert.equal(error.boatCode, undefined);
+  const missing = await execFailure(
+    client(fake).exec("bx_absent01", plantedCommand, { timeoutSeconds: 30 }),
+  );
+  assert.equal(missing.code, "boat_exec_failed");
+  assert.equal(missing.status, 404);
+  assert.equal(missing.boatCode, "not_found");
+});
+
+test("truncated output fails rather than being parsed as whole", async () => {
+  const fake = fakeBoat({
+    exec: () => ({
+      status: 200,
+      body: { ok: true, exitCode: 0, stdout: plantedOutput, stderr: "", stdoutTruncated: true },
+    }),
+  });
+  fake.sandboxes.set("bx_exec0003", ours("basalt-route-scratch-e", "bx_exec0003"));
+  const error = await execFailure(
+    client(fake).exec("bx_exec0003", plantedCommand, { timeoutSeconds: 30 }),
+  );
+  assert.equal(error.code, "boat_exec_truncated");
+});
+
+test("an answer without an exit code and both outputs is refused", async () => {
+  for (const body of [
+    { ok: true, exitCode: "0", stdout: "", stderr: "" },
+    { ok: true, exitCode: 0, stdout: plantedOutput },
+    { ok: true, exitCode: 1.5, stdout: "", stderr: plantedError },
+  ]) {
+    const fake = fakeBoat({ exec: () => ({ status: 200, body }) });
+    fake.sandboxes.set("bx_exec0004", ours("basalt-route-scratch-e", "bx_exec0004"));
+    const error = await execFailure(
+      client(fake).exec("bx_exec0004", plantedCommand, { timeoutSeconds: 30 }),
+    );
+    assert.equal(error.code, "boat_response_invalid");
+  }
+});
+
+test("a command that timed out on the machine returns a null exit code", async () => {
+  const fake = fakeBoat({
+    exec: () => ({
+      status: 200,
+      body: { ok: true, exitCode: null, stdout: "", stderr: "", timedOut: true },
+    }),
+  });
+  fake.sandboxes.set("bx_exec0005", ours("basalt-route-scratch-e", "bx_exec0005"));
+  const result = await client(fake).exec("bx_exec0005", "sleep 9", { timeoutSeconds: 1 });
+  assert.equal(result.exitCode, null);
+});
+
+test("a command with a bad sandbox id, an empty text or a timeout outside Boat's range is refused before any request", async () => {
+  const fake = fakeBoat();
+  const boat = client(fake);
+  for (const [id, command, timeoutSeconds] of [
+    ["bx_../../x", "true", 30],
+    ["bx_ok000001", "", 30],
+    ["bx_ok000001", "true", 0],
+    ["bx_ok000001", "true", 601],
+    ["bx_ok000001", "true", 2.5],
+  ] as const) {
+    const error = await execFailure(boat.exec(id, command, { timeoutSeconds }));
+    assert.equal(error.code, "boat_props_refused");
+  }
+  assert.equal(fake.seen.length, 0);
 });
 
 test("a public IPv4 excludes private, shared, loopback and link-local ranges", () => {

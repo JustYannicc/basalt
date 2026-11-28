@@ -28,6 +28,7 @@ const pollMs = 2_000;
 const maxPages = 50;
 // Boat documents only "bx_ plus 8 characters"; any path-safe id is accepted rather than guessed.
 const sandboxId = /^bx_[A-Za-z0-9]{1,32}$/u;
+export const isSandboxId = (value: string) => sandboxId.test(value);
 const machineName = new RegExp(`^${machineNamePrefix}[a-z0-9-]{1,40}$`, "u");
 const readyStates = new Set(["ready", "idle", "running"]);
 const deadStates = new Set(["error", "cancelled", "archiving", "archived"]);
@@ -40,7 +41,10 @@ export type BoatErrorCode =
   | "boat_machine_no_ipv4"
   | "boat_delete_incomplete"
   | "boat_cleanup_failed"
-  | "boat_sweep_incomplete";
+  | "boat_sweep_incomplete"
+  | "boat_exec_failed"
+  | "boat_exec_truncated"
+  | "boat_network_policy_unexpected";
 
 /** Its message carries the code, the HTTP status and Boat's own error code, and nothing else. */
 export class BoatError extends Error {
@@ -67,7 +71,10 @@ export interface BoatDependencies {
 export interface MachineRequest {
   /** `basalt-route-scratch-<run>-<attempt>`: unique per create, so a replayed key never recurs. */
   readonly name: string;
-  /** Runs once at boot as root. It holds no secret: Boat, the plan and the state all keep it. */
+  /**
+   * Runs once at boot through bash as `user`, whose sudo needs no password. It holds no secret:
+   * Boat, the plan and the state all keep it.
+   */
   readonly setupScript: string;
   readonly ttlSeconds?: number;
 }
@@ -76,6 +83,13 @@ export interface Machine {
   readonly sandboxId: string;
   /** The machine's public IPv4, or "" when Boat reports none. Compare it; never print it. */
   readonly address: string;
+}
+
+export interface CommandResult {
+  /** null when Boat stopped the command at its timeout. */
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
 }
 
 interface Listed {
@@ -119,7 +133,12 @@ export function boatClient(deps: BoatDependencies) {
   const request = async (
     method: "GET" | "POST" | "DELETE",
     path: string,
-    options: { body?: unknown; headers?: Record<string, string>; allow404?: boolean } = {},
+    options: {
+      body?: unknown;
+      headers?: Record<string, string>;
+      allow404?: boolean;
+      timeoutMs?: number;
+    } = {},
   ): Promise<Record<string, unknown> | undefined> => {
     let response: Response;
     try {
@@ -131,7 +150,7 @@ export function boatClient(deps: BoatDependencies) {
           ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
           ...options.headers,
         },
-        signal: AbortSignal.timeout(requestTimeoutMs),
+        signal: AbortSignal.timeout(options.timeoutMs ?? requestTimeoutMs),
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
       });
     } catch {
@@ -249,6 +268,51 @@ export function boatClient(deps: BoatDependencies) {
       if (failed) throw new BoatError("boat_sweep_incomplete");
       return deleted;
     },
+    /**
+     * Runs one shell command on the machine through Boat's agent. Neither the command (it may hold a
+     * certificate or a pre-auth key) nor its output (it may hold tailnet addresses) ever reaches an
+     * error; Boat runs a command once and never retries it, so neither does this.
+     */
+    exec: async (
+      id: string,
+      command: string,
+      options: { readonly timeoutSeconds: number },
+    ): Promise<CommandResult> => {
+      const { timeoutSeconds } = options;
+      if (
+        !sandboxId.test(id) ||
+        command.length === 0 ||
+        !Number.isInteger(timeoutSeconds) ||
+        timeoutSeconds < 1 ||
+        timeoutSeconds > 600
+      )
+        throw new BoatError("boat_props_refused");
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = await request("POST", `/sandboxes/${id}/commands`, {
+          body: { command, timeoutSeconds },
+          // Boat answers only when the command ends, so the call outlives the command's own limit.
+          timeoutMs: (timeoutSeconds + 15) * 1000,
+        });
+      } catch (error) {
+        if (
+          error instanceof BoatError &&
+          error.code === "boat_request_failed" &&
+          error.status !== undefined
+        )
+          throw new BoatError("boat_exec_failed", error.status, error.boatCode);
+        throw error;
+      }
+      if (body?.stdoutTruncated === true) throw new BoatError("boat_exec_truncated");
+      const exitCode = body?.exitCode;
+      if (
+        (exitCode !== null && !Number.isInteger(exitCode)) ||
+        typeof body?.stdout !== "string" ||
+        typeof body.stderr !== "string"
+      )
+        throw new BoatError("boat_response_invalid");
+      return { exitCode: exitCode as number | null, stdout: body.stdout, stderr: body.stderr };
+    },
     /** The machine as Boat holds it now, or undefined once it is gone. */
     read: async (id: string): Promise<(Machine & { readonly state: unknown }) | undefined> => {
       const sandbox = await get(id);
@@ -258,6 +322,11 @@ export function boatClient(deps: BoatDependencies) {
         address: isPublicIPv4(sandbox.ip) ? sandbox.ip : "",
         state: sandbox.state,
       };
+    },
+    /** The machine's network policy as Boat enforces it (`network` of `GET …/network`). */
+    networkPolicy: async (id: string): Promise<unknown> => {
+      if (!sandboxId.test(id)) throw new BoatError("boat_props_refused");
+      return (await request("GET", `/sandboxes/${id}/network`))?.network;
     },
     /**
      * Creates exactly one machine and waits until it runs with a public IPv4. On any failure after
@@ -284,6 +353,15 @@ export function boatClient(deps: BoatDependencies) {
             name: input.name,
             labels: { [machineLabel]: machineLabelValue },
             snapshots: false,
+            // None of the account's secrets attach, and Boat keeps no command or output history:
+            // commands carry pre-auth keys and certificates, and their output tailnet addresses.
+            noEnv: true,
+            monitoring: false,
+            // No `network`: sending one needs the key's network.write, which the run's key lacks on
+            // purpose. The gateway's containers have no known egress address, so only the open
+            // default works; the probe reads it back before anything is deployed, and the
+            // machine's own firewall closes everything but the control server, its STUN, the
+            // echo, the exit's WireGuard port and Boat's own agent and tunnel ports.
             setupScript: input.setupScript,
           },
         });

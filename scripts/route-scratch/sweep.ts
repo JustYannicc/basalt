@@ -7,6 +7,11 @@
 import { BoatError, boatClient } from "./boat.ts";
 
 const key = process.env.BOAT_API_TOKEN;
+// The token is deleted after the last run; a daily sweep then has nothing it could reach.
+if (!key && process.env.GITHUB_EVENT_NAME === "schedule") {
+  console.log(JSON.stringify({ boatSweep: "skipped", reason: "no token" }));
+  process.exit(0);
+}
 if (!key) {
   console.error(JSON.stringify({ boatSweep: "refused", reason: "BOAT_API_TOKEN is not set" }));
   process.exit(1);
