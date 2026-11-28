@@ -231,8 +231,18 @@ const coverage = (from, to) => ({
 });
 
 /** The worker's summary for one signed read, by its own clipped bounds and previous range. */
-/** The pool's first retained request, independent of any selected range. */
-export const retainedFirstAt = "2026-05-03T09:15:00.000Z";
+/**
+ * The pool's first retained request, independent of any selected range: the latest 3 September
+ * already past, so the since-start choice always reads "Since September", the longest label it can
+ * have, and stays inside the 400-day cap whatever day the journey runs.
+ */
+export const retainedFirstAt = (() => {
+  const now = new Date();
+  const thisYear = `${now.getUTCFullYear()}-09-03T09:15:00.000Z`;
+  return Date.parse(thisYear) <= now.getTime()
+    ? thisYear
+    : `${now.getUTCFullYear() - 1}-09-03T09:15:00.000Z`;
+})();
 
 export function summaryReply(input, now = Date.now()) {
   const { from, to } = input;

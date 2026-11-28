@@ -1,0 +1,2761 @@
+diff --git a/apps/hosted/web/src/contracts/route-policies.ts b/apps/hosted/web/src/contracts/route-policies.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/contracts/route-policies.ts
+@@ -0,0 +1,234 @@
++import { hydrated } from "@executor-js/ui/contracts/http";
++import { revalidated } from "@executor-js/ui/contracts/refresh";
++import { acknowledge, acknowledgedQuery } from "@executor-js/ui/contracts/mutations";
++import { AsyncResult, Atom } from "effect/reactivity";
++import { Data, Effect } from "effect";
++import type { AccountId, AppId } from "@executor-js/sdk";
++import type { AppScreenTab } from "@executor-js/ui/dashboard/app-detail";
++import type { OrganizationReference } from "@executor-js/hosted-server/organization";
++import type {
++  RoutePolicy,
++  RoutePolicyValues,
++  RouteWhenDown,
++} from "@executor-js/hosted-server/route-policies";
++import { HostedClient } from "./api.ts";
++import { protectedQuery } from "./protected-query.ts";
++import { resourceDirectoryAtom } from "./resource-access.ts";
++
++/** The caller's routes with their exits, settings and reading; every route screen reads this. */
++export const offeredRoutesAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.query("routePolicies", "offered", hydrated({ params: { organization } })).pipe(
++    revalidated,
++    acknowledgedQuery,
++    protectedQuery,
++  ),
++);
++
++export const routePoliciesAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.query(
++    "routePolicies",
++    "list",
++    hydrated({ params: { organization }, query: {} }),
++  ).pipe(revalidated, acknowledgedQuery, protectedQuery),
++);
++
++class ResolveKey extends Data.Class<{
++  readonly organization: OrganizationReference;
++  readonly account: AccountId;
++  readonly app?: AppId;
++}> {}
++const resolution = Atom.family((key: ResolveKey) =>
++  HostedClient.query(
++    "routePolicies",
++    "resolve",
++    hydrated({
++      params: { organization: key.organization },
++      query: { account: key.account, ...(key.app === undefined ? {} : { app: key.app }) },
++    }),
++  ).pipe(revalidated, protectedQuery),
++);
++/** Which route an account's calls take under the caller's rules, and the rule that decides it. */
++export const accountRouteAtom = (key: {
++  organization: OrganizationReference;
++  account: AccountId;
++  app?: AppId;
++}) => resolution(new ResolveKey(key));
++
++class HistoryKey extends Data.Class<{
++  readonly organization: OrganizationReference;
++  readonly policy: string;
++  readonly after?: string;
++}> {}
++const history = Atom.family((key: HistoryKey) =>
++  HostedClient.query(
++    "routePolicies",
++    "history",
++    hydrated({
++      params: { organization: key.organization, policy: key.policy },
++      query: key.after === undefined ? {} : { after: key.after },
++    }),
++  ).pipe(revalidated, protectedQuery),
++);
++export const routePolicyHistoryAtom = (key: {
++  organization: OrganizationReference;
++  policy: string;
++  after?: string;
++}) => history(new HistoryKey(key));
++
++const settled = (
++  get: Atom.FnContext,
++  organization: OrganizationReference,
++  saved: RoutePolicy | null,
++) => {
++  if (saved !== null) {
++    acknowledge(get, routePoliciesAtom(organization), (current) => ({
++      ...current,
++      policies: [...current.policies.filter((rule) => rule.id !== saved.id), saved],
++    }));
++    get.refresh(routePolicyHistoryAtom({ organization, policy: saved.id }));
++  }
++  get.refresh(routePoliciesAtom(organization));
++  get.refresh(offeredRoutesAtom(organization));
++};
++const refreshAll = (get: Atom.FnContext, organization: OrganizationReference) =>
++  Effect.sync(() => {
++    get.refresh(routePoliciesAtom(organization));
++    get.refresh(offeredRoutesAtom(organization));
++  });
++
++export const saveRoutePolicyAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.runtime.fn(
++    (input: RoutePolicyValues & { readonly id?: string; readonly revision?: number }, get) =>
++      Effect.flatMap(HostedClient, (client) =>
++        input.id === undefined
++          ? client.routePolicies.create({ params: { organization }, payload: input })
++          : client.routePolicies.update({
++              params: { organization, policy: input.id },
++              payload: { ...input, revision: input.revision ?? 0 },
++            }),
++      ).pipe(
++        Effect.tap((saved) => Effect.sync(() => settled(get, organization, saved))),
++        Effect.tapError(() => refreshAll(get, organization)),
++      ),
++  ),
++);
++
++export const revokeRoutePolicyAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.runtime.fn((input: { readonly id: string; readonly revision: number }, get) =>
++    Effect.flatMap(HostedClient, (client) =>
++      client.routePolicies.revoke({
++        params: { organization, policy: input.id },
++        query: { revision: input.revision },
++      }),
++    ).pipe(
++      Effect.tap((saved) => Effect.sync(() => settled(get, organization, saved))),
++      Effect.tapError(() => refreshAll(get, organization)),
++    ),
++  ),
++);
++
++type Settings = {
++  readonly account: AccountId;
++  readonly exitId: string | null;
++  readonly whenDown: RouteWhenDown;
++};
++
++/** Picks the exit, then writes the one default "Everything" rule; a failed pick writes nothing. */
++export const switchRouteOnAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.runtime.fn((input: Settings, get) =>
++    Effect.flatMap(HostedClient, (client) =>
++      client.routePolicies.switchOn({ params: { organization }, payload: input }),
++    ).pipe(
++      Effect.tap((saved) => Effect.sync(() => settled(get, organization, saved))),
++      Effect.tapError(() => refreshAll(get, organization)),
++    ),
++  ),
++);
++
++export const switchRouteOffAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.runtime.fn((input: { readonly account: AccountId }, get) =>
++    Effect.flatMap(HostedClient, (client) =>
++      client.routePolicies.switchOff({ params: { organization }, payload: input }),
++    ).pipe(
++      Effect.tap((result) => Effect.sync(() => settled(get, organization, result.policy))),
++      Effect.tapError(() => refreshAll(get, organization)),
++    ),
++  ),
++);
++
++/** Changes a route's exit or when-down choice without touching any rule. */
++export const setRouteAtom = Atom.family((organization: OrganizationReference) =>
++  HostedClient.runtime.fn((input: Settings, get) =>
++    Effect.flatMap(HostedClient, (client) =>
++      client.routePolicies.setRoute({ params: { organization }, payload: input }),
++    ).pipe(
++      Effect.tap(() => refreshAll(get, organization)),
++      Effect.tapError(() => refreshAll(get, organization)),
++    ),
++  ),
++);
++
++/** The App tab answer for an app whose own screen decides it. */
++export const noRouteTabAtom = Atom.make<AppScreenTab>("absent");
++
++/**
++ * Whether an app gets the host's route screen as its App tab: one of the caller's accounts linked
++ * to it is a route. It is asked only for an app with no screen of its own and an interactively
++ * signed-in account, the kind a route is; the routes read is shared by every page that needs it.
++ */
++export const routeTabAtom = Atom.family((organization: OrganizationReference) =>
++  Atom.family((app: AppId) =>
++    Atom.readable((get): AppScreenTab => {
++      const directory = get(resourceDirectoryAtom(organization));
++      if (!AsyncResult.isSuccess(directory))
++        return AsyncResult.isFailure(directory) ? "absent" : "pending";
++      const linked = directory.value.apps.find((entry) => entry.app.id === app)?.linkedAccounts;
++      const candidates = (linked ?? []).filter((id) => {
++        const entry = directory.value.accounts.find((item) => item.account.id === id);
++        const method = entry?.provider.definition.auth[entry.account.method];
++        return method?.type === "interactive";
++      });
++      if (candidates.length === 0) return "absent";
++      const offered = get(offeredRoutesAtom(organization));
++      if (!AsyncResult.isSuccess(offered))
++        return AsyncResult.isFailure(offered) ? "absent" : "pending";
++      return offered.value.routes.some((route) => candidates.includes(route.account))
++        ? "present"
++        : "absent";
++    }),
++  ),
++);
++
++class RoutedKey extends Data.Class<{
++  readonly organization: OrganizationReference;
++  readonly app: AppId;
++  /** Sorted and comma-joined, so the same accounts share one read. */
++  readonly accounts: string;
++}> {}
++const routed = Atom.family((key: RoutedKey) =>
++  Atom.readable((get): readonly AccountId[] => {
++    const offered = get(offeredRoutesAtom(key.organization));
++    if (!AsyncResult.isSuccess(offered) || offered.value.routes.length === 0) return [];
++    return key.accounts
++      .split(",")
++      .filter(Boolean)
++      .flatMap((account) => {
++        const result = get(
++          accountRouteAtom({
++            organization: key.organization,
++            account: account as AccountId,
++            app: key.app,
++          }),
++        );
++        return AsyncResult.isSuccess(result) && result.value.route !== "direct"
++          ? [account as AccountId]
++          : [];
++      });
++  }),
++);
++/** Which of an app's listed accounts take a route; empty for people without routes, at no cost. */
++export const routedAccountsAtom = (key: {
++  organization: OrganizationReference;
++  app: AppId;
++  accounts: readonly AccountId[];
++}) => routed(new RoutedKey({ ...key, accounts: [...new Set(key.accounts)].toSorted().join(",") }));
+diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/hosted/web/src/implementation/pages/route-reading.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
+@@ -0,0 +1,249 @@
++import { useState, type ReactNode } from "react";
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++import { Button } from "@executor-js/ui/components/button";
++import { LocalTime, relativeMoment } from "@executor-js/ui/components/local-time";
++import { useDisplayFormat } from "@executor-js/ui/hooks/display-format";
++import { cn } from "@executor-js/ui/lib/utils";
++import {
++  exitName,
++  gatewayAnswered,
++  relayCity,
++  routeCondition,
++  routeTone,
++  type RouteTone,
++} from "./route-reading-state.ts";
++
++export {
++  exitName,
++  gatewayAnswered,
++  relayCity,
++  routeCondition,
++  routeOff,
++  routeSectionId,
++  rulesThrough,
++  routeTone,
++  type RouteTone,
++  unsupportedNote,
++  unsupportedRowText,
++} from "./route-reading-state.ts";
++
++const dayOf = (at: number) => new Date(at).toDateString();
++/** Today's moments show the time alone; others show the day too. */
++export function RouteMoment({ at, now }: { readonly at: number; readonly now?: number }) {
++  // The moment this rendered first; a reading refreshes often enough to roll the day over.
++  const [rendered] = useState(() => Date.now());
++  return dayOf(at) === dayOf(now ?? rendered) ? (
++    <LocalTime value={at} options={{ hour: "2-digit", minute: "2-digit" }} />
++  ) : (
++    <LocalTime value={at} />
++  );
++}
++/** How long ago, as "2 minutes ago"; a moment under a minute old reads "just now". */
++export function RelativeMoment({ at, now }: { readonly at: number; readonly now?: number }) {
++  const format = useDisplayFormat();
++  const [rendered] = useState(() => Date.now());
++  const current = now ?? rendered;
++  return (
++    <time dateTime={new Date(at).toISOString()} suppressHydrationWarning>
++      {current - at < 60_000 ? "just now" : relativeMoment(at, current, format.locale)}
++    </time>
++  );
++}
++export function RouteDay({ at }: { readonly at: number }) {
++  return <LocalTime value={at} options={{ day: "2-digit", month: "2-digit", year: "numeric" }} />;
++}
++
++export function RouteDot({
++  tone,
++  className,
++}: {
++  readonly tone: RouteTone;
++  readonly className?: string;
++}) {
++  return (
++    <span
++      aria-hidden
++      className={cn(
++        "inline-block size-[7px] shrink-0 rounded-full",
++        tone === "good" && "bg-emerald-500",
++        tone === "bad" && "bg-red-600",
++        tone === "warn" && "bg-amber-500",
++        tone === "off" && "bg-neutral-400",
++        className,
++      )}
++    />
++  );
++}
++
++const toneText: Record<RouteTone, string> = {
++  good: "text-emerald-700 dark:text-emerald-400",
++  bad: "text-destructive",
++  warn: "text-amber-700 dark:text-amber-400",
++  off: "text-muted-foreground",
++};
++const toneBox: Record<RouteTone, string> = {
++  good: "border-emerald-200 bg-emerald-50/70 dark:border-emerald-900 dark:bg-emerald-950/30",
++  bad: "border-destructive/25 bg-destructive/5",
++  warn: "border-amber-200 bg-amber-50/70 dark:border-amber-900 dark:bg-amber-950/30",
++  off: "",
++};
++
++/** How the route's traffic travels right now, as the status column says it. */
++function PathNote({ reading }: { readonly reading: RouteOffer["reading"] }) {
++  if (reading.state !== "active" || reading.path === "unknown") return null;
++  return (
++    <span className="font-normal opacity-80">
++      {" · "}
++      {reading.path === "direct"
++        ? "direct"
++        : `via relay${reading.relayRegion === null ? "" : ` (${relayCity(reading.relayRegion)})`}`}
++    </span>
++  );
++}
++
++export const ruleCount = (count: number) => `${count} ${count === 1 ? "rule" : "rules"}`;
++
++/** The full reading: one sentence, its state, and the one action that state needs. */
++export function RouteReadingCard({
++  route,
++  usedByRules = 0,
++  onTurnOn,
++  onSignIn,
++  pending,
++}: {
++  readonly route: RouteOffer;
++  /** Active rules through this route: switched off, their calls are refused, never sent direct. */
++  readonly usedByRules?: number;
++  readonly onTurnOn?: () => void;
++  readonly onSignIn?: () => void;
++  readonly pending?: boolean;
++}) {
++  const { reading } = route;
++  const condition = routeCondition(reading);
++  const stranded = condition === "off" && usedByRules > 0;
++  const tone = stranded ? "bad" : routeTone(reading);
++  const exit = exitName(route);
++  const since = <RouteMoment at={reading.since} />;
++  const title =
++    condition === "off"
++      ? "Routing is off"
++      : condition === "signin"
++        ? "Signalbox's Tailscale key expired"
++        : `Models and tools via ${exit}`;
++  const detail: ReactNode =
++    condition === "active" ? (
++      <>
++        Active since {since} · last check <RouteMoment at={reading.checkedAt} />
++      </>
++    ) : condition === "paused" ? (
++      gatewayAnswered(reading) ? (
++        <>Route down since {since} · models and tools paused</>
++      ) : (
++        "Signalbox can't reach the route right now · models and tools paused"
++      )
++    ) : condition === "fallback" ? (
++      <>
++        {exit} down since {since} · using the direct connection
++      </>
++    ) : stranded ? (
++      `${ruleCount(usedByRules)} still ${usedByRules === 1 ? "sends" : "send"} calls through it · those calls are paused`
++    ) : condition === "off" ? (
++      "Models and tools use Signalbox's own address"
++    ) : (
++      <>
++        {reading.keyExpiry === null ? (
++          "Signed out"
++        ) : (
++          <>
++            Expired <LocalTime value={reading.keyExpiry} />
++          </>
++        )}
++        {" · models and tools paused"}
++      </>
++    );
++  const status: ReactNode | undefined =
++    condition === "active" ? (
++      <>
++        <span className="font-medium">Active</span>
++        <PathNote reading={reading} />
++      </>
++    ) : condition === "paused" ? (
++      "Route down — paused"
++    ) : condition === "fallback" ? (
++      "Direct (route down)"
++    ) : condition === "off" ? (
++      onTurnOn === undefined ? undefined : (
++        <Button size="sm" variant="outline" disabled={pending} onClick={onTurnOn}>
++          Turn on
++        </Button>
++      )
++    ) : onSignIn === undefined ? undefined : (
++      <Button size="sm" disabled={pending} onClick={onSignIn}>
++        Sign in again
++      </Button>
++    );
++  return (
++    <div
++      role="group"
++      aria-label="Route reading"
++      className={cn("flex items-center gap-3 rounded-lg border px-4 py-3", toneBox[tone])}
++    >
++      <RouteDot tone={tone} />
++      <div className="grid min-w-0 flex-1 gap-0.5">
++        <p className="break-words text-sm font-medium">{title}</p>
++        <p className="text-xs text-muted-foreground">{detail}</p>
++      </div>
++      {status !== undefined && (
++        <div className={cn("shrink-0 text-right text-[13px]", toneText[tone])}>{status}</div>
++      )}
++    </div>
++  );
++}
++
++/**
++ * The compact line on an account a rule routes: how its calls leave right now. A rule routes it,
++ * so a route switched off refuses its calls: paused, never direct.
++ */
++export function RouteLine({
++  route,
++  className,
++}: {
++  readonly route: RouteOffer;
++  readonly className?: string;
++}) {
++  const { reading } = route;
++  const condition = routeCondition(reading);
++  const tone = condition === "off" ? "bad" : routeTone(reading);
++  const exit = exitName(route);
++  const [lead, rest]: readonly [ReactNode, ReactNode?] =
++    condition === "active"
++      ? [`Models and tools via ${exit} · Active`]
++      : condition === "paused"
++        ? [
++            "Route down — paused",
++            gatewayAnswered(reading) ? (
++              <>
++                {exit} since <RouteMoment at={reading.since} />
++              </>
++            ) : (
++              "the route can't be reached"
++            ),
++          ]
++        : condition === "fallback"
++          ? [
++              "Direct (route down)",
++              <>
++                {exit} since <RouteMoment at={reading.since} />
++              </>,
++            ]
++          : condition === "off"
++            ? ["Route off · paused"]
++            : ["Sign in again", "Tailscale key expired"];
++  return (
++    <p className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs", className)}>
++      <RouteDot tone={tone} />
++      <span className={toneText[tone]}>{lead}</span>
++      {rest !== undefined && <span className="text-muted-foreground">· {rest}</span>}
++    </p>
++  );
++}
+diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
+@@ -0,0 +1,128 @@
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++
++/** Tailscale relay regions by their short code; an unknown code shows as itself. */
++const relayCities: Readonly<Record<string, string>> = {
++  ams: "Amsterdam",
++  blr: "Bangalore",
++  dbi: "Dubai",
++  den: "Denver",
++  dfw: "Dallas",
++  fra: "Frankfurt",
++  hel: "Helsinki",
++  hkg: "Hong Kong",
++  hnl: "Honolulu",
++  jnb: "Johannesburg",
++  lax: "Los Angeles",
++  lhr: "London",
++  mad: "Madrid",
++  mia: "Miami",
++  nai: "Nairobi",
++  nue: "Nuremberg",
++  nyc: "New York",
++  ord: "Chicago",
++  par: "Paris",
++  sao: "São Paulo",
++  sea: "Seattle",
++  sfo: "San Francisco",
++  sin: "Singapore",
++  syd: "Sydney",
++  tok: "Tokyo",
++  tor: "Toronto",
++  waw: "Warsaw",
++};
++export const relayCity = (code: string) => relayCities[code] ?? code;
++
++type Reading = RouteOffer["reading"];
++export type RouteTone = "good" | "bad" | "warn" | "off";
++/** The one state a person reads, folded from the gateway's state and reason. */
++export type RouteCondition = "active" | "paused" | "fallback" | "off" | "signin";
++export const routeCondition = (reading: Reading): RouteCondition =>
++  reading.reason === "route_key_expired" || reading.state === "needs_login"
++    ? "signin"
++    : reading.state === "active"
++      ? "active"
++      : reading.state === "direct_fallback"
++        ? "fallback"
++        : reading.state === "down"
++          ? "paused"
++          : "off";
++const tones: Record<RouteCondition, RouteTone> = {
++  active: "good",
++  paused: "bad",
++  fallback: "warn",
++  off: "off",
++  signin: "warn",
++};
++export const routeTone = (reading: Reading) => tones[routeCondition(reading)];
++
++/** The route's Routes section on its app page, where it is switched on. */
++export const routeSectionId = (route: Pick<RouteOffer, "account">) => `route-${route.account}`;
++
++/** Switched off: no exit selected, so the gateway refuses every call a rule sends through it. */
++export const routeOff = (route: RouteOffer) =>
++  route.exit === null && routeCondition(route.reading) === "off";
++
++/** How many active rules send calls through the route. */
++export const rulesThrough = (
++  rules: readonly {
++    readonly revoked: boolean;
++    readonly route: "direct" | { readonly account: string };
++  }[],
++  account: string,
++) =>
++  rules.filter((rule) => !rule.revoked && rule.route !== "direct" && rule.route.account === account)
++    .length;
++
++/** The exit the route is set to, by the gateway's name for it when it has one. */
++export const exitName = (route: RouteOffer) =>
++  route.reading.exitName ?? route.exit?.name ?? "your exit node";
++
++/**
++ * Whether the gateway answered. When it couldn't be asked, its state, exit and since are unknown,
++ * and the screens say so instead of showing a time or a name nobody read.
++ */
++export const gatewayAnswered = (reading: Reading) => reading.reason !== "route_gateway_unavailable";
++
++/**
++ * Whether a pool's account list says teammates' calls also leave through the person's route: one
++ * of the person's own links there takes a route, and someone else linked a subscription too.
++ */
++export const teammatesNoteShown = (
++  links: readonly {
++    readonly account: string;
++    readonly linkedBy?: { readonly id: string } | undefined;
++  }[],
++  viewer: string | undefined,
++  routed: ReadonlySet<string>,
++) =>
++  viewer !== undefined &&
++  links.some((link) => link.linkedBy !== undefined && link.linkedBy.id !== viewer) &&
++  links.some((link) => link.linkedBy?.id === viewer && routed.has(link.account));
++
++const joinNames = (names: readonly string[]) =>
++  names.length <= 1
++    ? (names[0] ?? "")
++    : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
++
++/**
++ * What switching a route on stops: the person's subscriptions that can't use a route yet send
++ * nothing while it applies. Said before the click, so nothing stops without the person knowing.
++ */
++export const unsupportedNote = (
++  groups: RouteOffer["unsupported"],
++  poolName: (pool: string) => string,
++) => {
++  if (groups.length === 0) return undefined;
++  const providers = joinNames([...new Set(groups.map((group) => group.provider))]);
++  const pools = joinNames([...new Set(groups.map((group) => poolName(group.pool)))]);
++  const one = groups.reduce((total, group) => total + group.count, 0) === 1;
++  return one
++    ? `While routing is on, your ${providers} subscription in ${pools} sends nothing: it can't use your route yet.`
++    : `While routing is on, your ${providers} subscriptions in ${pools} send nothing: they can't use your route yet.`;
++};
++
++/** A pool row's reason for a subscription that can't use its owner's route, for whoever reads it. */
++export const unsupportedRowText = (ownedByViewer: boolean) =>
++  ownedByViewer
++    ? "Not used · can't use your route yet"
++    : "Not used · can't use its owner's route yet";
+diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/hosted/web/src/implementation/pages/route-section.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-section.tsx
+@@ -0,0 +1,453 @@
++import { useState } from "react";
++import { useAtomSet } from "@effect/atom-react";
++import { Link, useNavigate } from "@tanstack/react-router";
++import { Cause, Exit, Option } from "effect";
++import type { AppId } from "@executor-js/sdk";
++import type { ResourceDirectory } from "@executor-js/hosted-server/resource-access";
++import type {
++  RouteOffer,
++  RoutePolicy,
++  RouteWhenDown,
++} from "@executor-js/hosted-server/route-policies";
++import { Badge } from "@executor-js/ui/components/badge";
++import { LocalTime } from "@executor-js/ui/components/local-time";
++import { Switch } from "@executor-js/ui/components/switch";
++import { cn } from "@executor-js/ui/lib/utils";
++import { allResults, QueryResult, useQuery } from "@executor-js/ui/dashboard/context";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import { HostedFailure } from "../components/dashboard-bindings.tsx";
++import { appError, type HostedError } from "../../contracts/errors.ts";
++import { resourceDirectoryAtom } from "../../contracts/resource-access.ts";
++import {
++  offeredRoutesAtom,
++  routePoliciesAtom,
++  setRouteAtom,
++  switchRouteOffAtom,
++  switchRouteOnAtom,
++} from "../../contracts/route-policies.ts";
++import {
++  RouteDay,
++  RouteDot,
++  RouteMoment,
++  RouteReadingCard,
++  exitName,
++  routeCondition,
++  routeSectionId,
++  rulesThrough,
++  unsupportedNote,
++} from "./route-reading.tsx";
++import { RouteRules, routeRuleAnchor } from "./route-rules.tsx";
++import { ExitPicker } from "./route-exit-picker.tsx";
++
++type Directory = typeof ResourceDirectory.Type;
++
++/**
++ * A switch-on that a switch-off overtook. The failed write already refetched the routes and rules,
++ * so the switch simply shows where things stand now; there is nothing for the person to fix.
++ */
++const overtaken = (cause: Cause.Cause<HostedError>) =>
++  Option.exists(Cause.findErrorOption(cause), (error) => error._tag === "RoutePolicyConflict");
++
++/** The routes an app's accounts offer: the person's own device accounts linked to it. */
++export const appRoutes = (directory: Directory, app: AppId, routes: readonly RouteOffer[]) => {
++  const linked = new Set(directory.apps.find((entry) => entry.app.id === app)?.linkedAccounts);
++  return routes.filter((route) => linked.has(route.account));
++};
++
++/** The route screen with its three reads: the routes, the caller's rules and the directory. */
++export function RouteAppTabView({ app }: { readonly app: AppId }) {
++  const { organization } = useOrganizationRoute();
++  const routes = useQuery(offeredRoutesAtom(organization));
++  const rules = useQuery(routePoliciesAtom(organization));
++  const directory = useQuery(resourceDirectoryAtom(organization));
++  return (
++    <QueryResult
++      result={allResults({
++        routes: routes.result,
++        rules: rules.result,
++        directory: directory.result,
++      })}
++      Failure={HostedFailure}
++      retry={() => {
++        routes.refresh();
++        rules.refresh();
++        directory.refresh();
++      }}
++    >
++      {(loaded) => (
++        <RouteAppTab
++          app={app}
++          routes={loaded.routes.routes}
++          rules={loaded.rules.policies}
++          directory={loaded.directory}
++        />
++      )}
++    </QueryResult>
++  );
++}
++
++/**
++ * The App tab of an app that offers routes: how traffic leaves now, the device, the exit picker
++ * with its switch, and the Rules list. The host draws it; the app itself has no screen for it.
++ */
++export function RouteAppTab({
++  app,
++  routes,
++  rules,
++  directory,
++}: {
++  readonly app: AppId;
++  readonly routes: readonly RouteOffer[];
++  readonly rules: readonly RoutePolicy[];
++  readonly directory: Directory;
++}) {
++  const { slug: organizationSlug } = useOrganizationRoute();
++  const navigate = useNavigate();
++  const mine = appRoutes(directory, app, routes);
++  // The rule a switch-on just wrote, per route: its reading then shows under the switch instead.
++  const [added, setAdded] = useState<Readonly<Record<string, RoutePolicy>>>({});
++  // One reading per route: at the top once it was switched on, except right after switching on.
++  const read = mine.filter(
++    (route) =>
++      added[route.account] === undefined &&
++      ((route.exit?.id ?? null) !== null ||
++        routeCondition(route.reading) === "signin" ||
++        rulesThrough(rules, route.account) > 0 ||
++        rules.some((rule) => rule.origin === "default" && routeOf(rule) === route.account)),
++  );
++  const only = mine.length === 1 ? mine[0] : undefined;
++  const joined =
++    only &&
++    directory.accounts.find((entry) => entry.account.id === only.account)?.account.createdAt;
++  return (
++    <div className="min-h-0 min-w-0 flex-1 overflow-auto">
++      <div className="mx-auto grid w-full max-w-[51rem] gap-7 px-7 py-8 max-[740px]:px-4">
++        {read.length > 0 && (
++          <section className="grid gap-3" aria-label="Route">
++            <h2 className="text-[15px] font-semibold">Route</h2>
++            {read.map((route) => (
++              <RouteReadingCard
++                key={route.account}
++                route={route}
++                usedByRules={rulesThrough(rules, route.account)}
++                onTurnOn={() =>
++                  document.getElementById(routeSectionId(route))?.scrollIntoView({ block: "start" })
++                }
++                onSignIn={() =>
++                  void navigate({
++                    to: "/org/$organizationSlug/apps/$appId",
++                    params: { organizationSlug, appId: app },
++                    search: { view: "accounts" },
++                  })
++                }
++              />
++            ))}
++          </section>
++        )}
++        <section className="grid gap-3" aria-labelledby="route-tailnet-title">
++          <div className="flex flex-wrap items-baseline justify-between gap-3">
++            <h2 id="route-tailnet-title" className="text-[15px] font-semibold">
++              Tailnet
++            </h2>
++            {joined && (
++              <span className="text-xs text-muted-foreground">
++                Connected <LocalTime value={joined} />
++              </span>
++            )}
++          </div>
++          {mine.length === 0 ? (
++            <p className="text-sm text-muted-foreground">
++              Join your tailnet on{" "}
++              <Link
++                to="/org/$organizationSlug/apps/$appId"
++                params={{ organizationSlug, appId: app }}
++                search={{ view: "accounts" }}
++                className="underline underline-offset-4"
++              >
++                Accounts
++              </Link>{" "}
++              to send traffic through your exit nodes.
++            </p>
++          ) : (
++            <ul className="divide-y rounded-lg border">
++              {mine.map((route) => (
++                <DeviceRow key={route.account} route={route} />
++              ))}
++            </ul>
++          )}
++        </section>
++        {mine.map((route) => (
++          <RouteSettings
++            key={route.account}
++            route={route}
++            titled={mine.length > 1}
++            poolName={(pool) =>
++              directory.apps.find((entry) => entry.app.id === pool)?.app.name ?? "a pool"
++            }
++            added={added[route.account]}
++            onAdded={(policy) =>
++              setAdded((current) =>
++                policy === undefined
++                  ? Object.fromEntries(
++                      Object.entries(current).filter(([account]) => account !== route.account),
++                    )
++                  : { ...current, [route.account]: policy },
++              )
++            }
++            defaultRule={rules.find(
++              (rule) =>
++                rule.origin === "default" && !rule.revoked && routeOf(rule) === route.account,
++            )}
++          />
++        ))}
++        {mine.length > 0 && <RouteRules rules={rules} routes={routes} directory={directory} />}
++      </div>
++    </div>
++  );
++}
++
++const routeOf = (rule: RoutePolicy) => (rule.route === "direct" ? undefined : rule.route.account);
++
++function DeviceRow({ route }: { readonly route: RouteOffer }) {
++  const { reading } = route;
++  const signedIn = routeCondition(reading) !== "signin";
++  return (
++    <li className="flex items-center gap-3 px-4 py-3">
++      <div className="grid min-w-0 flex-1 gap-0.5">
++        <p className="break-words text-sm font-medium">{route.label}</p>
++        <p className="text-xs text-muted-foreground">
++          {reading.deviceName !== null && `Signalbox is device ${reading.deviceName}`}
++          {reading.deviceName !== null && reading.keyExpiry !== null && " · "}
++          {reading.keyExpiry !== null && (
++            <>
++              {signedIn ? "key renews " : "key expired "}
++              <RouteDay at={reading.keyExpiry} />
++            </>
++          )}
++        </p>
++      </div>
++      <span
++        className={cn(
++          "flex shrink-0 items-center gap-2 text-[13px]",
++          signedIn ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700",
++        )}
++      >
++        <RouteDot tone={signedIn ? "good" : "warn"} />
++        {signedIn ? "Connected" : "Signed out"}
++      </span>
++    </li>
++  );
++}
++
++/** One route's exit picker, its switch and the when-down choice. */
++function RouteSettings({
++  route,
++  titled,
++  poolName,
++  added,
++  onAdded,
++  defaultRule,
++}: {
++  readonly route: RouteOffer;
++  readonly titled: boolean;
++  readonly poolName: (pool: string) => string;
++  /** Set right after this page switched the route on; the reading then shows here. */
++  readonly added: RoutePolicy | undefined;
++  readonly onAdded: (policy: RoutePolicy | undefined) => void;
++  readonly defaultRule: RoutePolicy | undefined;
++}) {
++  const { organization } = useOrganizationRoute();
++  const switchOn = useAtomSet(switchRouteOnAtom(organization), { mode: "promiseExit" });
++  const switchOff = useAtomSet(switchRouteOffAtom(organization), { mode: "promiseExit" });
++  const setRoute = useAtomSet(setRouteAtom(organization), { mode: "promiseExit" });
++  // An exits read that failed hides the selection too, so the reading says whether it's on.
++  const on =
++    route.exit !== null || (route.exits === null && routeCondition(route.reading) !== "off");
++  const [picked, setPicked] = useState<string | null>(route.exit?.id ?? null);
++  const [pending, setPending] = useState(false);
++  const [error, setError] = useState<string>();
++  const selected = on ? (route.exit?.id ?? null) : picked;
++  // While the exits can't be read, the switch stays, named by the gateway's last word.
++  const exit =
++    route.exits?.find((entry) => entry.id === selected) ??
++    route.exit ??
++    (on ? { id: null, name: exitName(route) } : undefined);
++  const stops = unsupportedNote(route.unsupported, poolName);
++  const run = async <A,>(
++    step: () => Promise<Exit.Exit<A, HostedError>>,
++    expected: (cause: Cause.Cause<HostedError>) => boolean = () => false,
++  ) => {
++    setPending(true);
++    setError(undefined);
++    const result = await step();
++    setPending(false);
++    if (Exit.isFailure(result) && !expected(result.cause)) setError(appError(result.cause));
++    return result;
++  };
++  const choose = (whenDown: RouteWhenDown) =>
++    void run(() => setRoute({ account: route.account, exitId: route.exit?.id ?? null, whenDown }));
++  return (
++    <section
++      id={routeSectionId(route)}
++      className="grid scroll-mt-24 gap-3"
++      aria-labelledby={`${routeSectionId(route)}-title`}
++    >
++      <div className="flex flex-wrap items-baseline justify-between gap-3">
++        <h2 id={`${routeSectionId(route)}-title`} className="text-[15px] font-semibold">
++          {titled ? `Routes · ${route.label}` : "Routes"}
++        </h2>
++        <span className="text-xs text-muted-foreground">
++          Exit nodes your tailnet offers · checked <RouteMoment at={route.reading.checkedAt} />
++        </span>
++      </div>
++      <p className="text-sm text-muted-foreground">
++        Pick the device Signalbox's traffic leaves from.
++      </p>
++      <ExitPicker
++        exits={route.exits}
++        selectedName={route.reading.exitName}
++        selected={selected}
++        disabled={pending}
++        label={`Exit node for ${route.label}`}
++        onSelect={(id) => {
++          if (!on) return setPicked(id);
++          void run(() =>
++            setRoute({ account: route.account, exitId: id, whenDown: route.whenDown }),
++          );
++        }}
++      />
++      {exit !== undefined && (
++        <div className="grid gap-3 rounded-lg border px-4 py-3.5">
++          <div className="flex items-start gap-3">
++            <div className="grid min-w-0 flex-1 gap-0.5">
++              <p className="text-sm font-medium">Send everything through {exit.name}</p>
++              <p className="text-xs text-muted-foreground">
++                Models and tools Signalbox calls leave from {exit.name} instead of Signalbox's own
++                address.
++              </p>
++              {stops !== undefined && (
++                <p className="text-xs text-amber-700 dark:text-amber-400">{stops}</p>
++              )}
++            </div>
++            <Switch
++              checked={on}
++              disabled={pending}
++              aria-label={`Send everything through ${exit.name}`}
++              onCheckedChange={async (checked) => {
++                if (!checked) {
++                  const off = await run(() => switchOff({ account: route.account }));
++                  if (Exit.isSuccess(off)) {
++                    onAdded(undefined);
++                    setPicked(exit.id ?? null);
++                  }
++                  return;
++                }
++                const exitId = exit.id;
++                if (exitId === null) return;
++                const result = await run(
++                  () => switchOn({ account: route.account, exitId, whenDown: "stop" }),
++                  overtaken,
++                );
++                if (Exit.isSuccess(result)) onAdded(result.value);
++              }}
++            />
++          </div>
++          {/* Changing when-down keeps the exit, so it waits until the exit is known again. */}
++          {on && exit.id !== null && (
++            <WhenDownChoice
++              exit={exit.name}
++              group={route.account}
++              value={route.whenDown}
++              disabled={pending}
++              onChange={choose}
++            />
++          )}
++        </div>
++      )}
++      {error && (
++        <p role="alert" className="text-sm text-destructive">
++          {error}
++        </p>
++      )}
++      {on && added !== undefined && (
++        <>
++          <RouteReadingCard route={route} />
++          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 shadow-xs">
++            <p className="text-sm">
++              Added a rule: Everything → {exitName(route)},{" "}
++              {route.whenDown === "stop" ? "stop when down" : "direct when down"}.
++            </p>
++            <a
++              href={`#${routeRuleAnchor((defaultRule ?? added).id)}`}
++              className="inline-flex items-center gap-1.5 text-[13px] font-medium"
++            >
++              Open in Rules <span aria-hidden>↓</span>
++            </a>
++          </div>
++        </>
++      )}
++    </section>
++  );
++}
++
++function WhenDownChoice({
++  exit,
++  group,
++  value,
++  disabled,
++  onChange,
++}: {
++  readonly exit: string;
++  /** The route's account, so two routes through same-named exits keep separate choices. */
++  readonly group: string;
++  readonly value: RouteWhenDown;
++  readonly disabled: boolean;
++  readonly onChange: (value: RouteWhenDown) => void;
++}) {
++  const options = [
++    {
++      value: "stop",
++      title: "Stop",
++      recommended: true,
++      body: "Models and tools pause until the route is back. Nothing leaves from Signalbox's own address.",
++    },
++    {
++      value: "direct",
++      title: "Use the direct connection",
++      recommended: false,
++      body: `Work keeps going from Signalbox's own address until ${exit} is back.`,
++    },
++  ] as const;
++  return (
++    <fieldset className="grid gap-2">
++      <legend className="mb-2 text-xs text-muted-foreground">When {exit} is down</legend>
++      <div className="grid gap-2 sm:grid-cols-2">
++        {options.map((option) => (
++          <label
++            key={option.value}
++            className={cn(
++              "flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 has-disabled:cursor-default",
++              value === option.value && "border-foreground ring-1 ring-foreground",
++            )}
++          >
++            <input
++              type="radio"
++              name={`when-down-${group}`}
++              className="mt-1 accent-foreground"
++              checked={value === option.value}
++              disabled={disabled}
++              onChange={() => onChange(option.value)}
++            />
++            <span className="grid gap-1">
++              <span className="flex items-center gap-2 text-sm">
++                {option.title}
++                {option.recommended && <Badge>Recommended</Badge>}
++              </span>
++              <span className="text-xs text-muted-foreground">{option.body}</span>
++            </span>
++          </label>
++        ))}
++      </div>
++    </fieldset>
++  );
++}
+diff --git a/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx b/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx
+@@ -0,0 +1,99 @@
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++
++type RouteExit = NonNullable<RouteOffer["exits"]>[number];
++import { cn } from "@executor-js/ui/lib/utils";
++import { RelativeMoment, RouteDot, RouteMoment } from "./route-reading.tsx";
++
++/** An exit's presence as its row says it: online now, or since when it went quiet. */
++function Presence({ exit }: { readonly exit: RouteExit }) {
++  if (exit.online)
++    return exit.lastSeen === null ? (
++      <>Online · seen just now</>
++    ) : (
++      <>
++        Online · seen <RelativeMoment at={exit.lastSeen} />
++      </>
++    );
++  return exit.lastSeen === null ? (
++    <>Offline</>
++  ) : (
++    <>
++      Offline since <RouteMoment at={exit.lastSeen} />
++    </>
++  );
++}
++
++/**
++ * The exits a route can leave through, one radio row each. Offline exits can't be picked; the
++ * selected one that went offline stays marked, in red, so the person sees why work paused.
++ */
++export function ExitPicker({
++  exits,
++  selectedName = null,
++  selected,
++  current = selected,
++  disabled,
++  label,
++  onSelect,
++}: {
++  /** Null when the gateway couldn't list them: unknown, not none. */
++  readonly exits: readonly RouteExit[] | null;
++  /** The exit the route is set to, by the gateway's last word, for when the list can't be read. */
++  readonly selectedName?: string | null;
++  readonly selected: string | null;
++  /** The exit the route uses now, when the picker is choosing a different one. */
++  readonly current?: string | null;
++  readonly disabled: boolean;
++  readonly label: string;
++  readonly onSelect: (id: string) => void;
++}) {
++  if (exits === null)
++    return (
++      <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">
++        The exit nodes can't be read right now.
++        {selectedName !== null && ` This route is set to ${selectedName}.`} They show here again
++        once Signalbox reaches your tailnet.
++      </p>
++    );
++  if (exits.length === 0)
++    return (
++      <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">
++        Your tailnet offers no exit nodes yet. Turn on an exit node in Tailscale, and it shows here.
++      </p>
++    );
++  return (
++    <div role="radiogroup" aria-label={label} className="divide-y rounded-lg border">
++      {exits.map((exit) => {
++        const checked = exit.id === selected;
++        const blocked = !exit.online;
++        return (
++          <div key={exit.id}>
++            <label
++              className={cn(
++                "flex cursor-pointer items-center gap-3 px-4 py-3",
++                checked && "bg-muted/60",
++                blocked && "cursor-default opacity-55",
++              )}
++            >
++              <input
++                type="radio"
++                name={label}
++                className="size-4 accent-foreground"
++                checked={checked}
++                disabled={disabled || blocked}
++                onChange={() => onSelect(exit.id)}
++              />
++              <span className="grid min-w-0 flex-1 gap-0.5">
++                <span className="break-words text-sm font-medium">{exit.name}</span>
++                <span className="text-xs text-muted-foreground">
++                  <Presence exit={exit} />
++                </span>
++              </span>
++              <RouteDot tone={exit.online ? "good" : exit.id === current ? "bad" : "off"} />
++            </label>
++          </div>
++        );
++      })}
++    </div>
++  );
++}
+diff --git a/apps/hosted/web/src/implementation/pages/route-rules.tsx b/apps/hosted/web/src/implementation/pages/route-rules.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-rules.tsx
+@@ -0,0 +1,206 @@
++import { useEffect, useState } from "react";
++import { useAtomSet } from "@effect/atom-react";
++import type { RouteOffer, RoutePolicy } from "@executor-js/hosted-server/route-policies";
++import type { ResourceDirectory } from "@executor-js/hosted-server/resource-access";
++import { Badge } from "@executor-js/ui/components/badge";
++import { Button } from "@executor-js/ui/components/button";
++import { LocalTime } from "@executor-js/ui/components/local-time";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import {
++  revokeRoutePolicyAtom,
++  routePolicyHistoryAtom,
++  switchRouteOffAtom,
++} from "../../contracts/route-policies.ts";
++import { PolicyRuleRow } from "./tool-policies.tsx";
++import { PolicyHistory } from "./tool-policy-history.tsx";
++import { RouteRuleEditor, routeOffHint } from "./route-rule-editor.tsx";
++import { exitName, routeOff } from "./route-reading.tsx";
++
++type Directory = typeof ResourceDirectory.Type;
++
++/** The fragment that opens the Rules list on one rule, from anywhere that links to it. */
++export const routeRuleAnchor = (policy: string) => `route-rule-${policy}`;
++export const routeRulesAnchor = "route-rules";
++const routeAccount = (rule: RoutePolicy) =>
++  rule.route === "direct" ? undefined : rule.route.account;
++
++export const routeLabel = (routes: readonly RouteOffer[], route: RoutePolicy["route"]) => {
++  if (route === "direct") return "Direct";
++  const offer = routes.find((entry) => entry.account === route.account);
++  return offer === undefined
++    ? "A route you no longer have"
++    : routeOff(offer)
++      ? `${offer.label} · off, so its calls are paused`
++      : `${offer.label} via ${exitName(offer)}`;
++};
++
++export function targetLabel(directory: Directory, rule: Pick<RoutePolicy, "target" | "workflow">) {
++  const target = rule.target;
++  const covers =
++    target.kind === "app"
++      ? (directory.apps.find((entry) => entry.app.id === target.app)?.app.name ?? "An app")
++      : target.kind === "account"
++        ? (directory.accounts.find((entry) => entry.account.id === target.account)?.account.label ??
++          "An account")
++        : rule.workflow === undefined
++          ? "Everything"
++          : undefined;
++  return [covers, rule.workflow === undefined ? undefined : `Workflow · ${rule.workflow}`]
++    .filter(Boolean)
++    .join(" · ");
++}
++
++/** The Rules list on a route-offering app's page: which calls take which route. */
++export function RouteRules({
++  rules,
++  routes,
++  directory,
++}: {
++  readonly rules: readonly RoutePolicy[];
++  readonly routes: readonly RouteOffer[];
++  readonly directory: Directory;
++}) {
++  const { organization } = useOrganizationRoute();
++  const revoke = useAtomSet(revokeRoutePolicyAtom(organization), { mode: "promiseExit" });
++  const switchOff = useAtomSet(switchRouteOffAtom(organization), { mode: "promiseExit" });
++  const [editing, setEditing] = useState<RoutePolicy | "new">();
++  const [showRevoked, setShowRevoked] = useState(false);
++  const focused = useFocusedRule();
++  // Rules appear once there is one; switching a route on writes the first.
++  if (rules.length === 0 && editing === undefined) return null;
++  const shown = rules
++    .filter((rule) => showRevoked || !rule.revoked)
++    .toSorted((a, b) => Number(b.origin === "default") - Number(a.origin === "default"));
++  return (
++    <section
++      id={routeRulesAnchor}
++      className="grid scroll-mt-24 gap-3"
++      aria-labelledby="route-rules-title"
++    >
++      <div className="flex flex-wrap items-center justify-between gap-3">
++        <h2 id="route-rules-title" className="text-[15px] font-semibold">
++          Rules
++        </h2>
++        <Button
++          variant="outline"
++          size="sm"
++          onClick={() => setEditing("new")}
++          disabled={editing !== undefined}
++        >
++          New rule
++        </Button>
++      </div>
++      <p className="text-sm text-muted-foreground">
++        Which route each app, account or workflow takes. With no more specific rule, Everything
++        applies.
++      </p>
++      {editing !== undefined && (
++        <RouteRuleEditor
++          key={editing === "new" ? "new" : editing.id}
++          {...(editing === "new" ? {} : { policy: editing })}
++          routes={routes}
++          directory={directory}
++          onDone={() => setEditing(undefined)}
++        />
++      )}
++      {shown.length === 0 ? (
++        <p className="text-sm text-muted-foreground">
++          Every rule here is revoked. Show revoked to restore one.
++        </p>
++      ) : (
++        <ul className="divide-y rounded-lg border" aria-label="Route rules">
++          {shown.map((rule) => {
++            // Restoring the Default through a switched-off route would refuse every call.
++            const offRoute =
++              rule.revoked &&
++              rule.origin === "default" &&
++              routes.some((route) => route.account === routeAccount(rule) && routeOff(route));
++            return (
++              <PolicyRuleRow
++                key={rule.id}
++                id={routeRuleAnchor(rule.id)}
++                highlighted={focused === rule.id || (editing !== "new" && editing?.id === rule.id)}
++                title={targetLabel(directory, rule)}
++                badge={rule.origin === "default" ? <Badge>Default</Badge> : undefined}
++                detail={
++                  rule.revoked ? (
++                    offRoute ? (
++                      `Revoked · ${routeOffHint}`
++                    ) : (
++                      "Revoked"
++                    )
++                  ) : (
++                    <>
++                      <p>{routeLabel(routes, rule.route)}</p>
++                      {rule.origin === "default" && (
++                        <p>
++                          Created when you switched routing on ·{" "}
++                          <LocalTime value={rule.updatedAt} />
++                        </p>
++                      )}
++                    </>
++                  )
++                }
++                canEdit
++                editBlocked={offRoute}
++                revoked={rule.revoked}
++                editing={editing === "new" || (editing !== undefined && editing.id === rule.id)}
++                onEdit={() => setEditing(rule)}
++                onRevoke={() =>
++                  // The default rule is the switch: revoking it switches the route off in order.
++                  rule.origin === "default" && rule.route !== "direct"
++                    ? switchOff({ account: rule.route.account })
++                    : revoke({ id: rule.id, revision: rule.revision })
++                }
++                history={
++                  <PolicyHistory
++                    page={(after) =>
++                      routePolicyHistoryAtom({
++                        organization,
++                        policy: rule.id,
++                        ...(after === undefined ? {} : { after }),
++                      })
++                    }
++                  />
++                }
++              />
++            );
++          })}
++        </ul>
++      )}
++      <div className="flex flex-wrap items-center justify-between gap-3">
++        <p className="text-xs text-muted-foreground">
++          Exit node and when-down are set per route, under Routes above.
++        </p>
++        <Button
++          variant="ghost"
++          size="sm"
++          aria-pressed={showRevoked}
++          onClick={() => setShowRevoked(!showRevoked)}
++        >
++          {showRevoked ? "Hide revoked" : "Show revoked"}
++        </Button>
++      </div>
++    </section>
++  );
++}
++
++/** The rule a link opened the page on, by its fragment; it scrolls into view once. */
++function useFocusedRule() {
++  const [focused, setFocused] = useState<string>();
++  useEffect(() => {
++    const read = () => {
++      const hash = window.location.hash.slice(1);
++      const id = hash.startsWith("route-rule-") ? hash.slice("route-rule-".length) : undefined;
++      setFocused(id);
++      if (hash === "") return;
++      requestAnimationFrame(() =>
++        document.getElementById(hash)?.scrollIntoView({ block: "center" }),
++      );
++    };
++    read();
++    window.addEventListener("hashchange", read);
++    return () => window.removeEventListener("hashchange", read);
++  }, []);
++  return focused;
++}
+diff --git a/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx b/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx
+@@ -0,0 +1,260 @@
++import { useState } from "react";
++import { useAtomSet } from "@effect/atom-react";
++import { Exit } from "effect";
++import type { AccountId, AppId } from "@executor-js/sdk";
++import type { ResourceDirectory } from "@executor-js/hosted-server/resource-access";
++import type {
++  RouteOffer,
++  RoutePolicy,
++  RoutePolicyValues,
++} from "@executor-js/hosted-server/route-policies";
++import { Input } from "@executor-js/ui/components/input";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectSeparator,
++  SelectTrigger,
++  SelectValue,
++} from "@executor-js/ui/components/select";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import { saveRoutePolicyAtom } from "../../contracts/route-policies.ts";
++import { appError } from "../../contracts/errors.ts";
++import { PolicyEditorFooter } from "./tool-policy-editor.tsx";
++import { exitName, routeOff } from "./route-reading.tsx";
++
++/** Said where a rule would send calls through a switched-off route, which refuses them all. */
++export const routeOffHint = "This route is off. Switch it on under Routes first.";
++
++type Scope = "everything" | "app" | "account" | "workflow";
++const scopes: Readonly<Record<Scope, string>> = {
++  everything: "Everything",
++  app: "An app",
++  account: "An account",
++  workflow: "A workflow",
++};
++const isScope = (value: string): value is Scope => Object.hasOwn(scopes, value);
++
++/** Said wherever a route can carry calls made with a subscription teammates share. */
++export const teammatesNote =
++  "Calls your teammates make with this subscription also go through your exit node. It sees where they go and how much, not what they say.";
++
++const scopeOf = (policy: RoutePolicy | undefined): Scope =>
++  policy === undefined
++    ? "everything"
++    : policy.target.kind === "everything"
++      ? policy.workflow === undefined
++        ? "everything"
++        : "workflow"
++      : policy.target.kind;
++const routeValue = (route: RoutePolicy["route"] | undefined) =>
++  route === undefined ? "" : route === "direct" ? "direct" : route.account;
++
++/** Its draft and base revision survive failed saves and background list refreshes. */
++export function RouteRuleEditor({
++  policy,
++  routes,
++  directory,
++  onDone,
++}: {
++  readonly policy?: RoutePolicy;
++  readonly routes: readonly RouteOffer[];
++  readonly directory: typeof ResourceDirectory.Type;
++  readonly onDone: () => void;
++}) {
++  const { organization } = useOrganizationRoute();
++  const save = useAtomSet(saveRoutePolicyAtom(organization), { mode: "promiseExit" });
++  const initial = (): {
++    scope: Scope;
++    app: AppId | undefined;
++    account: AccountId | undefined;
++    route: string;
++    workflow: string;
++  } => ({
++    scope: scopeOf(policy),
++    app: policy?.target.kind === "app" ? policy.target.app : undefined,
++    account: policy?.target.kind === "account" ? policy.target.account : undefined,
++    route: routeValue(policy?.route) || routes[0]?.account || "direct",
++    workflow: policy?.workflow ?? "",
++  });
++  const [draft, setDraft] = useState(initial);
++  const [pending, setPending] = useState(false);
++  const [error, setError] = useState<string>();
++  const set = (change: Partial<ReturnType<typeof initial>>) =>
++    setDraft((current) => ({ ...current, ...change }));
++  const apps = directory.apps.filter((entry) => entry.access.canUse || entry.access.canManage);
++  const accounts = directory.accounts.filter((entry) => entry.access.canUse);
++  const chosen = routes.find((entry) => entry.account === draft.route);
++  return (
++    <form
++      className="grid gap-4 rounded-lg border p-4"
++      aria-label={policy ? "Edit route rule" : "New route rule"}
++      onSubmit={async (event) => {
++        event.preventDefault();
++        setError(undefined);
++        const workflow = draft.workflow.trim();
++        let target: RoutePolicyValues["target"];
++        if (draft.scope === "app") {
++          if (draft.app === undefined) return setError("Choose an app.");
++          target = { kind: "app", app: draft.app };
++        } else if (draft.scope === "account") {
++          if (draft.account === undefined) return setError("Choose an account.");
++          target = { kind: "account", account: draft.account };
++        } else {
++          if (draft.scope === "workflow" && workflow === "")
++            return setError("Enter the workflow's exact name.");
++          target = { kind: "everything" };
++        }
++        // A rule through a route the person no longer has is never saved as direct by accident.
++        if (chosen === undefined && draft.route !== "direct")
++          return setError("Choose a route, or Direct.");
++        if (chosen !== undefined && routeOff(chosen)) return setError(routeOffHint);
++        setPending(true);
++        const result = await save({
++          target,
++          route: chosen === undefined ? "direct" : { account: chosen.account },
++          origin: policy?.origin ?? "person",
++          ...(workflow === "" ? {} : { workflow }),
++          ...(policy === undefined ? {} : { id: policy.id, revision: policy.revision }),
++        });
++        setPending(false);
++        if (Exit.isFailure(result)) setError(appError(result.cause));
++        else onDone();
++      }}
++    >
++      <h3 className="text-sm font-medium">
++        {policy?.revoked ? "Restore route rule" : policy ? "Edit route rule" : "New route rule"}
++      </h3>
++      <div className="grid gap-3 sm:grid-cols-2">
++        <label className="grid content-start gap-1 text-sm [&_[data-slot=select-trigger]]:w-full">
++          Applies to
++          <Select
++            value={draft.scope}
++            disabled={pending}
++            onValueChange={(value) => {
++              if (isScope(value)) set({ scope: value, app: undefined, account: undefined });
++            }}
++          >
++            <SelectTrigger aria-label="Applies to">
++              <SelectValue />
++            </SelectTrigger>
++            <SelectContent>
++              {Object.entries(scopes).map(([value, label]) => (
++                <SelectItem key={value} value={value}>
++                  {label}
++                </SelectItem>
++              ))}
++            </SelectContent>
++          </Select>
++        </label>
++        <label className="grid content-start gap-1 text-sm [&_[data-slot=select-trigger]]:w-full">
++          Route
++          <Select value={draft.route} disabled={pending} onValueChange={(route) => set({ route })}>
++            <SelectTrigger aria-label="Route">
++              <SelectValue />
++            </SelectTrigger>
++            <SelectContent>
++              {routes.map((offer) => (
++                <SelectItem key={offer.account} value={offer.account}>
++                  <span className="flex w-full items-center justify-between gap-6">
++                    <span>
++                      {offer.label} · {routeOff(offer) ? "off" : `via ${exitName(offer)}`}
++                    </span>
++                    <span className="text-xs text-muted-foreground">
++                      {offerApp(directory, offer)}
++                    </span>
++                  </span>
++                </SelectItem>
++              ))}
++              {routes.length > 0 && <SelectSeparator />}
++              <SelectItem value="direct">
++                <span className="flex w-full items-center justify-between gap-6">
++                  <span>Direct</span>
++                  <span className="text-xs text-muted-foreground">Signalbox's own address</span>
++                </span>
++              </SelectItem>
++            </SelectContent>
++          </Select>
++          {chosen?.sharesWithTeammates === true && (
++            <span className="text-xs text-muted-foreground">{teammatesNote}</span>
++          )}
++        </label>
++        {draft.scope === "app" && (
++          <label className="grid content-start gap-1 text-sm [&_[data-slot=select-trigger]]:w-full">
++            App
++            <Select
++              value={draft.app ?? ""}
++              disabled={pending}
++              onValueChange={(value) =>
++                set({ app: apps.find((entry) => entry.app.id === value)?.app.id })
++              }
++            >
++              <SelectTrigger aria-label="App">
++                <SelectValue placeholder="Choose an app" />
++              </SelectTrigger>
++              <SelectContent>
++                {apps.map((entry) => (
++                  <SelectItem key={entry.app.id} value={entry.app.id}>
++                    {entry.app.name}
++                  </SelectItem>
++                ))}
++              </SelectContent>
++            </Select>
++          </label>
++        )}
++        {draft.scope === "account" && (
++          <label className="grid content-start gap-1 text-sm [&_[data-slot=select-trigger]]:w-full">
++            Account
++            <Select
++              value={draft.account ?? ""}
++              disabled={pending}
++              onValueChange={(value) =>
++                set({
++                  account: accounts.find((entry) => entry.account.id === value)?.account.id,
++                })
++              }
++            >
++              <SelectTrigger aria-label="Account">
++                <SelectValue placeholder="Choose an account" />
++              </SelectTrigger>
++              <SelectContent>
++                {accounts.map((entry) => (
++                  <SelectItem key={entry.account.id} value={entry.account.id}>
++                    {entry.account.label}
++                  </SelectItem>
++                ))}
++              </SelectContent>
++            </Select>
++          </label>
++        )}
++      </div>
++      <label className="grid gap-1 text-sm">
++        {draft.scope === "workflow" ? "Workflow" : "Workflow restriction"}
++        <Input
++          value={draft.workflow}
++          onChange={(event) => set({ workflow: event.target.value })}
++          disabled={pending}
++          required={draft.scope === "workflow"}
++          placeholder={
++            draft.scope === "workflow" ? "Exact workflow name" : "All workflows and ordinary calls"
++          }
++        />
++      </label>
++      <p className="text-xs text-muted-foreground">
++        More specific rules take priority: a workflow, account or app rule overrides Everything. App
++        blocks and account access still apply.
++      </p>
++      <PolicyEditorFooter
++        error={error}
++        pending={pending}
++        restoring={policy?.revoked === true}
++        onCancel={onDone}
++        {...(policy ? { onReset: () => setDraft(initial()) } : {})}
++      />
++    </form>
++  );
++}
++
++/** The app whose account offers the route, which the picker names beside it. */
++const offerApp = (directory: typeof ResourceDirectory.Type, offer: RouteOffer) =>
++  directory.apps.find((entry) => entry.linkedAccounts.includes(offer.account))?.app.name ?? "";
+diff --git a/apps/hosted/web/src/implementation/pages/route-blocker.tsx b/apps/hosted/web/src/implementation/pages/route-blocker.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-blocker.tsx
+@@ -0,0 +1,284 @@
++import { useEffect, useState } from "react";
++import { useAtomSet } from "@effect/atom-react";
++import { Option, Exit } from "effect";
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++import { Badge } from "@executor-js/ui/components/badge";
++import { Button } from "@executor-js/ui/components/button";
++import { AppIcon } from "@executor-js/ui/dashboard/common";
++import { useQuery } from "@executor-js/ui/dashboard/context";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import { appError, type HostedError } from "../../contracts/errors.ts";
++import { resourceDirectoryAtom } from "../../contracts/resource-access.ts";
++import {
++  offeredRoutesAtom,
++  routePoliciesAtom,
++  setRouteAtom,
++  switchRouteOffAtom,
++} from "../../contracts/route-policies.ts";
++import { ExitPicker } from "./route-exit-picker.tsx";
++import { OffRouteBlocker } from "./route-off-blocker.tsx";
++import {
++  RouteDay,
++  RouteMoment,
++  exitName,
++  gatewayAnswered,
++  routeCondition,
++  routeOff,
++  rulesThrough,
++} from "./route-reading.tsx";
++
++const isToday = (at: number) => new Date(at).toDateString() === new Date().toDateString();
++const exitReasons = new Set(["route_exit_offline", "route_exit_unreachable", "route_exit_missing"]);
++// Wait answers this outage only: a route back up forgets it, so the next outage asks again.
++const waitedKey = (account: string) => `route-wait:${account}`;
++const storage = () => {
++  try {
++    return window.localStorage;
++  } catch {
++    return undefined;
++  }
++};
++const waited = (route: RouteOffer) => {
++  try {
++    return storage()?.getItem(waitedKey(route.account)) === (route.reading.reason ?? "down");
++  } catch {
++    return false;
++  }
++};
++const forget = (account: string) => {
++  try {
++    storage()?.removeItem(waitedKey(account));
++  } catch {
++    // Nothing stored, nothing to forget.
++  }
++};
++
++/**
++ * The routes that need their person: down while their when-down choice is Stop and a rule sends
++ * calls through them, so work is paused until someone acts. Read from the routes and rules, so
++ * one clears once its route is back. Direct (route down) never raises one; it shows only as the
++ * reading, and a route no rule uses pauses nothing.
++ */
++export function useRouteBlockers() {
++  const { organization } = useOrganizationRoute();
++  const offered = useQuery(offeredRoutesAtom(organization));
++  const rules = useQuery(routePoliciesAtom(organization));
++  const directory = useQuery(resourceDirectoryAtom(organization));
++  const [, rerender] = useState(0);
++  const used = new Set(
++    Option.isSome(rules.data)
++      ? rules.data.value.policies.flatMap((rule) =>
++          rule.revoked || rule.route === "direct" ? [] : [rule.route.account],
++        )
++      : [],
++  );
++  const all = Option.isNone(offered.data) ? [] : offered.data.value.routes;
++  const paused = all.filter(
++    (route) =>
++      routeCondition(route.reading) === "paused" &&
++      route.whenDown === "stop" &&
++      used.has(route.account),
++  );
++  const recovered = all.filter((route) => !paused.includes(route));
++  const recoveredKey = recovered.map((route) => route.account).join(",");
++  useEffect(() => {
++    for (const account of recoveredKey.split(",")) if (account !== "") forget(account);
++  }, [recoveredKey]);
++  const routes = paused.filter((route) => !waited(route));
++  // Switched off while a rule still sends calls through it: refused until someone acts, and no
++  // Wait, because nothing clears it by itself.
++  const policies = Option.isSome(rules.data) ? rules.data.value.policies : [];
++  const off = all
++    .filter((route) => routeOff(route) && used.has(route.account))
++    .map((route) => ({ route, rules: rulesThrough(policies, route.account) }));
++  const appOf = (route: RouteOffer) =>
++    Option.isSome(directory.data)
++      ? directory.data.value.apps.find((entry) => entry.linkedAccounts.includes(route.account))?.app
++      : undefined;
++  const wait = (route: RouteOffer) => {
++    try {
++      storage()?.setItem(waitedKey(route.account), route.reading.reason ?? "down");
++    } catch {
++      // Without storage the card stays; waiting needs nothing from the person.
++    }
++    rerender((count) => count + 1);
++  };
++  return { routes, off, count: routes.length + off.length, appOf, wait };
++}
++
++export function RouteBlockers({
++  blockers,
++}: {
++  readonly blockers: ReturnType<typeof useRouteBlockers>;
++}) {
++  return (
++    <section className="grid gap-3" aria-labelledby="blockers-title">
++      <div className="flex items-baseline justify-between">
++        <h2 id="blockers-title" className="text-[15px] font-semibold">
++          Blockers
++        </h2>
++        <span className="text-xs text-muted-foreground">{blockers.count}</span>
++      </div>
++      {blockers.routes.map((route) => (
++        <RouteBlocker
++          key={route.account}
++          route={route}
++          app={blockers.appOf(route)}
++          onWait={() => blockers.wait(route)}
++        />
++      ))}
++      {blockers.off.map(({ route, rules }) => (
++        <OffRouteBlocker
++          key={route.account}
++          route={route}
++          rules={rules}
++          app={blockers.appOf(route)}
++        />
++      ))}
++    </section>
++  );
++}
++
++function RouteBlocker({
++  route,
++  app,
++  onWait,
++}: {
++  readonly route: RouteOffer;
++  readonly app: Parameters<typeof AppIcon>[0]["app"] | undefined;
++  readonly onWait: () => void;
++}) {
++  const { organization } = useOrganizationRoute();
++  const setRoute = useAtomSet(setRouteAtom(organization), { mode: "promiseExit" });
++  const switchOff = useAtomSet(switchRouteOffAtom(organization), { mode: "promiseExit" });
++  const [picking, setPicking] = useState(false);
++  const [picked, setPicked] = useState<string | null>(null);
++  const [pending, setPending] = useState(false);
++  const [error, setError] = useState<string>();
++  const exit = exitName(route);
++  const run = async (step: () => Promise<Exit.Exit<unknown, HostedError>>) => {
++    setPending(true);
++    setError(undefined);
++    const result = await step();
++    setPending(false);
++    if (Exit.isFailure(result)) setError(appError(result.cause));
++    else setPicking(false);
++  };
++  const choice = route.exits?.find((entry) => entry.id === picked);
++  const selected = route.exit;
++  return (
++    <article
++      aria-label="Route down"
++      className="grid gap-4 rounded-xl border border-destructive/30 p-4 sm:p-5"
++    >
++      <div className="flex gap-3">
++        {app !== undefined && <AppIcon app={app} />}
++        <div className="grid min-w-0 gap-1">
++          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
++            <Badge className="bg-destructive/10 text-destructive">Blocker</Badge>
++            <span>
++              {app?.name ?? "Tailscale"}
++              {gatewayAnswered(route.reading) && (
++                <>
++                  {" · since "}
++                  <RouteMoment at={route.reading.since} />
++                </>
++              )}
++              {gatewayAnswered(route.reading) && isToday(route.reading.since) && (
++                <>
++                  {" · "}
++                  <RouteDay at={route.reading.since} />
++                </>
++              )}
++            </span>
++          </p>
++          <h3 className="text-[15px] font-medium">
++            {route.reading.reason !== null && exitReasons.has(route.reading.reason)
++              ? "Your exit node is offline. Models and tools are paused."
++              : "Your route is down. Models and tools are paused."}
++          </h3>
++          <p className="text-sm text-muted-foreground">
++            {gatewayAnswered(route.reading)
++              ? `${exit} stopped answering.`
++              : "Signalbox can't reach the route right now."}{" "}
++            Nothing leaves from Signalbox's own address.
++          </p>
++        </div>
++      </div>
++      {picking ? (
++        <div className="grid gap-3 rounded-lg border p-4">
++          <p className="text-sm font-medium">Send everything through</p>
++          <ExitPicker
++            exits={route.exits}
++            selectedName={route.reading.exitName}
++            selected={picked}
++            current={route.exit?.id ?? null}
++            disabled={pending}
++            label={`New exit node for ${route.label}`}
++            onSelect={setPicked}
++          />
++          <p className="text-xs text-muted-foreground">
++            Changes the exit node for this route. Switch back any time from Routes in the Tailscale
++            app.
++          </p>
++          <div className="flex flex-wrap gap-2">
++            <Button
++              disabled={pending || choice === undefined}
++              onClick={() =>
++                choice &&
++                void run(() =>
++                  setRoute({ account: route.account, exitId: choice.id, whenDown: route.whenDown }),
++                )
++              }
++            >
++              {choice === undefined ? "Pick an exit node" : `Use ${choice.name}`}
++            </Button>
++            <Button variant="ghost" disabled={pending} onClick={() => setPicking(false)}>
++              Back
++            </Button>
++          </div>
++        </div>
++      ) : (
++        <>
++          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
++            <Button disabled={pending} onClick={onWait}>
++              Wait
++            </Button>
++            <Button variant="outline" disabled={pending} onClick={() => setPicking(true)}>
++              Pick another route
++            </Button>
++            {/* Direct (route down) keeps the selected exit; without knowing it, it can't be kept. */}
++            {selected !== null && (
++              <Button
++                variant="outline"
++                disabled={pending}
++                onClick={() =>
++                  void run(() =>
++                    setRoute({ account: route.account, exitId: selected.id, whenDown: "direct" }),
++                  )
++                }
++              >
++                Use direct connection
++              </Button>
++            )}
++            <Button
++              variant="ghost"
++              disabled={pending}
++              onClick={() => void run(() => switchOff({ account: route.account }))}
++            >
++              Turn routing off
++            </Button>
++          </div>
++          <p className="text-xs text-muted-foreground">
++            Wait keeps everything paused and clears this by itself when {exit} is back.
++          </p>
++        </>
++      )}
++      {error && (
++        <p role="alert" className="text-sm text-destructive">
++          {error}
++        </p>
++      )}
++    </article>
++  );
++}
+diff --git a/apps/hosted/web/src/implementation/pages/route-accounts.tsx b/apps/hosted/web/src/implementation/pages/route-accounts.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-accounts.tsx
+@@ -0,0 +1,163 @@
++import { useAtomValue } from "@effect/atom-react";
++import type { AccountUsageRouting } from "apps/contracts";
++import { Link } from "@tanstack/react-router";
++import { Option } from "effect";
++import type { AccountId, AppId } from "@executor-js/sdk";
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++import { LocalTime } from "@executor-js/ui/components/local-time";
++import { useQuery } from "@executor-js/ui/dashboard/context";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import { resourceDirectoryAtom } from "../../contracts/resource-access.ts";
++import {
++  accountRouteAtom,
++  offeredRoutesAtom,
++  routedAccountsAtom,
++} from "../../contracts/route-policies.ts";
++import { RouteDot, RouteLine } from "./route-reading.tsx";
++import { teammatesNoteShown, unsupportedRowText } from "./route-reading-state.ts";
++import { routeRuleAnchor } from "./route-rules.tsx";
++import { teammatesNote } from "./route-rule-editor.tsx";
++
++/** The caller's route that this account is, if it is one. */
++export function useRouteOffer(account: AccountId): RouteOffer | undefined {
++  const { organization } = useOrganizationRoute();
++  const offered = useQuery(offeredRoutesAtom(organization));
++  return Option.isSome(offered.data)
++    ? offered.data.value.routes.find((route) => route.account === account)
++    : undefined;
++}
++
++/** What Disconnect does to the device, decided before the click from what Signalbox can do. */
++export function RouteRemovalNote({ route }: { readonly route: RouteOffer }) {
++  return (
++    <p className="text-[12px] leading-[1.5] text-muted-foreground">
++      {route.deviceRemoval === "will"
++        ? "Signalbox leaves your tailnet and routing through it stops. Its device is removed from your tailnet."
++        : route.deviceRemoval === "may"
++          ? "Signalbox leaves your tailnet and routing through it stops. It tries to remove its device with your Tailscale connection; if that connection isn't allowed to, the device stays in your tailnet as expired."
++          : "Signalbox leaves your tailnet and routing through it stops. Its device stays in your tailnet as expired until you remove it in Tailscale."}
++    </p>
++  );
++}
++
++/**
++ * The line an account row adds for routes: a device account says what it is and offers, and an
++ * account whose calls take a route says how they leave now, with a link to the rule that decides.
++ */
++export function RouteAccountDetails({
++  account,
++  app,
++  joined,
++  routing,
++  ownedByViewer,
++}: {
++  readonly account: AccountId;
++  readonly app: AppId;
++  readonly joined?: Date | undefined;
++  /** What the pool showing this row does with the account, when the row is in a pool. */
++  readonly routing?: AccountUsageRouting | undefined;
++  /** Whether the person reading the row added this subscription. */
++  readonly ownedByViewer: boolean;
++}) {
++  const own = useRouteOffer(account);
++  // The pool says why it doesn't use a subscription that can't go through its owner's route.
++  if (routing?.reason === "route_unsupported")
++    return (
++      <p className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400">
++        <RouteDot tone="warn" />
++        {unsupportedRowText(ownedByViewer)}
++      </p>
++    );
++  if (own !== undefined)
++    return (
++      <p className="text-xs text-muted-foreground">
++        {[
++          own.reading.deviceName === null
++            ? undefined
++            : `Signalbox is device ${own.reading.deviceName}`,
++          own.exits === null
++            ? undefined
++            : `Offers ${own.exits.length} ${own.exits.length === 1 ? "route" : "routes"}`,
++        ]
++          .filter(Boolean)
++          .join(" · ")}
++        {joined !== undefined && (
++          <>
++            {" · joined "}
++            <LocalTime value={joined} />
++          </>
++        )}
++      </p>
++    );
++  return <RoutedAccountLine account={account} app={app} />;
++}
++
++function RoutedAccountLine({ account, app }: { readonly account: AccountId; readonly app: AppId }) {
++  const { organization, slug } = useOrganizationRoute();
++  const offered = useQuery(offeredRoutesAtom(organization));
++  const routes = Option.isSome(offered.data) ? offered.data.value.routes : [];
++  // People without routes never ask which route an account takes.
++  if (routes.length === 0) return null;
++  return <ResolvedLine account={account} app={app} routes={routes} slug={slug} />;
++}
++
++function ResolvedLine({
++  account,
++  app,
++  routes,
++  slug,
++}: {
++  readonly account: AccountId;
++  readonly app: AppId;
++  readonly routes: readonly RouteOffer[];
++  readonly slug: string;
++}) {
++  const { organization } = useOrganizationRoute();
++  const resolved = useQuery(accountRouteAtom({ organization, account, app }));
++  const directory = useQuery(resourceDirectoryAtom(organization));
++  if (Option.isNone(resolved.data) || resolved.data.value.route === "direct") return null;
++  const via = resolved.data.value.route.account;
++  const route = routes.find((entry) => entry.account === via);
++  if (route === undefined) return null;
++  const owner = Option.isSome(directory.data)
++    ? directory.data.value.apps.find((entry) => entry.linkedAccounts.includes(via))?.app.id
++    : undefined;
++  const policy = resolved.data.value.policyId;
++  return (
++    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
++      <RouteLine route={route} />
++      {owner !== undefined && (
++        <Link
++          to="/org/$organizationSlug/apps/$appId"
++          params={{ organizationSlug: slug, appId: owner }}
++          search={{ view: "app" }}
++          hash={policy === null ? "route-rules" : routeRuleAnchor(policy)}
++          className="text-xs text-blue-600 hover:underline dark:text-blue-400"
++        >
++          Route rule ›
++        </Link>
++      )}
++    </div>
++  );
++}
++
++/** Under a pool's account list: said only when the person's own routed subscription is shared. */
++export function RouteTeammatesNote({
++  app,
++  links,
++  viewer,
++}: {
++  readonly app: AppId;
++  readonly links: readonly {
++    readonly account: AccountId;
++    readonly linkedBy?: { readonly id: string } | undefined;
++  }[];
++  readonly viewer: string | undefined;
++}) {
++  const { organization } = useOrganizationRoute();
++  const own = links.filter((link) => link.linkedBy?.id === viewer).map((link) => link.account);
++  const routed = useAtomValue(routedAccountsAtom({ organization, app, accounts: own }));
++  return teammatesNoteShown(links, viewer, new Set(routed)) ? (
++    <p className="text-xs text-muted-foreground">{teammatesNote}</p>
++  ) : null;
++}
+diff --git a/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx b/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx
+@@ -0,0 +1,74 @@
++import { Link } from "@tanstack/react-router";
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++import { Badge } from "@executor-js/ui/components/badge";
++import { Button } from "@executor-js/ui/components/button";
++import { AppIcon } from "@executor-js/ui/dashboard/common";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import { ruleCount, routeSectionId } from "./route-reading.tsx";
++import { routeRulesAnchor } from "./route-rules.tsx";
++
++/**
++ * A route switched off while rules still send calls through it. The gateway refuses those calls
++ * rather than send them direct, so they stay paused until the route is on again or the rules
++ * change. Both ways out live on the route's own page.
++ */
++export function OffRouteBlocker({
++  route,
++  rules,
++  app,
++}: {
++  readonly route: RouteOffer;
++  readonly rules: number;
++  readonly app: Parameters<typeof AppIcon>[0]["app"] | undefined;
++}) {
++  const { slug } = useOrganizationRoute();
++  return (
++    <article
++      aria-label="Route off"
++      className="grid gap-4 rounded-xl border border-destructive/30 p-4 sm:p-5"
++    >
++      <div className="flex gap-3">
++        {app !== undefined && <AppIcon app={app} />}
++        <div className="grid min-w-0 gap-1">
++          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
++            <Badge className="bg-destructive/10 text-destructive">Blocker</Badge>
++            <span>{app?.name ?? "Tailscale"}</span>
++          </p>
++          <h3 className="text-[15px] font-medium">
++            {rules === 1
++              ? "Routing is off, but a rule still uses it. Its calls are paused."
++              : "Routing is off, but rules still use it. Their calls are paused."}
++          </h3>
++          <p className="text-sm text-muted-foreground">
++            {ruleCount(rules)} {rules === 1 ? "sends" : "send"} calls through {route.label}. Switch
++            the route on, or change {rules === 1 ? "the rule" : "the rules"} to Direct.
++          </p>
++        </div>
++      </div>
++      {app !== undefined && (
++        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
++          <Button asChild>
++            <Link
++              to="/org/$organizationSlug/apps/$appId"
++              params={{ organizationSlug: slug, appId: app.id }}
++              search={{ view: "app" }}
++              hash={routeSectionId(route)}
++            >
++              Turn on
++            </Link>
++          </Button>
++          <Button variant="outline" asChild>
++            <Link
++              to="/org/$organizationSlug/apps/$appId"
++              params={{ organizationSlug: slug, appId: app.id }}
++              search={{ view: "app" }}
++              hash={routeRulesAnchor}
++            >
++              Open rules
++            </Link>
++          </Button>
++        </div>
++      )}
++    </article>
++  );
++}
+diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/hosted/web/src/implementation/pages/tool-policies.tsx
+--- a/apps/hosted/web/src/implementation/pages/tool-policies.tsx
++++ b/apps/hosted/web/src/implementation/pages/tool-policies.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from "react";
++import { useState, type ReactNode } from "react";
+ import { useAtomSet } from "@effect/atom-react";
+ import { Exit } from "effect";
+ import type { ToolPolicy, ToolPolicyView } from "@executor-js/hosted-server/tool-policies";
+@@ -7,7 +7,7 @@
+ import { QueryView } from "@executor-js/ui/dashboard/context";
+ import { useOrganizationRoute } from "../components/organization.tsx";
+ import { HostedFailure } from "../components/dashboard-bindings.tsx";
+-import { appError } from "../../contracts/errors.ts";
++import { appError, type HostedError } from "../../contracts/errors.ts";
+ import { resourceDirectoryAtom } from "../../contracts/resource-access.ts";
+ import { toolPoliciesAtom, revokeToolPolicyAtom } from "../../contracts/tool-policies.ts";
+ import { ToolPolicyEditor, approvalModes } from "./tool-policy-editor.tsx";
+@@ -137,27 +137,96 @@
+ }) {
+   const { organization } = useOrganizationRoute();
+   const revoke = useAtomSet(revokeToolPolicyAtom(organization), { mode: "promiseExit" });
++  return (
++    <PolicyRuleRow
++      title={label}
++      detail={
++        <>
++          {rule.revoked ? "Revoked" : approvalModes[rule.mode]}
++          {rule.workflow === undefined ? "" : ` · Workflow: ${rule.workflow}`}
++          {rule.inputSchema === undefined ? "" : " · Matching input only"}
++        </>
++      }
++      canEdit={rule.canEdit}
++      revoked={rule.revoked}
++      editing={editing}
++      onEdit={onEdit}
++      onRevoke={() => revoke({ id: rule.id, revision: rule.revision })}
++      history={<ToolPolicyHistory id={rule.id} />}
++    >
++      {rule.inputSchema !== undefined && (
++        <details className="mt-2">
++          <summary className="cursor-pointer text-xs text-muted-foreground">
++            Input constraint
++          </summary>
++          <pre className="mt-2 overflow-auto whitespace-pre-wrap break-words text-xs">
++            {JSON.stringify(rule.inputSchema, null, 2)}
++          </pre>
++        </details>
++      )}
++    </PolicyRuleRow>
++  );
++}
++
++/**
++ * One policy rule as a row: what it covers, what it decides, and Edit, Revoke and History.
++ * Approval rules and route rules share it, so both lists read and behave the same.
++ */
++export function PolicyRuleRow({
++  title,
++  badge,
++  detail,
++  canEdit,
++  editBlocked = false,
++  revoked,
++  editing,
++  onEdit,
++  onRevoke,
++  history,
++  highlighted = false,
++  id,
++  children,
++}: {
++  readonly title: ReactNode;
++  readonly badge?: ReactNode;
++  readonly detail: ReactNode;
++  readonly canEdit: boolean;
++  /** Edit or Restore can't apply now; the row's detail says why. */
++  readonly editBlocked?: boolean;
++  readonly revoked: boolean;
++  readonly editing: boolean;
++  readonly onEdit: () => void;
++  readonly onRevoke: () => Promise<Exit.Exit<unknown, HostedError>>;
++  readonly history: ReactNode;
++  readonly highlighted?: boolean;
++  readonly id?: string;
++  readonly children?: ReactNode;
++}) {
+   const [pending, setPending] = useState(false);
+   const [error, setError] = useState<string>();
+-  const [history, setHistory] = useState(false);
++  const [showHistory, setShowHistory] = useState(false);
+   return (
+-    <li className="p-4">
++    <li id={id} className={highlighted ? "scroll-mt-24 bg-muted/60 p-4" : "scroll-mt-24 p-4"}>
+       <div className="flex flex-wrap items-start justify-between gap-3">
+         <div className="min-w-0">
+-          <h3 className="break-words text-sm font-medium">{label}</h3>
+-          <p className="mt-1 text-sm text-muted-foreground">
+-            {rule.revoked ? "Revoked" : approvalModes[rule.mode]}
+-            {rule.workflow === undefined ? "" : ` · Workflow: ${rule.workflow}`}
+-            {rule.inputSchema === undefined ? "" : " · Matching input only"}
+-          </p>
++          <h3 className="flex flex-wrap items-center gap-2 break-words text-sm font-medium">
++            {title}
++            {badge}
++          </h3>
++          <div className="mt-1 text-sm text-muted-foreground">{detail}</div>
+         </div>
+         <div className="flex flex-wrap gap-1">
+-          {rule.canEdit && (
+-            <Button size="sm" variant="ghost" disabled={pending || editing} onClick={onEdit}>
+-              {rule.revoked ? "Restore" : "Edit"}
++          {canEdit && (
++            <Button
++              size="sm"
++              variant="ghost"
++              disabled={pending || editing || editBlocked}
++              onClick={onEdit}
++            >
++              {revoked ? "Restore" : "Edit"}
+             </Button>
+           )}
+-          {rule.canEdit && !rule.revoked && (
++          {canEdit && !revoked && (
+             <Button
+               size="sm"
+               variant="outline"
+@@ -165,7 +234,7 @@
+               onClick={async () => {
+                 setPending(true);
+                 setError(undefined);
+-                const result = await revoke({ id: rule.id, revision: rule.revision });
++                const result = await onRevoke();
+                 setPending(false);
+                 if (Exit.isFailure(result)) setError(appError(result.cause));
+               }}
+@@ -176,8 +245,8 @@
+           <Button
+             size="sm"
+             variant="ghost"
+-            aria-expanded={history}
+-            onClick={() => setHistory(!history)}
++            aria-expanded={showHistory}
++            onClick={() => setShowHistory(!showHistory)}
+           >
+             History
+           </Button>
+@@ -188,17 +257,8 @@
+           {error}
+         </p>
+       )}
+-      {rule.inputSchema !== undefined && (
+-        <details className="mt-2">
+-          <summary className="cursor-pointer text-xs text-muted-foreground">
+-            Input constraint
+-          </summary>
+-          <pre className="mt-2 overflow-auto whitespace-pre-wrap break-words text-xs">
+-            {JSON.stringify(rule.inputSchema, null, 2)}
+-          </pre>
+-        </details>
+-      )}
+-      {history && <ToolPolicyHistory id={rule.id} />}
++      {children}
++      {showHistory && history}
+     </li>
+   );
+ }
+diff --git a/apps/hosted/web/src/implementation/pages/tool-policy-editor.tsx b/apps/hosted/web/src/implementation/pages/tool-policy-editor.tsx
+--- a/apps/hosted/web/src/implementation/pages/tool-policy-editor.tsx
++++ b/apps/hosted/web/src/implementation/pages/tool-policy-editor.tsx
+@@ -261,6 +261,33 @@
+         App blocks and account access still apply. More specific rules take priority; equally
+         specific rules ask if any asks.
+       </p>
++      <PolicyEditorFooter
++        error={error}
++        pending={pending}
++        restoring={base?.revoked === true}
++        onCancel={onDone}
++        {...(base ? { onReset: reset } : {})}
++      />
++    </form>
++  );
++}
++
++/** A rule editor's error and its Save, Cancel and Reset; approval and route rules share it. */
++export function PolicyEditorFooter({
++  error,
++  pending,
++  restoring,
++  onCancel,
++  onReset,
++}: {
++  readonly error: string | undefined;
++  readonly pending: boolean;
++  readonly restoring: boolean;
++  readonly onCancel: () => void;
++  readonly onReset?: () => void;
++}) {
++  return (
++    <>
+       {error && (
+         <p role="alert" className="text-sm text-destructive">
+           {error}
+@@ -268,17 +295,17 @@
+       )}
+       <div className="flex flex-wrap gap-2">
+         <Button type="submit" disabled={pending}>
+-          {pending ? "Saving…" : base?.revoked ? "Restore rule" : "Save rule"}
++          {pending ? "Saving…" : restoring ? "Restore rule" : "Save rule"}
+         </Button>
+-        <Button type="button" variant="outline" disabled={pending} onClick={onDone}>
++        <Button type="button" variant="outline" disabled={pending} onClick={onCancel}>
+           Cancel
+         </Button>
+-        {base && (
+-          <Button type="button" variant="ghost" disabled={pending} onClick={reset}>
++        {onReset && (
++          <Button type="button" variant="ghost" disabled={pending} onClick={onReset}>
+             Reset changes
+           </Button>
+         )}
+       </div>
+-    </form>
++    </>
+   );
+ }
+diff --git a/apps/hosted/web/src/implementation/pages/tool-policy-history.tsx b/apps/hosted/web/src/implementation/pages/tool-policy-history.tsx
+--- a/apps/hosted/web/src/implementation/pages/tool-policy-history.tsx
++++ b/apps/hosted/web/src/implementation/pages/tool-policy-history.tsx
+@@ -1,4 +1,6 @@
+ import { useState } from "react";
++import type { Query } from "@executor-js/ui/contracts/dashboard";
++import type { HostedError } from "../../contracts/errors.ts";
+ import { QueryView } from "@executor-js/ui/dashboard/context";
+ import { Button } from "@executor-js/ui/components/button";
+ import { LocalTime } from "@executor-js/ui/components/local-time";
+@@ -6,20 +8,43 @@
+ import { HostedFailure } from "../components/dashboard-bindings.tsx";
+ import { toolPolicyHistoryAtom } from "../../contracts/tool-policies.ts";
+ 
++type HistoryPage = {
++  readonly items: readonly {
++    readonly cursor: string;
++    readonly at: number;
++    readonly action: string;
++    readonly actorName: string;
++    readonly snapshot: unknown;
++  }[];
++  readonly next?: string | undefined;
++};
++
+ export function ToolPolicyHistory({ id }: { readonly id: string }) {
+   const { organization } = useOrganizationRoute();
++  return (
++    <PolicyHistory
++      page={(after) =>
++        toolPolicyHistoryAtom({
++          organization,
++          policy: id,
++          ...(after === undefined ? {} : { after }),
++        })
++      }
++    />
++  );
++}
++
++/** A rule's recorded changes, a page at a time; approval and route rules share it. */
++export function PolicyHistory({
++  page: pageAtom,
++}: {
++  readonly page: (after: string | undefined) => Query<HistoryPage, HostedError>;
++}) {
+   const [after, setAfter] = useState<string>();
+   return (
+     <div className="mt-3 border-t pt-3">
+       <h4 className="mb-2 text-sm font-medium">Change history</h4>
+-      <QueryView
+-        query={toolPolicyHistoryAtom({
+-          organization,
+-          policy: id,
+-          ...(after === undefined ? {} : { after }),
+-        })}
+-        Failure={HostedFailure}
+-      >
++      <QueryView query={pageAtom(after)} Failure={HostedFailure}>
+         {(page) => (
+           <>
+             {page.items.length === 0 ? (
+diff --git a/apps/hosted/web/src/implementation/pages/app-detail.tsx b/apps/hosted/web/src/implementation/pages/app-detail.tsx
+--- a/apps/hosted/web/src/implementation/pages/app-detail.tsx
++++ b/apps/hosted/web/src/implementation/pages/app-detail.tsx
+@@ -51,6 +51,8 @@
+ import { PublishApp, WhenPublishing } from "@executor-js/ui/dashboard/publish-app";
+ import { AppSettings } from "@executor-js/ui/dashboard/app-settings";
+ import { AppScreen, NoAppScreen } from "./app-screen.tsx";
++import { RouteAppTabView } from "./route-section.tsx";
++import { noRouteTabAtom, routeTabAtom } from "../../contracts/route-policies.ts";
+ import { useEvictAppFrame } from "../components/app-frames.tsx";
+ import { AppDetailLayout, appScreenTab } from "@executor-js/ui/dashboard/app-detail";
+ import {
+@@ -219,6 +221,12 @@
+   });
+   // Only callers who can use the app get its tab and its prewarmed frame.
+   const screenApp = screenTab === "present" ? screenRecord : undefined;
++  // An app without a screen whose accounts offer routes gets the host's route screen as its tab.
++  // Only an app known to have no screen of its own asks; other app pages never read the routes.
++  const routeTab = useAtomValue(
++    screenTab === "absent" ? routeTabAtom(organization)(appId) : noRouteTabAtom,
++  );
++  const tab = screenTab === "absent" ? routeTab : screenTab;
+   // The layout keeps an opened app's document running across pages; losing the screen closes it.
+   useEvictAppFrame(appId, screenTab === "absent");
+   // Without a view in the URL, an app with a screen opens on it. The choice waits for that answer
+@@ -227,9 +235,9 @@
+     view ??
+     (tool !== undefined
+       ? "tools"
+-      : screenTab === "present"
++      : tab === "present"
+         ? "app"
+-        : screenTab === "pending"
++        : tab === "pending"
+           ? undefined
+           : "overview");
+   // Pages come from the active version's recorded declaration, in its order.
+@@ -283,7 +291,7 @@
+       app={screenRecord}
+       view={selectedView}
+       canInspectSource={canManage}
+-      appScreen={screenTab}
++      appScreen={tab}
+       pages={pages}
+       page={selectedPage?.key}
+       sourceDisabledReason={sourceReason}
+@@ -349,6 +357,8 @@
+               />
+             )}
+           </>
++        ) : selectedView === "app" && routeTab === "present" ? (
++          <RouteAppTabView app={appId} />
+         ) : selectedView === "app" ? (
+           <QueryResult
+             result={allResults({ access: authority.result, current: query.result })}
+diff --git a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx b/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx
+--- a/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx
++++ b/apps/hosted/web/src/implementation/pages/app-accounts-client.tsx
+@@ -82,6 +82,7 @@
+ import type { HostedError } from "../../contracts/errors.ts";
+ import { HostedAccountDialog } from "./account-actions.tsx";
+ import { HostedAccountObservations, HostedAccountPlan } from "./account-observations.tsx";
++import { RouteAccountDetails, RouteTeammatesNote } from "./route-accounts.tsx";
+ import { useAccountTraffic } from "./account-traffic.tsx";
+ import { PoolCreditPolicy, usePoolAccountRouting } from "./pool-credit-policy.tsx";
+ import { catalogAtom } from "../../contracts/api.ts";
+@@ -343,12 +344,23 @@
+           // Only accounts the caller can use; a shared account's own policy decides its usage.
+           accountDetails: (account) =>
+             usable(account) && (
+-              <HostedAccountObservations
+-                account={account}
+-                app={app}
+-                windowTokens={traffic.windowTokens(account)}
+-                routing={routingOf(account.id)}
+-              />
++              <>
++                <HostedAccountObservations
++                  account={account}
++                  app={app}
++                  windowTokens={traffic.windowTokens(account)}
++                  routing={routingOf(account.id)}
++                />
++                <RouteAccountDetails
++                  account={account.id}
++                  app={app.id}
++                  joined={accountRow(account)?.account.createdAt}
++                  routing={routingOf(account.id)}
++                  ownedByViewer={links.some(
++                    (link) => link.account.id === account.id && link.linkedBy?.id === viewer,
++                  )}
++                />
++              </>
+             ),
+           accountPlan: (account) => usable(account) && <HostedAccountPlan account={account} />,
+           accountRow,
+@@ -513,6 +525,11 @@
+           !canManage && canUse && deployed,
+         )}
+         yourAccounts={scopeAccounts("user", userLinks, canUse && deployed, notDeployed)}
++      />
++      <RouteTeammatesNote
++        app={app.id}
++        viewer={viewer}
++        links={appLinks.map((link) => ({ account: link.account.id, linkedBy: link.linkedBy }))}
+       />
+       {importing && (
+         <ConnectionModal
+diff --git a/apps/hosted/web/src/implementation/pages/account-actions.tsx b/apps/hosted/web/src/implementation/pages/account-actions.tsx
+--- a/apps/hosted/web/src/implementation/pages/account-actions.tsx
++++ b/apps/hosted/web/src/implementation/pages/account-actions.tsx
+@@ -1,4 +1,5 @@
+ import { providerAccountTitle } from "@executor-js/sdk";
++import { RouteRemovalNote, useRouteOffer } from "./route-accounts.tsx";
+ import { AccountAccessSettings, ReadAccountSharingEarly } from "./resource-settings.tsx";
+ import { AccountUsageSettings } from "./account-observations.tsx";
+ import { DetailSkeleton } from "@executor-js/ui/dashboard/loading";
+@@ -326,13 +327,17 @@
+   const disconnect = useAtomSet(disconnectAccountAtom({ organization, account: id }), {
+     mode: "promiseExit",
+   });
++  const route = useRouteOffer(id);
+   return (
+     <DisconnectAccountForm<HostedError>
+       submitLabel={binding ? "Remove saved sign-in" : "Delete account"}
+       impact={
+-        <p className="text-[12px] leading-[1.5] text-muted-foreground">
+-          These apps lose this account. Their other linked accounts stay linked.
+-        </p>
++        <>
++          {route !== undefined && <RouteRemovalNote route={route} />}
++          <p className="text-[12px] leading-[1.5] text-muted-foreground">
++            These apps lose this account. Their other linked accounts stay linked.
++          </p>
++        </>
+       }
+       data={data}
+       listed={listed?.account}
+diff --git a/apps/hosted/web/src/implementation/pages/approvals-list-client.tsx b/apps/hosted/web/src/implementation/pages/approvals-list-client.tsx
+--- a/apps/hosted/web/src/implementation/pages/approvals-list-client.tsx
++++ b/apps/hosted/web/src/implementation/pages/approvals-list-client.tsx
+@@ -3,10 +3,14 @@
+ import { liveApprovalsAtom } from "../../contracts/workflow-inputs.ts";
+ import { HostedFailure } from "../components/dashboard-bindings.tsx";
+ import { useOrganizationRoute } from "../components/organization.tsx";
++import { RouteBlockers, useRouteBlockers } from "./route-blocker.tsx";
+ export function ApprovalsPage() {
+   const { organization, slug: organizationSlug } = useOrganizationRoute();
++  const blockers = useRouteBlockers();
+   return (
+     <SharedApprovalsPage
++      // What needs a person waits here; a route that stopped work comes first.
++      leading={blockers.count === 0 ? undefined : <RouteBlockers blockers={blockers} />}
+       query={liveApprovalsAtom(organization)}
+       Failure={HostedFailure}
+       review={(item) =>
+diff --git a/packages/ui/src/implementation/dashboard/approvals.tsx b/packages/ui/src/implementation/dashboard/approvals.tsx
+--- a/packages/ui/src/implementation/dashboard/approvals.tsx
++++ b/packages/ui/src/implementation/dashboard/approvals.tsx
+@@ -32,20 +32,25 @@
+   Failure,
+   review,
+   embedded = false,
++  leading,
+ }: {
+   readonly query: Query<readonly ApprovalQueueItem[], E>;
+   readonly Failure: ComponentType<FailureProps<NoInfer<E>>>;
+   readonly review: (item: ApprovalQueueItem) => ReactNode;
+   readonly embedded?: boolean;
++  /** What else needs the person, from the host, shown first; the queue's empty state then gives way. */
++  readonly leading?: ReactNode;
+ }) {
+   const brand = useProductBrand();
+   const content = (
+     <QueryView query={query} Failure={Failure}>
+       {(items) =>
+         items.length === 0 ? (
+-          <EmptyState title="Nothing needs you right now">
+-            Workflow requests appear here when they need your input or approval.
+-          </EmptyState>
++          leading === undefined && (
++            <EmptyState title="Nothing needs you right now">
++              Workflow requests appear here when they need your input or approval.
++            </EmptyState>
++          )
+         ) : (
+           <ul aria-label="Requests for you" className="divide-y rounded-lg border">
+             {items.map((item) => {
+@@ -105,10 +110,14 @@
+     </QueryView>
+   );
+   return embedded ? (
+-    content
++    <>
++      {leading}
++      {content}
++    </>
+   ) : (
+     <PageFrame>
+       <PageHeader title={approvalsTitle} description={approvalsDescription} />
++      {leading}
+       {content}
+     </PageFrame>
+   );
+diff --git a/packages/ui/src/implementation/dashboard/interactive-sign-in.tsx b/packages/ui/src/implementation/dashboard/interactive-sign-in.tsx
+--- a/packages/ui/src/implementation/dashboard/interactive-sign-in.tsx
++++ b/packages/ui/src/implementation/dashboard/interactive-sign-in.tsx
+@@ -45,6 +45,7 @@
+  */
+ export function InteractiveSignIn<A, E>({
+   label,
++  description,
+   start,
+   status,
+   submit,
+@@ -56,6 +57,8 @@
+ }: {
+   /** The method's label, such as the service's name. */
+   readonly label: string;
++  /** The catalog's line saying what this sign-in is for, when it has one. */
++  readonly description?: string | undefined;
+   readonly start: () => Promise<Exit.Exit<InteractivePrompt, E>>;
+   readonly status: () => Promise<Exit.Exit<InteractiveState<A>, E>>;
+   readonly submit: (value: string) => Promise<Exit.Exit<InteractiveState<A>, E>>;
+@@ -158,6 +161,7 @@
+   if (step.kind === "idle" || step.kind === "starting" || (step.kind === "error" && !step.prompt))
+     return (
+       <>
++        {description !== undefined && <p className="text-sm text-pretty">{description}</p>}
+         <p className="text-xs leading-relaxed text-muted-foreground">
+           You sign in on {label}'s own page. The app keeps the sign-in; this account saves only a
+           reference to it.
+@@ -204,6 +208,7 @@
+   const numbered = steps.length > 1;
+   return (
+     <div className="flex flex-col gap-4">
++      {description !== undefined && <p className="text-sm text-pretty">{description}</p>}
+       {current.message !== undefined && <p className="text-sm text-pretty">{current.message}</p>}
+       {current.form !== undefined && (
+         <InteractiveSetupForm
+diff --git a/apps/hosted/web/src/implementation/pages/connect-account.tsx b/apps/hosted/web/src/implementation/pages/connect-account.tsx
+--- a/apps/hosted/web/src/implementation/pages/connect-account.tsx
++++ b/apps/hosted/web/src/implementation/pages/connect-account.tsx
+@@ -399,6 +399,11 @@
+             interactive: ({ method, label, disabled, onPendingChange }) => (
+               <InteractiveSignIn<Account, HostedError>
+                 label={label}
++                description={
++                  connectionGuidance?.find(
++                    (entry) => entry.requirement === requirement && entry.method === method,
++                  )?.signIn?.description
++                }
+                 disabled={disabled}
+                 onPendingChange={onPendingChange}
+                 Failure={HostedFailure}
+diff --git a/packages/ui/src/implementation/dashboard/account-usage-credits.ts b/packages/ui/src/implementation/dashboard/account-usage-credits.ts
+--- a/packages/ui/src/implementation/dashboard/account-usage-credits.ts
++++ b/packages/ui/src/implementation/dashboard/account-usage-credits.ts
+@@ -72,9 +72,12 @@
+ 
+ /**
+  * What the pool does with the account now. The pool's own reason wins where it explains a refusal:
+- * a never policy blocks credits even while the account could otherwise spend them.
++ * a never policy blocks credits even while the account could otherwise spend them. A subscription
++ * that can't use its owner's route has no status here: the host's route line under the row says
++ * it, in the reader's own words ("your route" or "its owner's route").
+  */
+ export function routingStatus(routing: AccountUsageRouting) {
++  if (routing.use === "blocked" && routing.reason === "route_unsupported") return undefined;
+   if (routing.reason === "credit_policy_never" && routing.use === "credits")
+     return { text: "Credits blocked by pool", credit: true };
+   switch (routing.use) {
