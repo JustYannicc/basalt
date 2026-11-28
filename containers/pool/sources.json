@@ -543,6 +543,15 @@
             "mode": "manual",
             "requires": "Carry 0827 reads Home's answer to an auth dispatch the node has sent for up to 10 s, past the caller's own deadline and the 3 s operation timeout, so a busy Home no longer turns one late answer into an ambiguous lifetime that drains every execution on the node; a planned rebalance waits for its fenced dispatches as long as one can take to settle instead of stopping the service run after the cancel bound. A dispatch cancelled before it is sent stays deterministic, the probe keeps the operation timeout, and a Home silent past the bound stays ambiguous. Retire when the pinned node waits for an issued dispatch's answer beyond its operation timeout and the caller's deadline, settles a rebalance for as long, and passes the late-answer, caller-deadline, cancel-before-send, probe, silent-past-the-bound and rebalance-settle regressions."
           }
+        },
+        {
+          "identity": "cliproxy-node-subscription-lapse-settle",
+          "file": "0828-node-subscription-lapse-settle.patch",
+          "sha256": "4d00909a039ffd20ffbf2d7ce208e23d7a829b62755e637d645d63a8052a27a9",
+          "retirement": {
+            "mode": "manual",
+            "requires": "Carry 0828 lets a node whose Home subscription ended on its own, such as a heartbeat that came late, fence new dispatches and wait for the ones already sent to settle before it closes its connections, including when it switches to another Home of its cluster: the switch only retargets the next lifetime, and the lifetime is taken over with the executions already running. A dispatch still pending at carry 0827's settle bound is closed as before. It builds on carry 0827's settle bound and carry 0516's dispatch timing. Retire with carry 0827, or when the pinned node settles issued dispatches before it closes or switches a lapsed subscription and passes the subscription-lapse, heartbeat-switch and timing-branch regressions."
+          }
         }
       ]
     }

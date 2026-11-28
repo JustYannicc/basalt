@@ -596,6 +596,14 @@ test("pool carries bind the exact source, patch bytes and manual retirement proo
           patch.retirement.requires,
           /non-streamed credential-scoped unknown-outcome regression/,
         );
+      } else if (patch.identity === "cliproxy-node-subscription-lapse-settle") {
+        assert.equal(name, "node");
+        assert.equal(patch.file, "0828-node-subscription-lapse-settle.patch");
+        assert.match(patch.retirement.requires, /the switch only retargets the next lifetime/);
+        assert.match(
+          patch.retirement.requires,
+          /subscription-lapse, heartbeat-switch and timing-branch regressions/,
+        );
       } else if (patch.identity === "cliproxy-node-dispatch-reply-wait") {
         assert.equal(name, "node");
         assert.equal(patch.file, "0827-node-dispatch-reply-wait.patch");
