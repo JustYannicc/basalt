@@ -1,5 +1,12 @@
 import type { HomeClient } from "./control.ts";
-import { object, unavailable, type Json } from "./json.ts";
+import {
+  BackendFailure,
+  ControlFailure,
+  object,
+  unavailable,
+  unavailableMessage,
+  type Json,
+} from "./json.ts";
 
 const families = new Set([
   "codex",
@@ -25,6 +32,33 @@ function keys(group: Json): Json[] {
   return group.keys;
 }
 
+/** Home's fresh read doesn't hold what the pool just wrote. */
+export class ReadbackMismatch extends ControlFailure {
+  constructor() {
+    super(503, "backend_unavailable", unavailableMessage);
+  }
+}
+
+/**
+ * Home rebuilds a model from its own records: it adds fields (eca75d6 gives a compatible model with
+ * no `thinking` default levels) and drops others, so only a model's identity is a contract. Its
+ * name and alias are what an address answers for, and those stay exact.
+ */
+function identities(models: unknown): unknown {
+  if (!Array.isArray(models)) return models;
+  return models.map((model) =>
+    object(model) ? { name: model.name, alias: model.alias || model.name } : model,
+  );
+}
+
+/** Home keeps one model per alias, compared without case (synthesizer/config.go:602-613). */
+function distinctModels(models: unknown[]): boolean {
+  const aliases = models.map((model) =>
+    object(model) ? String(model.alias || model.name).toLowerCase() : "",
+  );
+  return new Set(aliases).size === aliases.length;
+}
+
 function effective(groups: Json[], family: string): Map<string, string> {
   const compatible = family === "openai-compatibility";
   // Home rebuilds these typed keys with non-omitempty fields before exporting v8 groups.
@@ -40,10 +74,9 @@ function effective(groups: Json[], family: string): Map<string, string> {
       const overrides = Object.fromEntries(
         Object.entries(key).filter(([, value]) => value !== null),
       );
-      result.set(
-        key.id,
-        sorted({ ...defaults, ...shared, ...(compatible ? { name } : {}), ...overrides }),
-      );
+      const value: Json = { ...defaults, ...shared, ...(compatible ? { name } : {}), ...overrides };
+      if (compatible && "models" in value) value.models = identities(value.models);
+      result.set(key.id, sorted(value));
     }
   }
   return result;
@@ -57,7 +90,7 @@ async function read(home: HomeClient, path: string, signal: AbortSignal): Promis
   }
   if (!response.ok) {
     await response.body?.cancel();
-    return unavailable();
+    throw new BackendFailure(response.status);
   }
   const value: unknown = await response.json();
   if (!Array.isArray(value) || !value.every(object)) return unavailable();
@@ -95,8 +128,9 @@ async function replaceFamily(
     retained.size !== expected.size ||
     [...expected].some(([id, value]) => retained.get(id) !== value)
   ) {
+    let response: Response | undefined;
     try {
-      const response = await home.response(path, {
+      response = await home.response(path, {
         method: "PUT",
         signal,
         headers: { "content-type": "application/json" },
@@ -107,13 +141,14 @@ async function replaceFamily(
       signal.throwIfAborted();
       // A lost write reply is resolved by the authoritative read below.
     }
+    if (response && !response.ok) throw new BackendFailure(response.status);
   }
   const actual = effective(await read(home, path, signal), family);
   if (
     actual.size !== expected.size ||
     [...expected].some(([id, value]) => actual.get(id) !== value)
   )
-    return unavailable();
+    throw new ReadbackMismatch();
 }
 
 function without(groups: Json[], reference: string): Json[] {
@@ -159,7 +194,8 @@ export async function mirrorHomeConfig(
           !group.name ||
           typeof group["base-url"] !== "string" ||
           !Array.isArray(group.models) ||
-          !group.models.length))
+          !group.models.length ||
+          !distinctModels(group.models)))
     )
       return unavailable();
   }
