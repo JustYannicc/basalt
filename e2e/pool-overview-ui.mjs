@@ -423,26 +423,17 @@ const program = Effect.gen(function* () {
       );
     }),
   );
+  const tokensTile = () =>
+    page(() => screen.getByRole("region", { name: "Tokens", exact: true }).innerText());
   yield* section(
-    "known-subset tokens and gapped sparks",
+    "a whole token total claims no subset",
     Effect.gen(function* () {
-      const tokens = yield* page(() =>
-        screen.getByRole("region", { name: "Tokens", exact: true }).innerText(),
-      );
+      // The 90-day fixture is sparse: only its last week answers, and no request there lacks tokens.
+      const tokens = yield* tokensTile();
       checked(
-        "a partly counted token total says it is a known subset",
-        tokens.includes("≥") && /known for all but 4 requests/u.test(tokens),
-        true,
-      );
-      checked(
-        "an unpriced day breaks the cost sparkline instead of dipping to zero",
-        yield* page(() =>
-          screen
-            .getByRole("region", { name: "Est. cost", exact: true })
-            .locator("polyline")
-            .count(),
-        ),
-        2,
+        "a fully counted token total reads plainly",
+        tokens.includes("≥") || /known for all but/u.test(tokens),
+        false,
       );
     }),
   );
@@ -506,6 +497,28 @@ const program = Effect.gen(function* () {
   const opened = calls("summary").length;
   yield* page(() => screen.getByRole("tab", { name: "7 days", exact: true }).click());
   yield* summaryCount(opened + 1);
+  yield* section(
+    "known-subset tokens and gapped sparks",
+    Effect.gen(function* () {
+      // The 7-day fixture has one Codex day missing 4 token counts and one day with no price.
+      const tokens = yield* tokensTile();
+      checked(
+        "a partly counted token total says it is a known subset",
+        tokens.includes("≥") && /known for all but 4 requests/u.test(tokens),
+        true,
+      );
+      checked(
+        "an unpriced day breaks the cost sparkline instead of dipping to zero",
+        yield* page(() =>
+          screen
+            .getByRole("region", { name: "Est. cost", exact: true })
+            .locator("polyline")
+            .count(),
+        ),
+        2,
+      );
+    }),
+  );
   yield* section(
     "shared drilldown follows the range",
     Effect.gen(function* () {
