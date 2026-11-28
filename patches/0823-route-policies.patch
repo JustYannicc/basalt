@@ -1876,21 +1876,11 @@ diff --git a/apps/hosted/cloud/src/implementation/migrations.ts b/apps/hosted/cl
  import { makeRegistryStorage } from "@executor-js/app-registry";
  import { migrateSourceWriteFrontiers } from "./source-write-frontiers.ts";
  import { organizationPublishers } from "./publishers.ts";
-@@ -25,6 +26,9 @@
-   migrationLimits,
-   migrationSessionSettings,
- } from "./migration-guard.ts";
-+
-+// Basalt's route rules take the next Cloud step above the steps the journal has released.
-+const routePoliciesStep = "11_route_policies";
- 
- /** Additive cloud tables; existing organizations and memberships are never changed. */
- export const migrateOnboarding = Effect.gen(function* () {
-@@ -221,6 +225,7 @@
+@@ -221,6 +222,7 @@
          "8_production_ops_receipts": migrateProductionOps,
          "9_production_ops_database_identity": migrateProductionOpsDatabaseIdentity,
          "10_tool_policies": migrateToolPolicies,
-+        [routePoliciesStep]: migrateRoutePolicies,
++        "11_route_policies": migrateRoutePolicies,
        });
      });
      yield* Effect.gen(function* () {
