@@ -802,7 +802,7 @@ const program = Effect.gen(function* () {
     Effect.gen(function* () {
       const summaries = calls("summary").length;
       yield* page(() =>
-        screen.getByRole("button", { name: "See failed requests", exact: true }).click(),
+        screen.getByRole("button", { name: "See them in History", exact: true }).click(),
       );
       yield* page(historyLoaded);
       checked(
@@ -867,7 +867,7 @@ const program = Effect.gen(function* () {
       // to every retained day while keeping the failure filter.
       yield* page(() => owner.goto(`${app}?view=app`).then(() => heading.waitFor()));
       yield* page(() =>
-        screen.getByRole("button", { name: "See failed requests", exact: true }).click(),
+        screen.getByRole("button", { name: "See them in History", exact: true }).click(),
       );
       yield* page(historyLoaded);
       yield* page(() =>
