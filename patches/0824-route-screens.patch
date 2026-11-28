@@ -481,7 +481,7 @@ new file mode 100644
 +              </>,
 +            ]
 +          : condition === "off"
-+            ? ["Route off — paused"]
++            ? ["Route off · paused"]
 +            : ["Sign in again", "Tailscale key expired"];
 +  return (
 +    <p className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs", className)}>

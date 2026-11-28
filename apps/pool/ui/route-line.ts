@@ -34,5 +34,5 @@ export function routeLine(
     return { tone: "warn", lead: "Direct (route down)", rest: `${exit} since ${since}` };
   // The pool shows a route only for a subscription a rule sends through it, and a route with no
   // exit refuses those calls, so off here means paused, never direct.
-  return { tone: "bad", lead: "Route off — paused", rest: undefined };
+  return { tone: "bad", lead: "Route off · paused", rest: undefined };
 }

@@ -51,7 +51,7 @@ test("a change on an earlier day shows its date", () => {
 test("an off route pauses the routed subscription, without naming an exit", () => {
   assert.deepEqual(routeLine(reading({ state: "off", exitName: null }), now), {
     tone: "bad",
-    lead: "Route off — paused",
+    lead: "Route off · paused",
     rest: undefined,
   });
 });
