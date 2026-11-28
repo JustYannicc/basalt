@@ -628,11 +628,11 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-section.tsx
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,453 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Link, useNavigate } from "@tanstack/react-router";
-+import { Exit } from "effect";
++import { Cause, Exit, Option } from "effect";
 +import type { AppId } from "@executor-js/sdk";
 +import type { ResourceDirectory } from "@executor-js/hosted-server/resource-access";
 +import type {
@@ -671,6 +671,13 @@ new file mode 100644
 +import { ExitPicker } from "./route-exit-picker.tsx";
 +
 +type Directory = typeof ResourceDirectory.Type;
++
++/**
++ * A switch-on that a switch-off overtook. The failed write already refetched the routes and rules,
++ * so the switch simply shows where things stand now; there is nothing for the person to fix.
++ */
++const overtaken = (cause: Cause.Cause<HostedError>) =>
++  Option.exists(Cause.findErrorOption(cause), (error) => error._tag === "RoutePolicyConflict");
 +
 +/** The routes an app's accounts offer: the person's own device accounts linked to it. */
 +export const appRoutes = (directory: Directory, app: AppId, routes: readonly RouteOffer[]) => {
@@ -897,12 +904,15 @@ new file mode 100644
 +    route.exit ??
 +    (on ? { id: null, name: exitName(route) } : undefined);
 +  const stops = unsupportedNote(route.unsupported, poolName);
-+  const run = async <A,>(step: () => Promise<Exit.Exit<A, HostedError>>) => {
++  const run = async <A,>(
++    step: () => Promise<Exit.Exit<A, HostedError>>,
++    expected: (cause: Cause.Cause<HostedError>) => boolean = () => false,
++  ) => {
 +    setPending(true);
 +    setError(undefined);
 +    const result = await step();
 +    setPending(false);
-+    if (Exit.isFailure(result)) setError(appError(result.cause));
++    if (Exit.isFailure(result) && !expected(result.cause)) setError(appError(result.cause));
 +    return result;
 +  };
 +  const choose = (whenDown: RouteWhenDown) =>
@@ -965,8 +975,9 @@ new file mode 100644
 +                }
 +                const exitId = exit.id;
 +                if (exitId === null) return;
-+                const result = await run(() =>
-+                  switchOn({ account: route.account, exitId, whenDown: "stop" }),
++                const result = await run(
++                  () => switchOn({ account: route.account, exitId, whenDown: "stop" }),
++                  overtaken,
 +                );
 +                if (Exit.isSuccess(result)) onAdded(result.value);
 +              }}

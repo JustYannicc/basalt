@@ -1,7 +1,7 @@
 {
   "identity": "basalt-route-screens",
   "file": "0824-route-screens.patch",
-  "content_sha256": "e0eafd2298e4386824c975e35bb8b4d1d8ce2e4b51abc3fce133ee398d254a91",
+  "content_sha256": "fa2a9df15434478e541ab4cdeb0328e0235e29e61612c1020e8ee6b800f8680d",
   "kind": "overlay",
   "upstream_pull_request": null,
   "database_sensitive": false,
