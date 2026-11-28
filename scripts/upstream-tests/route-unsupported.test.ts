@@ -16,6 +16,7 @@ import {
   pluginCalledCredentials,
   routedPluginProviders,
 } from "../../.upstream/apps/hosted/server/src/implementation/route-policies.ts";
+import * as pool from "../../src/pool/route-assignments.ts";
 
 const acc = (id: string) => id as AccountId;
 const owner = { organization: "org-a", user: "user-a" };
@@ -191,14 +192,16 @@ test("every provider plugin in the pool image is either stopped by a route or pr
 });
 
 // The pool refuses and routes by its own lists; the switch card names by these. They must agree.
-// These are the pool's lists as its owner gave them; once they are on main this imports them.
-const pool = { pluginProviders: ["gemini-cli"], routedPluginProviders: ["typesafe"] };
 test("the backends named here are exactly the ones the pool refuses and the ones it routes", () => {
   assert.deepEqual(
     sorted(pool.pluginProviders),
     sorted(pluginCalledCredentials.map((credential) => credential.backend)),
   );
   assert.deepEqual(sorted(pool.routedPluginProviders), sorted(routedPluginProviders));
+  assert.deepEqual(
+    sorted(pool.imageProviderPlugins),
+    sorted(imageProviderPlugins.map((credential) => credential.backend)),
+  );
 });
 
 test("the host decodes a routing value whose reason is route_unsupported", async () => {
