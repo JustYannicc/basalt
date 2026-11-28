@@ -17,12 +17,21 @@ import {
   type ScratchAccount,
 } from "./cloudflare.ts";
 import type { Mode, Stage } from "./settings.ts";
+import { StackCut, stackDestroyEnd } from "./stack-child.ts";
 
 export interface OperateDependencies {
   /** The stage's account, through the shared stage caller (cloudflare.ts). */
   readonly account: ScratchAccount;
-  /** The release entry with this stage's stack; a failure carries no provider output. */
-  readonly stack: (action: "deploy" | "destroy", stage: Stage, signingKey: string) => Promise<void>;
+  /**
+   * The release entry with this stage's stack; a failure carries no provider output. Given `endAt`,
+   * the stack's run is ended there and rejects with `StackCut`.
+   */
+  readonly stack: (
+    action: "deploy" | "destroy",
+    stage: Stage,
+    signingKey: string,
+    endAt?: number,
+  ) => Promise<void>;
   readonly checks: (origin: string, signingKey: string) => Promise<Record<string, boolean>>;
   readonly log: (line: string) => void;
 }
@@ -40,10 +49,26 @@ async function deploy(stage: Stage, signingKey: string, deps: OperateDependencie
 
 async function destroy(stage: Stage, deps: OperateDependencies) {
   // The stack's own state is local to this runner; a destroy in a later job finds none, so whatever
-  // the stage still owns by name is deleted after it either way.
+  // the stage still owns by name is deleted after it either way, inside the share of the budget the
+  // stack's destroy leaves it.
+  const { deadline } = deps.account;
   await deps
-    .stack("destroy", stage, randomBytes(32).toString("hex"))
-    .catch(() => deps.log(JSON.stringify({ stackDestroy: "failed; deleting by name" })));
+    .stack(
+      "destroy",
+      stage,
+      randomBytes(32).toString("hex"),
+      deadline === undefined ? undefined : stackDestroyEnd(deadline),
+    )
+    .catch((error: unknown) =>
+      deps.log(
+        JSON.stringify({
+          stackDestroy:
+            error instanceof StackCut
+              ? "cut at its share of the budget; deleting by name"
+              : "failed; deleting by name",
+        }),
+      ),
+    );
   // Every exit prints the teardown's record of closed facts, a stop's included.
   const { passed, record } = await deps.account.destroy().catch((error: unknown) => {
     if (error instanceof TeardownStopped) deps.log(JSON.stringify({ teardown: error.record }));

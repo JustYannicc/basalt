@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { counts, deployed, empty, inert, TeardownStopped } from "./cloudflare.ts";
-import { fakeCloudflare, gatewayImage } from "./test/fake-cloudflare.ts";
+import {
+  fakeCloudflare,
+  gatewayImage,
+  lookalikeCloudflare,
+  lookalikes,
+} from "./test/fake-cloudflare.ts";
+import { application } from "./test/stage-account.mjs";
 
 const stage = "test-route-scratch-1" as const;
 
@@ -110,4 +116,39 @@ test("a destroy out of time stops with the record it gathered, and sends nothing
   assert.ok(stopped instanceof TeardownStopped);
   assert.equal(stopped.record.readBack, "not-completed");
   assert.equal(fake.calls.length, 0, "no request starts once a full one no longer fits");
+});
+
+test("a destroy deletes only the stage's own names, whatever looks like them", async () => {
+  const fake = lookalikeCloudflare();
+  const { passed, record } = await fake.account().destroy();
+  assert.equal(passed, true, JSON.stringify(record));
+  assert.deepEqual(record.found, { applications: 1, namespaces: 1, scripts: 1, images: 1 });
+  assert.deepEqual(
+    fake.live.applications.map((row) => (row as { name: string }).name).sort(),
+    [...lookalikes.applications].sort(),
+  );
+  assert.deepEqual(
+    fake.live.scripts.map((row) => (row as { id: string }).id).sort(),
+    [...lookalikes.scripts].sort(),
+  );
+  assert.ok(fake.live.namespaces.some((row) => (row as { id: string }).id === "ns-prod"));
+  for (const repository of lookalikes.repositories)
+    assert.deepEqual(fake.live.tags[repository], ["v1"], repository);
+  const deletes = fake.calls.filter((call) => call.method === "DELETE").map((call) => call.path);
+  assert.ok(deletes.length > 0);
+  for (const path of deletes)
+    assert.ok(
+      path.endsWith("/app-own") ||
+        path.endsWith("/workers/scripts/basalt-route-scratch-1-pool") ||
+        path.startsWith(`/v2/acct/${gatewayImage}/manifests/`),
+      path,
+    );
+});
+
+test("an owned row no URL can address is still found, and fails the destroy closed", async () => {
+  const fake = lookalikeCloudflare();
+  fake.live.applications.push(application({ id: "app-dot", name: "basalt-route-scratch-1-x.y" }));
+  const { passed, record } = await fake.account().destroy();
+  assert.equal(passed, false, JSON.stringify(record));
+  assert.deepEqual(record.failedDeletes, ["application"]);
 });

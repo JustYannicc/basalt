@@ -175,6 +175,6 @@ export function scratchAccount(account: Account, stage: Stage) {
     return url.origin;
   }
 
-  return { inventory, destroy, origin };
+  return { inventory, destroy, origin, deadline: account.deadline };
 }
 export type ScratchAccount = ReturnType<typeof scratchAccount>;

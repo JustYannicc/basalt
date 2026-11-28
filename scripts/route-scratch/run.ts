@@ -5,25 +5,25 @@
  * it, is printed only through `publicFailure`.
  */
 import { fileURLToPath } from "node:url";
-import { captureChild } from "../failure/child.ts";
 import { runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
 import { operate, publicFailure } from "./operate.ts";
 import { guard, type Stage } from "./settings.ts";
+import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
 
 const cloud = fileURLToPath(new URL("../../.upstream/apps/hosted/cloud", import.meta.url));
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
 const token = process.env.CLOUDFLARE_API_TOKEN;
-/**
- * When a destroy's last stage request must have ended, counted from the step's start so the
- * stack's own destroy spends from it too. The stage caller starts no request that would end after
- * it, so the step's 10-minute limit never cuts a delete.
- */
-const teardownBudgetMs = 8 * 60_000;
 
-async function stack(action: "deploy" | "destroy", stage: Stage, signingKey: string) {
+/** A destroy is given `endAt`: the stack's run is ended there, with its whole process group. */
+async function stack(
+  action: "deploy" | "destroy",
+  stage: Stage,
+  signingKey: string,
+  endAt?: number,
+) {
   try {
-    await captureChild(
+    await runStack(
       "bun",
       [
         "../../../../scripts/release/deploy.ts",
@@ -36,10 +36,12 @@ async function stack(action: "deploy" | "destroy", stage: Stage, signingKey: str
       {
         cwd: cloud,
         env: { ...process.env, ALCHEMY_STAGE: stage, ROUTE_SCRATCH_SIGNING_KEY: signingKey },
-        maximumOutputBytes: 24 * 1024 * 1024,
+        endAt,
       },
     );
-  } catch {
+  } catch (error) {
+    // A cut is this run's own closed words.
+    if (error instanceof StackCut) throw error;
     // Provider failures can carry account details; only the step's name is published.
     throw new Error(`The scratch stack's ${action} failed; no provider output was published`);
   }
