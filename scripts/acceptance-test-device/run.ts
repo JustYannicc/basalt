@@ -12,6 +12,8 @@ import { Exit, Schema } from "effect";
 import {
   registerAcceptanceTestDevice,
   revokeAcceptanceTestDevice,
+  TestPoolRefused,
+  type TestPoolCheck,
 } from "../release/acceptance-test-device.ts";
 import {
   acceptanceTestDevice,
@@ -40,12 +42,18 @@ export type TestDeviceRefusal =
 
 export class TestDeviceRefused extends Error {
   readonly reason: TestDeviceRefusal;
-  constructor(reason: TestDeviceRefusal) {
+  /** For a refusal by the pool: which of its checks refused, in a closed word. */
+  readonly check: TestPoolCheck | undefined;
+  constructor(reason: TestDeviceRefusal, check?: TestPoolCheck) {
     super(`Test device run refused: ${reason}`);
     this.reason = reason;
+    this.check = check;
   }
 }
-const refuse = (reason: TestDeviceRefusal) => new TestDeviceRefused(reason);
+const refuse = (reason: TestDeviceRefusal, check?: TestPoolCheck) =>
+  new TestDeviceRefused(reason, check);
+/** The pool's own check word when the pool refused; nothing else of the error is kept. */
+const poolCheck = (error: unknown) => (error instanceof TestPoolRefused ? error.check : undefined);
 
 const Verified = Schema.Struct({
   action: Schema.Literal("verify"),
@@ -204,6 +212,8 @@ export interface TestDeviceReport {
   readonly action: "register" | "revoke";
   readonly outcome: "registered" | "revoked" | "refused";
   readonly reason?: TestDeviceRefusal;
+  /** With `registration_refused` or `revoke_refused`: which of the pool's checks refused. */
+  readonly check?: TestPoolCheck;
   readonly appSha256?: string;
   /** register: the sealed ids' checksum, which the recipient's decrypt checks. */
   readonly sealedSha256?: string;
@@ -242,8 +252,8 @@ export async function runTestDevice(
   const appSha256 = receiptIdSha256("app", setup.app);
   mkdirSync(run.outputDirectory, { recursive: true, mode: 0o700 });
   if (run.action === "revoke") {
-    await deps.revoke({ ...target, device: device! }).catch(() => {
-      throw refuse("revoke_refused");
+    await deps.revoke({ ...target, device: device! }).catch((error: unknown) => {
+      throw refuse("revoke_refused", poolCheck(error));
     });
     return { action: "revoke", outcome: "revoked", appSha256 };
   }
@@ -255,8 +265,8 @@ export async function runTestDevice(
       organization: "acceptance",
       user: "acceptance",
     })
-    .catch(() => {
-      throw refuse("registration_refused");
+    .catch((error: unknown) => {
+      throw refuse("registration_refused", poolCheck(error));
     });
   let sealed: ReturnType<typeof sealArtifact>;
   try {
@@ -281,6 +291,7 @@ export const reportLine = (report: TestDeviceReport) =>
   [
     `test_device action=${report.action} outcome=${report.outcome}`,
     report.reason ? `reason=${report.reason}` : "",
+    report.check ? `check=${report.check}` : "",
     report.appSha256 ? `pool_sha256=${report.appSha256}` : "",
     report.sealedSha256 ? `sealed_sha256=${report.sealedSha256}` : "",
   ]
@@ -330,6 +341,7 @@ export async function runFromEnvironment(
       action,
       outcome: "refused",
       reason: error instanceof TestDeviceRefused ? error.reason : "config",
+      ...(error instanceof TestDeviceRefused && error.check ? { check: error.check } : {}),
     };
   }
   // A report that cannot be written is only missing: no error text ever reaches a line.
