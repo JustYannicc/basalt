@@ -94,7 +94,8 @@ class CpuMinute:
     or None. It reads its sources only when a window opens or closes, about once a minute. A
     process first seen inside a window, or replaced by a new one, counts from the next window: its
     CPU until then stays in the cgroup total and so in other_ms. The record is made only when every
-    source was readable at both ends; otherwise the window starts again.
+    source was readable at both ends; otherwise a new window opens one window later, so an
+    unreadable source is tried once a window, not on every tick.
     """
 
     def __init__(
@@ -114,6 +115,7 @@ class CpuMinute:
         self._read_steal = read_steal
         self._read_net = read_net
         self._start: _Sample | None = None
+        self._retry_ns: int | None = None
         self._windows = 0
 
     def _sample(self, pids: Mapping[str, int | None]) -> _Sample | None:
@@ -131,11 +133,15 @@ class CpuMinute:
         return _Sample(self._monotonic_ns(), processes, cgroup, steal, net)
 
     def tick(self, pids: Mapping[str, int | None]) -> dict[str, int] | None:
+        now = self._monotonic_ns()
         start = self._start
-        if start is not None and self._monotonic_ns() - start.at_ns < self._window_ns:
+        if start is not None and now - start.at_ns < self._window_ns:
+            return None
+        if start is None and self._retry_ns is not None and now < self._retry_ns:
             return None
         sample = self._sample(pids)
         self._start = sample
+        self._retry_ns = None if sample is not None else now + self._window_ns
         if sample is None or start is None:
             return None
         parts: dict[str, int] = {}

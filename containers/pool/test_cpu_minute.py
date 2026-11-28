@@ -111,8 +111,10 @@ class WindowTests(unittest.TestCase):
         cell.tick()
         cell.now += 30 * SECOND
         # Home restarts: a new pid and start; its first half minute stays in the cgroup's total.
+        # The new process's total starts above the old one's, so counting it against its
+        # predecessor would show.
         del cell.processes[11]
-        cell.processes[21] = (9_000, 400)
+        cell.processes[21] = (9_000, 1_400)
         cell.cgroup = (cell.cgroup[0] + 900, cell.cgroup[1])
         pids = {"home": 21, "node": 12, "resume": 13, "supervisor": 14}
         self.assertIsNone(cell.tick(pids))
@@ -127,14 +129,31 @@ class WindowTests(unittest.TestCase):
         cell.cgroup = (cell.cgroup[0] + 250, cell.cgroup[1])
         self.assertEqual(cell.tick(pids)["home_ms"], 250)
 
-    def test_an_unreadable_cgroup_or_steal_starts_the_window_again(self) -> None:
+    def test_a_reused_pid_with_a_new_start_counts_from_the_next_window(self) -> None:
+        cell = Cell()
+        cell.tick()
+        cell.now += 30 * SECOND
+        cell.processes[11] = (9_000, 1_400)
+        cell.cgroup = (cell.cgroup[0] + 900, cell.cgroup[1])
+        self.assertIsNone(cell.tick())
+        cell.now += 30 * SECOND
+        record = cell.tick()
+        self.assertEqual((record["home_ms"], record["other_ms"]), (0, 900))
+        cell.now += 60 * SECOND
+        cell.spend(11, 250)
+        cell.cgroup = (cell.cgroup[0] + 250, cell.cgroup[1])
+        self.assertEqual(cell.tick()["home_ms"], 250)
+
+    def test_an_unreadable_cgroup_or_steal_opens_the_next_window_a_window_later(self) -> None:
         cell = Cell()
         cell.tick()
         cell.now += 60 * SECOND
         cell.cgroup = None
         self.assertIsNone(cell.tick())
         cell.cgroup = (6_000, 1_000)
-        cell.now += 1 * SECOND
+        cell.now += 2 * SECOND
+        self.assertIsNone(cell.tick())
+        cell.now += 58 * SECOND
         self.assertIsNone(cell.tick())
         cell.now += 60 * SECOND
         self.assertEqual(cell.tick()["wall_ms"], 60_000)
@@ -153,6 +172,16 @@ class WindowTests(unittest.TestCase):
         cell.now += 2 * SECOND
         self.assertIsNotNone(cell.tick())
         self.assertEqual(len(reads), 2)
+
+    def test_a_source_that_never_reads_is_tried_once_a_window(self) -> None:
+        cell = Cell()
+        cell.cgroup = None
+        reads = []
+        cell.minute._read_cgroup = lambda: reads.append(cell.now) or cell.cgroup
+        for _ in range(91):
+            self.assertIsNone(cell.tick())
+            cell.now += 2 * SECOND
+        self.assertEqual(len(reads), 4)
 
     def test_other_is_never_negative_against_coarse_process_ticks(self) -> None:
         cell = Cell()
