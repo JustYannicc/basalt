@@ -58,6 +58,7 @@ test("real workerd records one wide event per pool request with the time spent a
         POOL_APP_SIGNING_KEY: "a".repeat(64),
         POOL_DEPLOYMENT_KEY: "e".repeat(64),
         POOL_CONTAINER_APPLICATION_ID: "legacy",
+        FIXTURE_START_MS: "600",
         SENTRY_DSN: "https://fixture_public_key@o0.ingest.de.sentry.io/1",
         SENTRY_OTLP_ENDPOINT: "https://o0.ingest.de.sentry.io/api/1/integration/otlp/v1/traces",
       },
@@ -84,6 +85,10 @@ test("real workerd records one wide event per pool request with the time spent a
       },
       body: JSON.stringify({ model: "synthetic-model-name", messages: [{ content: secret }] }),
     });
+
+  // The pool's object starts before the measured calls, so no call's queue time holds its start:
+  // the first call's queue is only its hop, and the second's adds the object being busy.
+  assert.equal((await mf.dispatchFetch("http://pool.example/__start")).status, 200);
 
   const quick = await call("lookup=30");
   assert.equal(quick.status, 200, await quick.clone().text());
