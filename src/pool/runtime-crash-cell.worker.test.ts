@@ -400,28 +400,24 @@ test(
   },
 );
 
-test(
-  "a cell's own end refuses a controller-signed cell packet that names no pool, before its health",
-  { timeout: 15_000 },
-  async (context) => {
-    const { f, cell, command, events } = await ready(context, () =>
-      Response.json(followerTopology()),
-    );
-    // What only the controller can sign, as it signs a crash that passed its own checks.
-    const authorize = (packet: Record<string, unknown>) =>
-      signEnvelope(f.old.env.POOL_DEPLOYMENT_KEY!, deploymentReadinessPrefix, {
-        command: { controllerCode: runtimeFixtureCode, action: "runtime-crash", ...packet },
-        sibling: f.old.identity(),
-        checkedAt: Date.now(),
-        expiresAt: Date.now() + 500,
-      });
-    const { onlyPool: _pool, ...unnamed } = command;
-    await assert.rejects(cell.endpoint.crash(await authorize(unnamed)));
-    assert.deepEqual(events, [], "no health read, no topology read, no signal");
-    assert.deepEqual(cell.calls.signals, []);
-    assert.equal(await cell.storage.get(crashAuditKey(command.nonce)), undefined);
-    // The same packet with its pool goes on to the cell's own checks.
-    await cell.endpoint.crash(await authorize(command)).catch(() => {});
-    assert.ok(events.includes("health"), events.join(","));
-  },
-);
+test("a cell's own end refuses a controller-signed cell packet that names no pool, before its health", async (context) => {
+  const { f, cell, command, events } = await ready(context, () =>
+    Response.json(followerTopology()),
+  );
+  // What only the controller can sign, as it signs a crash that passed its own checks.
+  const authorize = (packet: Record<string, unknown>) =>
+    signEnvelope(f.old.env.POOL_DEPLOYMENT_KEY!, deploymentReadinessPrefix, {
+      command: { controllerCode: runtimeFixtureCode, action: "runtime-crash", ...packet },
+      sibling: f.old.identity(),
+      checkedAt: Date.now(),
+      expiresAt: Date.now() + 500,
+    });
+  const { onlyPool: _pool, ...unnamed } = command;
+  await assert.rejects(cell.endpoint.crash(await authorize(unnamed)));
+  assert.equal(events.join(","), "", "no health read, no topology read, no signal");
+  assert.deepEqual(cell.calls.signals, []);
+  assert.equal(await cell.storage.get(crashAuditKey(command.nonce)), undefined);
+  // The same packet with its pool goes on to the cell's own checks.
+  await cell.endpoint.crash(await authorize(command)).catch(() => {});
+  assert.ok(events.includes("health"), events.join(","));
+});
