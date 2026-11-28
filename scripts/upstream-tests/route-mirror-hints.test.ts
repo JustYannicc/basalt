@@ -228,8 +228,10 @@ const setups: Record<string, (sql: SqlClient.SqlClient) => Effect.Effect<unknown
   "owner has no routing rule": (sql) => save(sql, { kind: "everything" }, "direct"),
 };
 
+// The pool's case for a host that sends no fields; what the pool then does is the pool's to test.
+const fieldless = (name: string) => name.startsWith("host without the fields");
 for (const item of fixture.cases) {
-  if (item.name === "host without the fields") continue;
+  if (fieldless(item.name)) continue;
   test(`fixture: ${item.name}`, async () => {
     const setup = setups[item.name];
     assert.ok(setup, `a rule setup for "${item.name}"`);
@@ -238,7 +240,7 @@ for (const item of fixture.cases) {
 }
 
 test("fixture: host without the fields", () => {
-  const item = fixture.cases.find((entry) => entry.name === "host without the fields");
+  const item = fixture.cases.find((entry) => fieldless(entry.name));
   assert.deepEqual(item?.fields, {});
   // The mirror test above shows a context without hints sends neither field.
 });

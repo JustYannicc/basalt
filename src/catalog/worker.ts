@@ -33,7 +33,7 @@ import { exaSource } from "./exa.ts";
 import { firecrawlSource } from "./firecrawl.ts";
 import { githubSource } from "./github.ts";
 import { plaidSource, withPlaidAccess } from "./plaid.ts";
-import { tailscaleSource, withTailscaleGuidance } from "./tailscale.ts";
+import { withTailscaleGuidance } from "./tailscale.ts";
 import cloudflareSource from "./cloudflare.json" with { type: "json" };
 import { obsidian } from "./obsidian/index.ts";
 
@@ -66,7 +66,6 @@ export const carriedSources: Readonly<Record<string, { package: string }>> = {
   gmail: gmailSource,
   google: googleSource,
   github: githubSource,
-  tailscale: tailscaleSource,
 };
 const reviewedOAuth = oauthReviews(oauthReviewData);
 const headers = {
