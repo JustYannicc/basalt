@@ -497,7 +497,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policy-commands.ts b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policy-commands.ts
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,388 @@
 +import { Clock, Effect, Schema } from "effect";
 +import type { SqlClient } from "effect/sql";
 +import { AppId, StorageError } from "@executor-js/sdk/core";
@@ -689,16 +689,14 @@ new file mode 100644
 +    });
 +
 +  /**
-+   * Switches the route off, then revokes the default rule that uses it. The gateway goes first so
-+   * a refused selection leaves the rule in place and a retry still works; in between, calls are
-+   * refused rather than sent direct. Another default, or a route that was not on, is left alone.
++   * Switches the route off: it keeps no exit, whatever the default rule is. Then, when the default
++   * rule uses this route, that rule is revoked. The gateway goes first so a refused selection
++   * leaves everything in place and a retry still works; in between, calls are refused rather than
++   * sent direct. Another route's default, and the person's own rules, are left alone.
 +   */
 +  const switchOff = (route: RouteRef) =>
 +    Effect.gen(function* () {
 +      yield* permissions.route(route);
-+      const current = yield* defaultRow(false);
-+      if (current === undefined || current.revoked || !sameRoute(current.route, route))
-+        return { policy: null };
 +      yield* routes.select({ account: route.account, exitId: null, whenDown: "stop" });
 +      const revoked = yield* transaction(
 +        Effect.gen(function* () {
@@ -892,7 +890,7 @@ diff --git a/apps/hosted/server/src/implementation/route-policies.ts b/apps/host
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/route-policies.ts
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,375 @@
 +/** Route rules for the signed-in person, with product authority and the route's own gateway. */
 +import {
 +  AccountAcquisitionHost,
@@ -1087,6 +1085,26 @@ new file mode 100644
 +  selected: Schema.Struct({ exitId: Schema.NullOr(Schema.String), whenDown: RouteWhenDown }),
 +});
 +const GatewayReading = Schema.Struct({ reading: RouteReading });
++
++/**
++ * The exit the gateway holds as selected, even when its node is missing from the list: then it
++ * is offline, under the name the reading last saw, or its id when none was seen.
++ */
++export const selectedExit = (
++  exits: typeof GatewayExits.Type | undefined,
++  reading: RouteReading,
++): RouteOffer["exit"] => {
++  const id = exits?.selected.exitId;
++  if (id === undefined || id === null) return null;
++  return (
++    exits?.exits.find((exit) => exit.id === id) ?? {
++      id,
++      name: reading.exitName ?? id,
++      online: false,
++      lastSeen: null,
++    }
++  );
++};
 +type RouteWhenDownValue = typeof RouteWhenDown.Type;
 +type StepContext = { readonly signal: AbortSignal; readonly deadline: number };
 +
@@ -1215,7 +1233,7 @@ new file mode 100644
 +          return {
 +            account: route.account,
 +            label: row.label ?? reading.tailnet ?? fallbackLabel,
-+            exit: exits?.exits.find((exit) => exit.id === exits.selected.exitId) ?? null,
++            exit: selectedExit(exits, reading),
 +            whenDown: exits?.selected.whenDown ?? reading.whenDown,
 +            exits: exits?.exits ?? [],
 +            reading,

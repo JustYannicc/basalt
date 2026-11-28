@@ -209,3 +209,45 @@ test("plugin-called credentials are keyed by the identity their accounts are sto
   ).identity;
   assert.equal(named.has(`${openai} apiKey`), false);
 });
+
+test("a selected exit missing from the list still shows, offline, under its last known name", async () => {
+  const { selectedExit } = (await import(
+    new URL("route-policies.ts", implementation).href
+  )) as typeof import("../../.upstream/apps/hosted/server/src/implementation/route-policies.ts");
+  const reading = {
+    state: "down",
+    reason: "route_exit_missing",
+    exitName: "exit-node-a",
+    path: "unknown",
+    relayRegion: null,
+    checkedAt: 1,
+    whenDown: "stop",
+    tailnet: null,
+    since: 1,
+    deviceName: null,
+    deviceId: null,
+    keyExpiry: null,
+  } as const;
+  const listed = { id: "n1", name: "exit-node-a", online: true, lastSeen: null };
+  const selected = (exitId: string | null, exits = [listed]) => ({
+    exits,
+    selected: { exitId, whenDown: "stop" as const },
+  });
+  assert.deepEqual(selectedExit(selected("n1"), reading), listed);
+  assert.deepEqual(selectedExit(selected("n1", []), reading), {
+    id: "n1",
+    name: "exit-node-a",
+    online: false,
+    lastSeen: null,
+  });
+  assert.deepEqual(selectedExit(selected("n2", []), { ...reading, exitName: null }), {
+    id: "n2",
+    name: "n2",
+    online: false,
+    lastSeen: null,
+  });
+  assert.equal(selectedExit(selected(null), reading), null);
+  // A failed exits read leaves no selection to show: the gateway holds it and the reading has
+  // only a name.
+  assert.equal(selectedExit(undefined, reading), null);
+});
