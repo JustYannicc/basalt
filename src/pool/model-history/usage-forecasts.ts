@@ -86,13 +86,26 @@ export function seriesUsageForecasts(
   const missingDays = new Set(
     [...(capture?.incompleteHours ?? [])].map((hour) => usageDay(Date.parse(hour))),
   );
+  const today = usageDay(Date.parse(result.to));
+  // Today is always still being captured: the check ends a few minutes before now, so today is
+  // never proven whole while requests arrive. Rather than withhold the current week and month all
+  // day, the forecast is made as of today's start. None of today's rows counts, so no figure rests
+  // on an unproven row, and the projection covers all of today. Any earlier unproven day still
+  // makes its period unknown, as before.
+  const todayCaptured =
+    knownDays === undefined ? !incompleteHome && !missingDays.has(today) : knownDays.has(today);
+  // Only a live capture lags; a pool without one has no today to wait for.
+  const asOfTodayStart = home !== undefined && !todayCaptured && !incompleteHome;
   if (incompleteHome && knownDays === undefined)
     warnings.push("Home capture is incomplete. Uncaptured days cannot train a usage forecast.");
-  else if (home && missingDays.size > 0 && knownDays === undefined)
+  else if (
+    home &&
+    [...missingDays].some((day) => !asOfTodayStart || day !== today) &&
+    knownDays === undefined
+  )
     warnings.push(
       "Home has uncaptured requests. Affected days and current-period projections remain unknown.",
     );
-  const today = usageDay(Date.parse(result.to));
   for (const group of result.groups) {
     const provider = group.key.provider ?? null;
     const map =
@@ -119,6 +132,15 @@ export function seriesUsageForecasts(
     let unpriced = 0;
     if (first && result.next === null)
       for (let day = first; day <= today; day = addUsageDays(day, 1)) {
+        if (asOfTodayStart && day === today) {
+          // Today's value is held at zero: the forecast is made as of today's start, so none of
+          // today reaches a figure. Its request count still counts toward the 30-day use check,
+          // as it did before; the estimator reads request counts for nothing else.
+          const requests = (measured.get(day) ?? empty()).requests;
+          for (const metric of [metrics.requests, metrics.tokens, metrics.apiEstimate])
+            metric.push({ day, requests, value: 0 });
+          break;
+        }
         const value = measured.get(day) ?? empty();
         const captured =
           knownDays === undefined ? !incompleteHome && !missingDays.has(day) : knownDays.has(day);
@@ -154,7 +176,10 @@ export function seriesUsageForecasts(
         });
       }
     const calculate = (days: readonly UsageDay[], excludedRequests = 0) => {
-      const forecast = usageForecast({ days, calculatedAt: result.to });
+      const forecast = usageForecast({
+        days,
+        calculatedAt: asOfTodayStart ? new Date(usageDayStart(today)).toISOString() : result.to,
+      });
       // Back-tests cannot establish capture completeness while imports remain unconfirmed.
       return forecast.status === "available"
         ? {

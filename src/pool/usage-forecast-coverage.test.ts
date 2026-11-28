@@ -113,9 +113,56 @@ test("stalled native forward capture leaves later elapsed days unknown", () => {
   assert.match(forecast.warnings.join(" "), /uncaptured requests/);
 });
 
-test("same-day native capture lag keeps current-period actuals and projections unknown", () => {
+// Today is never proven whole while requests arrive. The forecast is made as of today's start:
+// nothing after that point counts, so no figure rests on an unproven row, and an unproven hour on
+// any earlier day still makes its period unknown.
+test("same-day native capture lag forecasts as of today's start, never counting today's rows", () => {
   const result = fixture();
+  const old = result.groups[0]!.buckets[0]!;
+  // Rows today that the capture hasn't proven yet: they must never reach a figure.
+  result.groups[0]!.buckets.push({ ...old, at: "2026-11-09T06:00:00Z", requests: 5000 });
   const forecast = seriesUsageForecasts(result, capture("2026-11-09T08:00:00Z"));
+  const requests = forecast.series[0]!.requests;
+  assert.equal(requests.status, "available");
+  if (requests.status !== "available") return;
+  assert.equal(requests.calculatedAt, new Date(usageDayStart("2026-11-09")).toISOString());
+  // 9 Nov is a Monday: nothing of this week is counted, and the whole week is projected.
+  assert.equal(requests.thisWeek.actual, 0);
+  assert.ok(requests.thisWeek.median !== null && requests.thisWeek.median < 5000);
+  // November so far is 1–8 Nov only; today's 5000 unproven requests are not in it.
+  assert.equal(requests.month.actual, 800);
+  assert.ok(requests.month.median !== null);
+  assert.equal(requests.confidence, "High");
+  assert.deepEqual(forecast.warnings, []);
+});
+
+test("today's requests still count toward the 30-day use check while today is being captured", () => {
+  const result = fixture();
+  for (const bucket of result.groups[0]!.buckets) bucket.requests = 30;
+  const old = result.groups[0]!.buckets[0]!;
+  // 29 whole days of 30 requests is 870; with today's 200 the last 30 days hold 1,070.
+  result.groups[0]!.buckets.push({ ...old, at: "2026-11-09T06:00:00Z", requests: 200 });
+  const requests = seriesUsageForecasts(result, capture("2026-11-09T08:00:00Z")).series[0]!
+    .requests;
+  assert.equal(requests.status, "available");
+  if (requests.status !== "available") return;
+  // Counted for use, never for a figure: November so far is 1–8 Nov only.
+  assert.equal(requests.month.actual, 240);
+});
+
+test("an unproven hour on an earlier day of this week still withholds the week and month", () => {
+  const result = fixture();
+  const old = result.groups[0]!.buckets[0]!;
+  result.to = "2026-11-11T11:00:00Z";
+  for (const day of ["2026-11-09", "2026-11-10"])
+    result.groups[0]!.buckets.push({
+      ...old,
+      at: new Date(usageDayStart(day)).toISOString(),
+    });
+  const forecast = seriesUsageForecasts(
+    result,
+    capture("2026-11-10T08:00:00Z", "2026-11-11T08:00:00Z"),
+  );
   const requests = forecast.series[0]!.requests;
   assert.equal(requests.status, "available");
   if (requests.status !== "available") return;
@@ -124,6 +171,30 @@ test("same-day native capture lag keeps current-period actuals and projections u
   assert.equal(requests.month.median, null);
   assert.equal(requests.confidence, "Low");
   assert.ok(forecast.warnings.length > 0);
+});
+
+test("the summary's known days forecast as of today's start in the same way", () => {
+  const result = fixture();
+  const known = new Set<string>();
+  for (let day = "2026-08-17"; day <= "2026-11-08"; day = addUsageDays(day, 1)) known.add(day);
+  const old = result.groups[0]!.buckets[0]!;
+  result.groups[0]!.buckets.push({ ...old, at: "2026-11-09T06:00:00Z", requests: 5000 });
+  const requests = seriesUsageForecasts(result, capture(), known).series[0]!.requests;
+  assert.equal(requests.status, "available");
+  if (requests.status !== "available") return;
+  assert.equal(requests.month.actual, 800);
+  assert.equal(requests.confidence, "High");
+  // An earlier day of this week the summary couldn't prove keeps the week and month unknown.
+  result.to = "2026-11-11T11:00:00Z";
+  for (const day of ["2026-11-09", "2026-11-10"])
+    result.groups[0]!.buckets.push({ ...old, at: new Date(usageDayStart(day)).toISOString() });
+  known.add("2026-11-09");
+  const gapped = seriesUsageForecasts(result, capture(), known).series[0]!.requests;
+  assert.equal(gapped.status, "available");
+  if (gapped.status !== "available") return;
+  assert.equal(gapped.thisWeek.median, null);
+  assert.equal(gapped.month.median, null);
+  assert.equal(gapped.confidence, "Low");
 });
 
 test("fresh native capture can establish idle days despite an older last request timestamp", () => {
