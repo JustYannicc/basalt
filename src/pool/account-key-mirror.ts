@@ -1,7 +1,18 @@
-import { mirrorHomeConfig } from "./account-config-mirror.ts";
+import { mirrorHomeConfig, ReadbackMismatch } from "./account-config-mirror.ts";
 import type { HomeClient } from "./control.ts";
 import { enableNewCodexWebSockets } from "./codex-websockets.ts";
-import { failureResponse, json, object, readBody, unavailable, type Json } from "./json.ts";
+import {
+  BackendFailure,
+  ControlFailure,
+  failureResponse,
+  HomeTransportFailure,
+  json,
+  object,
+  readBody,
+  unavailable,
+  unavailableResponse,
+  type Json,
+} from "./json.ts";
 import {
   pluginProviders,
   resolveMs,
@@ -75,12 +86,43 @@ export async function handleAccountKeyMirror(
       return new Response(null, { status: 401 });
     const reference = value.reference;
     const action = String(value.action);
+    const received = now;
+    // Which step a failing mirror was in, so a 503 names it (28-11: two bare 503s after 5 s).
+    let step: "queue" | "decide" | "home" | "websockets" = "queue";
+    const failed = (error: unknown) => {
+      const at = input.now?.() ?? Date.now();
+      console.error(
+        "POOL_ACCOUNT_MIRROR_FAILED",
+        JSON.stringify({
+          step,
+          failure:
+            error instanceof ReadbackMismatch
+              ? "readback_mismatch"
+              : error instanceof HomeTransportFailure
+                ? error.errorClass
+                : error instanceof BackendFailure
+                  ? `status_${error.backendStatus}`
+                  : error instanceof DOMException
+                    ? error.name
+                    : error instanceof ControlFailure
+                      ? `control_${error.status}`
+                      : "error",
+          ms: at - received,
+        }),
+      );
+      throw error;
+    };
     // The route decision and the save are one step: a pass can't land between them.
     const mirrorOne = async (): Promise<Response> => {
       // A mirror its host has given up on (its envelope expired while it waited behind a pass)
       // decides and writes nothing; the host sends a fresh one.
-      if ((input.now?.() ?? Date.now()) >= Number(value.expiresAt)) return unavailable();
+      const at = input.now?.() ?? Date.now();
+      if (at >= Number(value.expiresAt)) {
+        console.error("POOL_ACCOUNT_MIRROR_EXPIRED", JSON.stringify({ waitedMs: at - received }));
+        return unavailableResponse();
+      }
       const signal = within(writeMs, request.signal);
+      step = "decide";
       const proxy =
         action === "upsert"
           ? await input.routes?.proxyFor(
@@ -89,6 +131,7 @@ export async function handleAccountKeyMirror(
               within(resolveMs, request.signal),
             )
           : undefined;
+      step = "home";
       if (object(value.credential) && value.credential.type === "config") {
         await mirrorHomeConfig(input.home, reference, action, value.credential, signal, proxy);
       } else if (action === "remove") {
@@ -126,12 +169,13 @@ export async function handleAccountKeyMirror(
         if (saved.name !== `${reference}.json`) return unavailable();
         if (!refused && (await input.routes?.refused(reference)))
           await input.routes?.markRefused(reference, false);
+        step = "websockets";
         await enableNewCodexWebSockets(input.home, [reference], value.credential.type, signal);
       }
       if (action === "remove") await input.routes?.forget(reference);
       return json(null);
     };
-    return await (input.routes ? input.routes.serial(mirrorOne) : mirrorOne());
+    return await (input.routes ? input.routes.serial(mirrorOne) : mirrorOne()).catch(failed);
   } catch (error) {
     return failureResponse(error);
   }

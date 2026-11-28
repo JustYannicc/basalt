@@ -123,7 +123,7 @@ export function fail(
 ): never {
   throw new ControlFailure(status, code, message, retryAfterSeconds);
 }
-const unavailableMessage = "The pool backend is unavailable. Try again later.";
+export const unavailableMessage = "The pool backend is unavailable. Try again later.";
 export function unavailable(diagnostic?: PoolFailureDiagnostic): never {
   const error = new ControlFailure(503, "backend_unavailable", unavailableMessage);
   if (diagnostic) diagnosePoolFailure(error, diagnostic);
