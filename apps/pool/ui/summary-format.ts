@@ -39,6 +39,13 @@ export const calendarDay = (value: string) =>
 const noon = (value: string) => new Date(`${calendarDay(value)}T12:00:00Z`);
 export const formatDay = (day: string) => formatMoment(noon(day), utc, { dateStyle: "short" });
 export const formatWeekday = (day: string) => weekdayShort.format(noon(day));
+const dayMonth = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  timeZone: "UTC",
+});
+/** "5 May": a day-first short date for spans inside one line. */
+export const formatDayMonth = (day: string) => dayMonth.format(noon(day));
 export const formatMonth = (day: string) =>
   new Intl.DateTimeFormat("en", { month: "long", timeZone: "UTC" }).format(noon(day));
 

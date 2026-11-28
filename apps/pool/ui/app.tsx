@@ -11,8 +11,11 @@ import { overviewAccounts } from "./overview-accounts.ts";
 import { PersonalOverview } from "./personal-overview.tsx";
 import { usePool } from "./pool-view.ts";
 import { useSummary } from "./summary-data.ts";
-import type { Breakdown, Metric, RangeChoice } from "./summary-model.ts";
+import { defaultRange, type Breakdown, type Metric, type RangeChoice } from "./summary-model.ts";
 import { FixedRange, SummaryOverview } from "./summary-view.tsx";
+
+/** The App tab runs edge to edge inside the host frame, like the approved mock. */
+export const pageWidth = "mx-auto w-full max-w-[80rem] px-8 max-[720px]:px-4";
 
 function useNow(every = 30_000) {
   const [now, setNow] = useState(() => Date.now());
@@ -81,14 +84,14 @@ function Overview({
   const now = useNow();
   const changes = api.changes();
   const stream = useSyncExternalStore(changes.onStatus, changes.status);
-  const [range, setRange] = useState<RangeChoice>({ kind: "days", days: 7 });
+  const [range, setRange] = useState<RangeChoice>(defaultRange);
   const [by, setBy] = useState<Breakdown>("provider");
   const [metric, setMetric] = useState<Metric>("cost");
   const usage = useSummary(api, range, by);
   const providers = view?.providers ?? [];
   const empty = view !== undefined && overviewAccounts(view).length === 0;
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-[56rem] flex-col px-6 pb-16 max-[540px]:px-4">
+    <div className={`flex min-h-dvh flex-col pb-16 ${pageWidth}`}>
       {view !== undefined && (
         <div className="flex justify-end pt-3">
           <Freshness
