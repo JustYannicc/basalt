@@ -1,11 +1,13 @@
 /**
  * run.ts's own wiring: it hands a destroy's end to the stack's run, it operates the stage when the
  * workflow runs it, and an import of it starts nothing. Its own runs use the stack's stand-in in
- * the release entry's place and are refused every request, so they reach no network.
+ * the release entry's place, and Node's own proxy setting sends their requests to a local listener
+ * that ends each one unanswered, so they reach no network.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:net";
 import { delimiter, dirname } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -34,10 +36,22 @@ test("run.ts ends a destroy's stack at the end it is given, and not before", asy
 
 /**
  * Runs node with `args` as the workflow's destroy step would, from the repository root: bun's
- * place on PATH holds the stack's stand-in, the credentials are made up, and every request is
- * refused before it is sent. Resolves with its exit code.
+ * place on PATH holds the stack's stand-in, the credentials are made up, and every HTTP request
+ * goes through Node's proxy setting to a local listener that ends it unanswered. Resolves with
+ * its exit code and how many requests reached that listener.
  */
 async function workflowRun(t: TestContext, port: string, args: readonly string[]) {
+  let requests = 0;
+  const nowhere = createServer((socket) => {
+    requests += 1;
+    socket.destroy();
+  });
+  nowhere.listen(0, "127.0.0.1");
+  await once(nowhere, "listening");
+  t.after(() => nowhere.close());
+  const address = nowhere.address();
+  assert.ok(address && typeof address === "object");
+  const proxy = `http://127.0.0.1:${address.port}`;
   const child = spawn(process.execPath, [...args], {
     cwd: root,
     env: {
@@ -47,7 +61,9 @@ async function workflowRun(t: TestContext, port: string, args: readonly string[]
         "/usr/bin",
         "/bin",
       ].join(delimiter),
-      NODE_OPTIONS: `--import=${new URL("./test/offline.mjs", import.meta.url).href}`,
+      NODE_USE_ENV_PROXY: "1",
+      HTTPS_PROXY: proxy,
+      HTTP_PROXY: proxy,
       GITHUB_ACTIONS: "true",
       GITHUB_REF: "refs/heads/main",
       ROUTE_SCRATCH_STAGE: "test-route-scratch-1",
@@ -65,22 +81,25 @@ async function workflowRun(t: TestContext, port: string, args: readonly string[]
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   });
   const [code] = (await once(child, "exit")) as [number | null];
-  return code;
+  return { code, requests };
 }
 
 test("run.ts run as the workflow runs it launches the stack once", async (t) => {
   const local = await listen(t);
-  await workflowRun(t, local.port, ["scripts/route-scratch/run.ts"]);
+  const run = await workflowRun(t, local.port, ["scripts/route-scratch/run.ts"]);
   assert.equal(await local.launches(), 1);
+  // Its account reads went to the local listener, never out.
+  assert.ok(run.requests > 0, "the run's requests reached the local listener");
 });
 
 test("an import of run.ts launches nothing", async (t) => {
   const local = await listen(t);
-  const code = await workflowRun(t, local.port, [
+  const { code, requests } = await workflowRun(t, local.port, [
     "--input-type=module",
     "--eval",
     `await import(${JSON.stringify(entry.href)});`,
   ]);
   assert.equal(await local.launches(), 0);
+  assert.equal(requests, 0);
   assert.equal(code, 0);
 });

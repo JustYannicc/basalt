@@ -32,7 +32,14 @@ export function releaseStack(
     try {
       await runStack(
         command,
-        [...entry, action, "--stage", stage, "--config", "../../../../scripts/route-scratch/stack.ts"],
+        [
+          ...entry,
+          action,
+          "--stage",
+          stage,
+          "--config",
+          "../../../../scripts/route-scratch/stack.ts",
+        ],
         {
           cwd,
           env: { ...process.env, ALCHEMY_STAGE: stage, ROUTE_SCRATCH_SIGNING_KEY: signingKey },
