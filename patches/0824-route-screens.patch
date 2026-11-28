@@ -495,7 +495,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/a
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,128 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +/** Tailscale relay regions by their short code; an unknown code shows as itself. */
@@ -567,7 +567,9 @@ new file mode 100644
 +    readonly route: "direct" | { readonly account: string };
 +  }[],
 +  account: string,
-+) => rules.filter((rule) => !rule.revoked && rule.route !== "direct" && rule.route.account === account).length;
++) =>
++  rules.filter((rule) => !rule.revoked && rule.route !== "direct" && rule.route.account === account)
++    .length;
 +
 +/** The exit the route is set to, by the gateway's name for it when it has one. */
 +export const exitName = (route: RouteOffer) =>
@@ -675,7 +677,6 @@ new file mode 100644
 +  const linked = new Set(directory.apps.find((entry) => entry.app.id === app)?.linkedAccounts);
 +  return routes.filter((route) => linked.has(route.account));
 +};
-+
 +
 +/** The route screen with its three reads: the routes, the caller's rules and the directory. */
 +export function RouteAppTabView({ app }: { readonly app: AppId }) {
@@ -891,7 +892,8 @@ new file mode 100644
 +  const [error, setError] = useState<string>();
 +  const selected = on ? (route.exit?.id ?? null) : picked;
 +  // While the exits can't be read, the switch stays, named by the gateway's last word.
-+  const exit = route.exits?.find((entry) => entry.id === selected) ??
++  const exit =
++    route.exits?.find((entry) => entry.id === selected) ??
 +    route.exit ??
 +    (on ? { id: null, name: exitName(route) } : undefined);
 +  const stops = unsupportedNote(route.unsupported, poolName);
@@ -1177,7 +1179,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-rules.tsx b/apps/hos
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-rules.tsx
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,206 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import type { RouteOffer, RoutePolicy } from "@executor-js/hosted-server/route-policies";
@@ -1201,7 +1203,8 @@ new file mode 100644
 +/** The fragment that opens the Rules list on one rule, from anywhere that links to it. */
 +export const routeRuleAnchor = (policy: string) => `route-rule-${policy}`;
 +export const routeRulesAnchor = "route-rules";
-+const routeAccount = (rule: RoutePolicy) => (rule.route === "direct" ? undefined : rule.route.account);
++const routeAccount = (rule: RoutePolicy) =>
++  rule.route === "direct" ? undefined : rule.route.account;
 +
 +export const routeLabel = (routes: readonly RouteOffer[], route: RoutePolicy["route"]) => {
 +  if (route === "direct") return "Direct";
@@ -1295,53 +1298,54 @@ new file mode 100644
 +              rule.origin === "default" &&
 +              routes.some((route) => route.account === routeAccount(rule) && routeOff(route));
 +            return (
-+            <PolicyRuleRow
-+              key={rule.id}
-+              id={routeRuleAnchor(rule.id)}
-+              highlighted={focused === rule.id || (editing !== "new" && editing?.id === rule.id)}
-+              title={targetLabel(directory, rule)}
-+              badge={rule.origin === "default" ? <Badge>Default</Badge> : undefined}
-+              detail={
-+                rule.revoked ? (
-+                  offRoute ? (
-+                    `Revoked · ${routeOffHint}`
++              <PolicyRuleRow
++                key={rule.id}
++                id={routeRuleAnchor(rule.id)}
++                highlighted={focused === rule.id || (editing !== "new" && editing?.id === rule.id)}
++                title={targetLabel(directory, rule)}
++                badge={rule.origin === "default" ? <Badge>Default</Badge> : undefined}
++                detail={
++                  rule.revoked ? (
++                    offRoute ? (
++                      `Revoked · ${routeOffHint}`
++                    ) : (
++                      "Revoked"
++                    )
 +                  ) : (
-+                    "Revoked"
++                    <>
++                      <p>{routeLabel(routes, rule.route)}</p>
++                      {rule.origin === "default" && (
++                        <p>
++                          Created when you switched routing on ·{" "}
++                          <LocalTime value={rule.updatedAt} />
++                        </p>
++                      )}
++                    </>
 +                  )
-+                ) : (
-+                  <>
-+                    <p>{routeLabel(routes, rule.route)}</p>
-+                    {rule.origin === "default" && (
-+                      <p>
-+                        Created when you switched routing on · <LocalTime value={rule.updatedAt} />
-+                      </p>
-+                    )}
-+                  </>
-+                )
-+              }
-+              canEdit
-+              editBlocked={offRoute}
-+              revoked={rule.revoked}
-+              editing={editing === "new" || (editing !== undefined && editing.id === rule.id)}
-+              onEdit={() => setEditing(rule)}
-+              onRevoke={() =>
-+                // The default rule is the switch: revoking it switches the route off in order.
-+                rule.origin === "default" && rule.route !== "direct"
-+                  ? switchOff({ account: rule.route.account })
-+                  : revoke({ id: rule.id, revision: rule.revision })
-+              }
-+              history={
-+                <PolicyHistory
-+                  page={(after) =>
-+                    routePolicyHistoryAtom({
-+                      organization,
-+                      policy: rule.id,
-+                      ...(after === undefined ? {} : { after }),
-+                    })
-+                  }
-+                />
-+              }
-+            />
++                }
++                canEdit
++                editBlocked={offRoute}
++                revoked={rule.revoked}
++                editing={editing === "new" || (editing !== undefined && editing.id === rule.id)}
++                onEdit={() => setEditing(rule)}
++                onRevoke={() =>
++                  // The default rule is the switch: revoking it switches the route off in order.
++                  rule.origin === "default" && rule.route !== "direct"
++                    ? switchOff({ account: rule.route.account })
++                    : revoke({ id: rule.id, revision: rule.revision })
++                }
++                history={
++                  <PolicyHistory
++                    page={(after) =>
++                      routePolicyHistoryAtom({
++                        organization,
++                        policy: rule.id,
++                        ...(after === undefined ? {} : { after }),
++                      })
++                    }
++                  />
++                }
++              />
 +            );
 +          })}
 +        </ul>
@@ -2151,8 +2155,8 @@ new file mode 100644
 +              : "Routing is off, but rules still use it. Their calls are paused."}
 +          </h3>
 +          <p className="text-sm text-muted-foreground">
-+            {ruleCount(rules)} {rules === 1 ? "sends" : "send"} calls through {route.label}.
-+            Switch the route on, or change {rules === 1 ? "the rule" : "the rules"} to Direct.
++            {ruleCount(rules)} {rules === 1 ? "sends" : "send"} calls through {route.label}. Switch
++            the route on, or change {rules === 1 ? "the rule" : "the rules"} to Direct.
 +          </p>
 +        </div>
 +      </div>

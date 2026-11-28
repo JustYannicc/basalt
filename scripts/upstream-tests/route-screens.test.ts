@@ -129,7 +129,10 @@ test("a pool row says why it doesn't use a subscription, in the reader's words",
 test("a route is off only while no exit is selected and the gateway says off", () => {
   const exit = { id: "nodeHome", name: "home-exit", online: false, lastSeen: null };
   const offer = (selected: typeof exit | null, state: Reading["state"]) =>
-    ({ exit: selected, reading: reading({ state }) }) as Pick<RouteOffer, "reading" | "exit"> as RouteOffer;
+    ({ exit: selected, reading: reading({ state }) }) as Pick<
+      RouteOffer,
+      "reading" | "exit"
+    > as RouteOffer;
   assert.equal(routeOff(offer(null, "off")), true);
   // An exit that went missing keeps its selection: the route is down, not off.
   assert.equal(routeOff(offer(exit, "down")), false);
