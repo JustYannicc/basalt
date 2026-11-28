@@ -1,9 +1,4 @@
-import connections from "./tailscale.connections.json" with { type: "json" };
-import source from "./tailscale.json" with { type: "json" };
 import type { Feed, FeedEntry } from "./feed.ts";
-
-/** The carried package adds the tailnet device beside the unchanged API providers. */
-export const tailscaleSource = source;
 
 /**
  * Tailscale's API takes an OAuth client from the person's own tailnet (client credentials). Its
@@ -27,39 +22,14 @@ export const tailscaleConnectionGuidance = [
       ],
     },
   },
-  ...connections.connectionGuidance,
 ];
-
-/**
- * Joining the tailnet is a second connection inside the Tailscale app, the way Sentry offers a
- * second one: its own requirement, an interactive method the host runs, and its guide.
- */
-export const tailnetDeviceMethod = {
-  method: "device",
-  kind: "interactive",
-  label: "Tailscale",
-};
 
 export function withTailscaleGuidance(feed: Feed): Feed {
   return {
     ...feed,
     apps: feed.apps.map((entry): FeedEntry => {
-      if (entry.id !== "tailscale" || entry.package !== source.package) return entry;
-      return {
-        ...entry,
-        auth: [
-          ...entry.auth.filter(
-            (method) =>
-              typeof method !== "object" ||
-              method === null ||
-              !("method" in method) ||
-              method.method !== tailnetDeviceMethod.method,
-          ),
-          tailnetDeviceMethod,
-        ],
-        requirementTools: connections.requirementTools,
-        connectionGuidance: tailscaleConnectionGuidance,
-      };
+      if (entry.id !== "tailscale" || entry.package !== "@executor.sh/tailscale") return entry;
+      return { ...entry, connectionGuidance: tailscaleConnectionGuidance };
     }),
   };
 }
