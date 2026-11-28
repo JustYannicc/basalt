@@ -435,6 +435,17 @@ const program = Effect.gen(function* () {
         tokens.includes("≥") || /known for all but/u.test(tokens),
         false,
       );
+      // Plain, not blank: the tile shows the whole total in the mock's short form ("160B").
+      const counted = summaryReply(input(0))
+        .daily.flatMap((group) => group.buckets)
+        .reduce((sum, bucket) => sum + Number(bucket.details.tokens.total.sum), 0);
+      const whole = new Intl.NumberFormat("en", {
+        notation: "compact",
+        maximumSignificantDigits: 3,
+      })
+        .format(counted)
+        .replace("K", "k");
+      checked("a fully counted token total shows its figure", tokens.includes(whole), true);
     }),
   );
   yield* shoot("overview", screen);
