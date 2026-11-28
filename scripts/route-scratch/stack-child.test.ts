@@ -61,7 +61,7 @@ test("a failed or unstartable stack destroy says so in closed words", async () =
   await assert.rejects(
     runStack(process.execPath, ["--eval", "process.exit(3)"], { endAt: Date.now() + 60_000 }),
     (error: unknown) =>
-      error instanceof Error && !(error instanceof StackCut) && /exit 3$/u.test(error.message),
+      error instanceof Error && !(error instanceof StackCut) && error.message.endsWith("exit 3"),
   );
   await assert.rejects(
     runStack(fileURLToPath(new URL("./test/missing-command", import.meta.url)), [], {
