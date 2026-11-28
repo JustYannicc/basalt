@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runPoolFleet, type DispatchInput } from "./dispatch.ts";
 import { controllerSettleMs } from "./operations.ts";
+import { fakeClock } from "./test/fake-clock.ts";
 import { harness } from "./test/harness.ts";
 import { SlotRefused } from "../../src/pool/runtime-slots/contract.ts";
 import { runtimeErrorResponse } from "../../src/pool/runtime-slots/request-error.ts";
+import { throughController } from "../../src/pool/operations-call.ts";
+import { runtimeHandoffPath } from "../../src/pool/runtime-slots/handoff-command.ts";
 
 const go = "coordinator-2026-11-24-fleet-settle";
 const dispatch = (mode: string): DispatchInput => ({
@@ -13,20 +16,6 @@ const dispatch = (mode: string): DispatchInput => ({
   ref: "refs/heads/main",
   event: "workflow_dispatch",
 });
-/** A clock the lane's waits move, so the handover bound runs in no real time; signed commands stay fresh. */
-const fakeClock = () => {
-  const clock = { start: Date.now(), at: Date.now(), sleeps: [] as number[] };
-  return {
-    clock,
-    deps: {
-      now: () => clock.at,
-      sleep: async (ms: number) => {
-        clock.sleeps.push(ms);
-        clock.at += ms;
-      },
-    },
-  };
-};
 const cause = (result: Awaited<ReturnType<typeof runPoolFleet>>) =>
   String("cause" in result ? result.cause : "");
 
@@ -125,7 +114,7 @@ test("a send the bridge answers without the Worker names the step and the answer
     assert.equal(result.ok, false);
     assert.match(
       cause(result),
-      /handoff\.command\.action=fleet-configure handoff\.response\.http=503 handoff\.response\.step=unclassified .*\) at step send$/u,
+      /handoff\.command\.action=fleet-configure handoff\.response\.http=503 handoff\.response\.origin=unmarked handoff\.response\.step=unclassified .*\) at step send$/u,
     );
   } finally {
     await lane.close();
@@ -140,7 +129,10 @@ test("a refused inspect prints the answer's status, so a non-Worker answer shows
   try {
     const result = await runPoolFleet(dispatch("inspect"), lane.deps());
     assert.equal(result.ok, false);
-    assert.match(cause(result), /handoff\.command\.action=inspect handoff\.response\.http=502/u);
+    assert.match(
+      cause(result),
+      /handoff\.command\.action=inspect handoff\.response\.http=502 handoff\.response\.origin=unmarked /u,
+    );
   } finally {
     await lane.close();
   }
@@ -208,11 +200,12 @@ test("old code past the handover refuses as controller-code-mismatch, sends noth
 
 test("any other Worker refusal stands at once, with its reason and step", async () => {
   const { clock, deps } = fakeClock();
+  // The Worker's own refusal, as its operations entrypoint answers it: marked, so sent only once.
+  const refusal = await throughController(runtimeHandoffPath, async () =>
+    runtimeErrorResponse(new SlotRefused("selection"), "handoff"),
+  );
   const lane = await harness({
-    handoffFailure: (action) =>
-      action === "fleet-inspect"
-        ? runtimeErrorResponse(new SlotRefused("selection"), "handoff")
-        : undefined,
+    handoffFailure: (action) => (action === "fleet-inspect" ? refusal.clone() : undefined),
   });
   try {
     const result = await runPoolFleet(dispatch("configure-and-accept"), {
@@ -222,6 +215,8 @@ test("any other Worker refusal stands at once, with its reason and step", async 
     assert.equal(result.ok, false);
     assert.match(cause(result), /handoff\.response\.reason=slot_selection .*\) at step inspect$/u);
     assert.deepEqual(clock.sleeps, []);
+    // A marked refusal is the Worker's own answer: never sent on a second session.
+    assert.equal(lane.actions.filter((action) => action === "fleet-inspect").length, 1);
   } finally {
     await lane.close();
   }
