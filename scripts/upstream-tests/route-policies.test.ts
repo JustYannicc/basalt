@@ -350,16 +350,16 @@ test("switching off asks the gateway first, so a refusal keeps the rule and a re
 
 /** A gateway stand-in that runs `meanwhile` inside one selection, as a second tab would. */
 const interleaving = (when: (settings: Settings) => boolean) => {
-  const held: Settings[] = [];
-  let meanwhile: Effect.Effect<unknown, unknown> | undefined;
+  const selected: Settings[] = [];
+  let meanwhile: Effect.Effect<unknown, Error> | undefined;
   return {
-    held,
-    during: (effect: Effect.Effect<unknown, unknown>) => {
+    selected,
+    during: (effect: Effect.Effect<unknown, Error>) => {
       meanwhile = effect;
     },
     select: (settings: Settings) =>
       Effect.gen(function* () {
-        held.push(settings);
+        selected.push(settings);
         if (meanwhile && when(settings)) {
           const run = meanwhile;
           meanwhile = undefined;
@@ -380,7 +380,7 @@ test("a switch-off that runs while a switch-on selects wins: no default through 
         rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" }),
       );
       assert.equal(refused._tag, "RoutePolicyConflict");
-      assert.deepEqual(routes.held.at(-1), { ...home, exitId: null, whenDown: "stop" });
+      assert.deepEqual(routes.selected.at(-1), { ...home, exitId: null, whenDown: "stop" });
       assert.equal((yield* rules.resolve({})).route, "direct");
       // Switching on again, alone, works.
       yield* rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
@@ -397,7 +397,7 @@ test("a switch-on that runs while a switch-off selects leaves the exit on and no
       routes.during(rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" }));
       yield* rules.switchOff(home);
       // The gateway holds the exit, the default is revoked: on, with nothing sent by default.
-      assert.deepEqual(routes.held.at(-1), { ...home, exitId: "exit-home", whenDown: "stop" });
+      assert.deepEqual(routes.selected.at(-1), { ...home, exitId: "exit-home", whenDown: "stop" });
       assert.equal((yield* rules.resolve({})).route, "direct");
       // The Routes section derives on and off from the gateway's exit, never from the default.
       const exit = { id: "exit-home", name: "exit", online: true, lastSeen: null };
