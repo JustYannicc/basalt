@@ -8,7 +8,7 @@ import type { PoolApi } from "./api.ts";
 import { LabMark } from "./lab.tsx";
 import { labIdentity } from "./lab-name.ts";
 import { summaryLabExplanation } from "./summary-names.ts";
-import { overviewAccounts } from "./overview-accounts.ts";
+import { accountsInPoolText } from "./overview-accounts.ts";
 import { readSeries, type SeriesRead } from "./series-model.ts";
 import { formatCount, formatMetric, formatShare, plural } from "./summary-format.ts";
 import { breakdown, type Breakdown, type Metric } from "./summary-model.ts";
@@ -270,7 +270,6 @@ export function SummaryBreakdown({
   const unknownLab = by === "provider" ? summaryLabExplanation(groups) : null;
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const accounts = useAccounts(api, summary, by === "provider" && open.size > 0);
-  const pool = overviewAccounts(view);
   const toggle = (lab: string) => {
     const next = new Set(open);
     if (next.has(lab)) next.delete(lab);
@@ -294,7 +293,7 @@ export function SummaryBreakdown({
         <ul className="grid rounded-lg border">
           {rows.map((row, index) => {
             const lab = by === "provider" ? row.key : null;
-            const inPool = lab === null ? 0 : pool.filter((a) => a.provider === lab).length;
+            const inPool = lab === null ? null : accountsInPoolText(view, lab);
             const expanded = lab !== null && open.has(lab);
             const title = by === "provider" ? name(row.key) : (row.key ?? "Unknown model");
             return (
@@ -310,13 +309,19 @@ export function SummaryBreakdown({
                     )}
                     <div className="grid min-w-0">
                       <span className="truncate text-sm font-medium">{title}</span>
-                      <span className="text-xs text-muted-foreground">
-                        {lab !== null
-                          ? inPool === 0
-                            ? "No account in pool"
-                            : plural(inPool, "account in pool", "accounts in pool")
-                          : plural(row.requests, "request", "requests")}
-                      </span>
+                      {lab === null ? (
+                        <span className="text-xs text-muted-foreground">
+                          {plural(row.requests, "request", "requests")}
+                        </span>
+                      ) : inPool === null ? (
+                        // Until the pool view arrives the count is unknown, never "none".
+                        <span
+                          aria-hidden="true"
+                          className="my-0.5 h-3 w-24 animate-pulse rounded bg-accent"
+                        />
+                      ) : (
+                        <span className="text-xs text-muted-foreground">{inPool}</span>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 justify-self-end">
