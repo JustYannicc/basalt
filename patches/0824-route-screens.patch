@@ -241,7 +241,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading.tsx
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,250 @@
 +import { useState, type ReactNode } from "react";
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +import { Button } from "@executor-js/ui/components/button";
@@ -259,9 +259,13 @@ new file mode 100644
 +
 +export {
 +  exitName,
++  exitsUnreadable,
 +  gatewayAnswered,
 +  relayCity,
 +  routeCondition,
++  routeOff,
++  routeSectionId,
++  rulesThrough,
 +  routeTone,
 +  type RouteTone,
 +  unsupportedNote,
@@ -342,21 +346,27 @@ new file mode 100644
 +  );
 +}
 +
++export const ruleCount = (count: number) => `${count} ${count === 1 ? "rule" : "rules"}`;
++
 +/** The full reading: one sentence, its state, and the one action that state needs. */
 +export function RouteReadingCard({
 +  route,
++  usedByRules = 0,
 +  onTurnOn,
 +  onSignIn,
 +  pending,
 +}: {
 +  readonly route: RouteOffer;
++  /** Active rules through this route: switched off, their calls are refused, never sent direct. */
++  readonly usedByRules?: number;
 +  readonly onTurnOn?: () => void;
 +  readonly onSignIn?: () => void;
 +  readonly pending?: boolean;
 +}) {
 +  const { reading } = route;
 +  const condition = routeCondition(reading);
-+  const tone = routeTone(reading);
++  const stranded = condition === "off" && usedByRules > 0;
++  const tone = stranded ? "bad" : routeTone(reading);
 +  const exit = exitName(route);
 +  const since = <RouteMoment at={reading.since} />;
 +  const title =
@@ -380,6 +390,8 @@ new file mode 100644
 +      <>
 +        {exit} down since {since} · using the direct connection
 +      </>
++    ) : stranded ? (
++      `${ruleCount(usedByRules)} still ${usedByRules === 1 ? "sends" : "send"} calls through it · those calls are paused`
 +    ) : condition === "off" ? (
 +      "Models and tools use Signalbox's own address"
 +    ) : (
@@ -433,7 +445,10 @@ new file mode 100644
 +  );
 +}
 +
-+/** The compact line on an account a rule routes: how its calls leave right now. */
++/**
++ * The compact line on an account a rule routes: how its calls leave right now. A rule routes it,
++ * so a route switched off refuses its calls: paused, never direct.
++ */
 +export function RouteLine({
 +  route,
 +  className,
@@ -443,7 +458,7 @@ new file mode 100644
 +}) {
 +  const { reading } = route;
 +  const condition = routeCondition(reading);
-+  const tone = routeTone(reading);
++  const tone = condition === "off" ? "bad" : routeTone(reading);
 +  const exit = exitName(route);
 +  const [lead, rest]: readonly [ReactNode, ReactNode?] =
 +    condition === "active"
@@ -467,7 +482,7 @@ new file mode 100644
 +              </>,
 +            ]
 +          : condition === "off"
-+            ? ["Route off"]
++            ? ["Route off — paused"]
 +            : ["Sign in again", "Tailscale key expired"];
 +  return (
 +    <p className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs", className)}>
@@ -481,7 +496,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-reading-state.ts b/a
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-reading-state.ts
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,130 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +/** Tailscale relay regions by their short code; an unknown code shows as itself. */
@@ -538,6 +553,26 @@ new file mode 100644
 +  signin: "warn",
 +};
 +export const routeTone = (reading: Reading) => tones[routeCondition(reading)];
++
++/** The route's Routes section on its app page, where it is switched on. */
++export const routeSectionId = (route: Pick<RouteOffer, "account">) => `route-${route.account}`;
++
++/** Switched off: no exit selected, so the gateway refuses every call a rule sends through it. */
++export const routeOff = (route: RouteOffer) =>
++  route.exit === null && routeCondition(route.reading) === "off";
++
++/** How many active rules send calls through the route. */
++export const rulesThrough = (
++  rules: readonly {
++    readonly revoked: boolean;
++    readonly route: "direct" | { readonly account: string };
++  }[],
++  account: string,
++) => rules.filter((rule) => !rule.revoked && rule.route !== "direct" && rule.route.account === account).length;
++
++/** The gateway couldn't list the tailnet's exits, so an empty list says nothing about them. */
++export const exitsUnreadable = (reading: Reading) =>
++  reading.reason === "route_gateway_unavailable" || reading.reason === "route_status_unavailable";
 +
 +/** The exit the route is set to, by the gateway's name for it when it has one. */
 +export const exitName = (route: RouteOffer) =>
@@ -596,7 +631,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-section.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-section.tsx
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,435 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Link, useNavigate } from "@tanstack/react-router";
@@ -630,7 +665,10 @@ new file mode 100644
 +  RouteMoment,
 +  RouteReadingCard,
 +  exitName,
++  exitsUnreadable,
 +  routeCondition,
++  routeSectionId,
++  rulesThrough,
 +  unsupportedNote,
 +} from "./route-reading.tsx";
 +import { RouteRules, routeRuleAnchor } from "./route-rules.tsx";
@@ -644,7 +682,6 @@ new file mode 100644
 +  return routes.filter((route) => linked.has(route.account));
 +};
 +
-+const routeSectionId = (route: RouteOffer) => `route-${route.account}`;
 +
 +/** The route screen with its three reads: the routes, the caller's rules and the directory. */
 +export function RouteAppTabView({ app }: { readonly app: AppId }) {
@@ -704,6 +741,7 @@ new file mode 100644
 +      added[route.account] === undefined &&
 +      ((route.exit?.id ?? null) !== null ||
 +        routeCondition(route.reading) === "signin" ||
++        rulesThrough(rules, route.account) > 0 ||
 +        rules.some((rule) => rule.origin === "default" && routeOf(rule) === route.account)),
 +  );
 +  const only = mine.length === 1 ? mine[0] : undefined;
@@ -720,6 +758,7 @@ new file mode 100644
 +              <RouteReadingCard
 +                key={route.account}
 +                route={route}
++                usedByRules={rulesThrough(rules, route.account)}
 +                onTurnOn={() =>
 +                  document.getElementById(routeSectionId(route))?.scrollIntoView({ block: "start" })
 +                }
@@ -886,6 +925,7 @@ new file mode 100644
 +      </p>
 +      <ExitPicker
 +        exits={route.exits}
++        unreadable={exitsUnreadable(route.reading)}
 +        selected={selected}
 +        disabled={pending}
 +        label={`Exit node for ${route.label}`}
@@ -1031,7 +1071,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-exit-picker.tsx
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,92 @@
 +import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
 +
 +type RouteExit = RouteOffer["exits"][number];
@@ -1063,6 +1103,7 @@ new file mode 100644
 + */
 +export function ExitPicker({
 +  exits,
++  unreadable = false,
 +  selected,
 +  current = selected,
 +  disabled,
@@ -1070,6 +1111,8 @@ new file mode 100644
 +  onSelect,
 +}: {
 +  readonly exits: readonly RouteExit[];
++  /** The gateway couldn't list the exits, so an empty list means unknown, not none. */
++  readonly unreadable?: boolean;
 +  readonly selected: string | null;
 +  /** The exit the route uses now, when the picker is choosing a different one. */
 +  readonly current?: string | null;
@@ -1080,7 +1123,9 @@ new file mode 100644
 +  if (exits.length === 0)
 +    return (
 +      <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">
-+        Your tailnet offers no exit nodes yet. Turn on an exit node in Tailscale, and it shows here.
++        {unreadable
++          ? "The exit nodes can't be read right now. They show here again once Signalbox reaches your tailnet."
++          : "Your tailnet offers no exit nodes yet. Turn on an exit node in Tailscale, and it shows here."}
 +      </p>
 +    );
 +  return (
@@ -1123,7 +1168,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-rules.tsx b/apps/hos
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-rules.tsx
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,202 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import type { RouteOffer, RoutePolicy } from "@executor-js/hosted-server/route-policies";
@@ -1139,14 +1184,15 @@ new file mode 100644
 +} from "../../contracts/route-policies.ts";
 +import { PolicyRuleRow } from "./tool-policies.tsx";
 +import { PolicyHistory } from "./tool-policy-history.tsx";
-+import { RouteRuleEditor } from "./route-rule-editor.tsx";
-+import { exitName } from "./route-reading.tsx";
++import { RouteRuleEditor, routeOffHint } from "./route-rule-editor.tsx";
++import { exitName, routeOff } from "./route-reading.tsx";
 +
 +type Directory = typeof ResourceDirectory.Type;
 +
 +/** The fragment that opens the Rules list on one rule, from anywhere that links to it. */
 +export const routeRuleAnchor = (policy: string) => `route-rule-${policy}`;
 +export const routeRulesAnchor = "route-rules";
++const routeAccount = (rule: RoutePolicy) => (rule.route === "direct" ? undefined : rule.route.account);
 +
 +export const routeLabel = (routes: readonly RouteOffer[], route: RoutePolicy["route"]) => {
 +  if (route === "direct") return "Direct";
@@ -1231,7 +1277,13 @@ new file mode 100644
 +        </p>
 +      ) : (
 +        <ul className="divide-y rounded-lg border" aria-label="Route rules">
-+          {shown.map((rule) => (
++          {shown.map((rule) => {
++            // Restoring the Default through a switched-off route would refuse every call.
++            const offRoute =
++              rule.revoked &&
++              rule.origin === "default" &&
++              routes.some((route) => route.account === routeAccount(rule) && routeOff(route));
++            return (
 +            <PolicyRuleRow
 +              key={rule.id}
 +              id={routeRuleAnchor(rule.id)}
@@ -1240,7 +1292,11 @@ new file mode 100644
 +              badge={rule.origin === "default" ? <Badge>Default</Badge> : undefined}
 +              detail={
 +                rule.revoked ? (
-+                  "Revoked"
++                  offRoute ? (
++                    `Revoked · ${routeOffHint}`
++                  ) : (
++                    "Revoked"
++                  )
 +                ) : (
 +                  <>
 +                    <p>{routeLabel(routes, rule.route)}</p>
@@ -1253,6 +1309,7 @@ new file mode 100644
 +                )
 +              }
 +              canEdit
++              editBlocked={offRoute}
 +              revoked={rule.revoked}
 +              editing={editing === "new" || (editing !== undefined && editing.id === rule.id)}
 +              onEdit={() => setEditing(rule)}
@@ -1274,7 +1331,8 @@ new file mode 100644
 +                />
 +              }
 +            />
-+          ))}
++            );
++          })}
 +        </ul>
 +      )}
 +      <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1317,7 +1375,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx b/ap
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-rule-editor.tsx
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,260 @@
 +import { useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Exit } from "effect";
@@ -1341,7 +1399,10 @@ new file mode 100644
 +import { saveRoutePolicyAtom } from "../../contracts/route-policies.ts";
 +import { appError } from "../../contracts/errors.ts";
 +import { PolicyEditorFooter } from "./tool-policy-editor.tsx";
-+import { exitName } from "./route-reading.tsx";
++import { exitName, routeOff } from "./route-reading.tsx";
++
++/** Said where a rule would send calls through a switched-off route, which refuses them all. */
++export const routeOffHint = "This route is off. Switch it on under Routes first.";
 +
 +type Scope = "everything" | "app" | "account" | "workflow";
 +const scopes: Readonly<Record<Scope, string>> = {
@@ -1425,6 +1486,7 @@ new file mode 100644
 +        // A rule through a route the person no longer has is never saved as direct by accident.
 +        if (chosen === undefined && draft.route !== "direct")
 +          return setError("Choose a route, or Direct.");
++        if (chosen !== undefined && routeOff(chosen)) return setError(routeOffHint);
 +        setPending(true);
 +        const result = await save({
 +          target,
@@ -1474,7 +1536,7 @@ new file mode 100644
 +                <SelectItem key={offer.account} value={offer.account}>
 +                  <span className="flex w-full items-center justify-between gap-6">
 +                    <span>
-+                      {offer.label} · via {exitName(offer)}
++                      {offer.label} · {routeOff(offer) ? "off" : `via ${exitName(offer)}`}
 +                    </span>
 +                    <span className="text-xs text-muted-foreground">
 +                      {offerApp(directory, offer)}
@@ -1578,7 +1640,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/route-blocker.tsx b/apps/h
 new file mode 100644
 --- /dev/null
 +++ b/apps/hosted/web/src/implementation/pages/route-blocker.tsx
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,285 @@
 +import { useEffect, useState } from "react";
 +import { useAtomSet } from "@effect/atom-react";
 +import { Option, Exit } from "effect";
@@ -1597,12 +1659,16 @@ new file mode 100644
 +  switchRouteOffAtom,
 +} from "../../contracts/route-policies.ts";
 +import { ExitPicker } from "./route-exit-picker.tsx";
++import { OffRouteBlocker } from "./route-off-blocker.tsx";
 +import {
 +  RouteDay,
 +  RouteMoment,
 +  exitName,
++  exitsUnreadable,
 +  gatewayAnswered,
 +  routeCondition,
++  routeOff,
++  rulesThrough,
 +} from "./route-reading.tsx";
 +
 +const isToday = (at: number) => new Date(at).toDateString() === new Date().toDateString();
@@ -1663,6 +1729,12 @@ new file mode 100644
 +    for (const account of recoveredKey.split(",")) if (account !== "") forget(account);
 +  }, [recoveredKey]);
 +  const routes = paused.filter((route) => !waited(route));
++  // Switched off while a rule still sends calls through it: refused until someone acts, and no
++  // Wait, because nothing clears it by itself.
++  const policies = Option.isSome(rules.data) ? rules.data.value.policies : [];
++  const off = all
++    .filter((route) => routeOff(route) && used.has(route.account))
++    .map((route) => ({ route, rules: rulesThrough(policies, route.account) }));
 +  const appOf = (route: RouteOffer) =>
 +    Option.isSome(directory.data)
 +      ? directory.data.value.apps.find((entry) => entry.linkedAccounts.includes(route.account))?.app
@@ -1675,7 +1747,7 @@ new file mode 100644
 +    }
 +    rerender((count) => count + 1);
 +  };
-+  return { routes, appOf, wait };
++  return { routes, off, count: routes.length + off.length, appOf, wait };
 +}
 +
 +export function RouteBlockers({
@@ -1689,7 +1761,7 @@ new file mode 100644
 +        <h2 id="blockers-title" className="text-[15px] font-semibold">
 +          Blockers
 +        </h2>
-+        <span className="text-xs text-muted-foreground">{blockers.routes.length}</span>
++        <span className="text-xs text-muted-foreground">{blockers.count}</span>
 +      </div>
 +      {blockers.routes.map((route) => (
 +        <RouteBlocker
@@ -1697,6 +1769,14 @@ new file mode 100644
 +          route={route}
 +          app={blockers.appOf(route)}
 +          onWait={() => blockers.wait(route)}
++        />
++      ))}
++      {blockers.off.map(({ route, rules }) => (
++        <OffRouteBlocker
++          key={route.account}
++          route={route}
++          rules={rules}
++          app={blockers.appOf(route)}
 +        />
 +      ))}
 +    </section>
@@ -1729,6 +1809,7 @@ new file mode 100644
 +    else setPicking(false);
 +  };
 +  const choice = route.exits.find((entry) => entry.id === picked);
++  const selected = route.exit;
 +  return (
 +    <article
 +      aria-label="Route down"
@@ -1773,6 +1854,7 @@ new file mode 100644
 +          <p className="text-sm font-medium">Send everything through</p>
 +          <ExitPicker
 +            exits={route.exits}
++            unreadable={exitsUnreadable(route.reading)}
 +            selected={picked}
 +            current={route.exit?.id ?? null}
 +            disabled={pending}
@@ -1809,21 +1891,20 @@ new file mode 100644
 +            <Button variant="outline" disabled={pending} onClick={() => setPicking(true)}>
 +              Pick another route
 +            </Button>
-+            <Button
-+              variant="outline"
-+              disabled={pending}
-+              onClick={() =>
-+                void run(() =>
-+                  setRoute({
-+                    account: route.account,
-+                    exitId: route.exit?.id ?? null,
-+                    whenDown: "direct",
-+                  }),
-+                )
-+              }
-+            >
-+              Use direct connection
-+            </Button>
++            {/* Direct (route down) keeps the selected exit; without knowing it, it can't be kept. */}
++            {selected !== null && (
++              <Button
++                variant="outline"
++                disabled={pending}
++                onClick={() =>
++                  void run(() =>
++                    setRoute({ account: route.account, exitId: selected.id, whenDown: "direct" }),
++                  )
++                }
++              >
++                Use direct connection
++              </Button>
++            )}
 +            <Button
 +              variant="ghost"
 +              disabled={pending}
@@ -2011,6 +2092,83 @@ new file mode 100644
 +    <p className="text-xs text-muted-foreground">{teammatesNote}</p>
 +  ) : null;
 +}
+diff --git a/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx b/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/web/src/implementation/pages/route-off-blocker.tsx
+@@ -0,0 +1,72 @@
++import { Link } from "@tanstack/react-router";
++import type { RouteOffer } from "@executor-js/hosted-server/route-policies";
++import { Badge } from "@executor-js/ui/components/badge";
++import { Button } from "@executor-js/ui/components/button";
++import { AppIcon } from "@executor-js/ui/dashboard/common";
++import { useOrganizationRoute } from "../components/organization.tsx";
++import { ruleCount, routeSectionId } from "./route-reading.tsx";
++import { routeRulesAnchor } from "./route-rules.tsx";
++
++/**
++ * A route switched off while rules still send calls through it. The gateway refuses those calls
++ * rather than send them direct, so they stay paused until the route is on again or the rules
++ * change. Both ways out live on the route's own page.
++ */
++export function OffRouteBlocker({
++  route,
++  rules,
++  app,
++}: {
++  readonly route: RouteOffer;
++  readonly rules: number;
++  readonly app: Parameters<typeof AppIcon>[0]["app"] | undefined;
++}) {
++  const { slug } = useOrganizationRoute();
++  return (
++    <article
++      aria-label="Route off"
++      className="grid gap-4 rounded-xl border border-destructive/30 p-4 sm:p-5"
++    >
++      <div className="flex gap-3">
++        {app !== undefined && <AppIcon app={app} />}
++        <div className="grid min-w-0 gap-1">
++          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
++            <Badge className="bg-destructive/10 text-destructive">Blocker</Badge>
++            <span>{app?.name ?? "Tailscale"}</span>
++          </p>
++          <h3 className="text-[15px] font-medium">
++            Routing is off, but rules still use it. Their calls are paused.
++          </h3>
++          <p className="text-sm text-muted-foreground">
++            {ruleCount(rules)} {rules === 1 ? "sends" : "send"} calls through {route.label}.
++            Switch the route on, or change {rules === 1 ? "the rule" : "the rules"} to Direct.
++          </p>
++        </div>
++      </div>
++      {app !== undefined && (
++        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
++          <Button asChild>
++            <Link
++              to="/org/$organizationSlug/apps/$appId"
++              params={{ organizationSlug: slug, appId: app.id }}
++              search={{ view: "app" }}
++              hash={routeSectionId(route)}
++            >
++              Turn on
++            </Link>
++          </Button>
++          <Button variant="outline" asChild>
++            <Link
++              to="/org/$organizationSlug/apps/$appId"
++              params={{ organizationSlug: slug, appId: app.id }}
++              search={{ view: "app" }}
++              hash={routeRulesAnchor}
++            >
++              Open rules
++            </Link>
++          </Button>
++        </div>
++      )}
++    </article>
++  );
++}
 diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/hosted/web/src/implementation/pages/tool-policies.tsx
 --- a/apps/hosted/web/src/implementation/pages/tool-policies.tsx
 +++ b/apps/hosted/web/src/implementation/pages/tool-policies.tsx
@@ -2029,7 +2187,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
  import { resourceDirectoryAtom } from "../../contracts/resource-access.ts";
  import { toolPoliciesAtom, revokeToolPolicyAtom } from "../../contracts/tool-policies.ts";
  import { ToolPolicyEditor, approvalModes } from "./tool-policy-editor.tsx";
-@@ -137,27 +137,88 @@
+@@ -137,27 +137,96 @@
  }) {
    const { organization } = useOrganizationRoute();
    const revoke = useAtomSet(revokeToolPolicyAtom(organization), { mode: "promiseExit" });
@@ -2073,6 +2231,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
 +  badge,
 +  detail,
 +  canEdit,
++  editBlocked = false,
 +  revoked,
 +  editing,
 +  onEdit,
@@ -2086,6 +2245,8 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
 +  readonly badge?: ReactNode;
 +  readonly detail: ReactNode;
 +  readonly canEdit: boolean;
++  /** Edit or Restore can't apply now; the row's detail says why. */
++  readonly editBlocked?: boolean;
 +  readonly revoked: boolean;
 +  readonly editing: boolean;
 +  readonly onEdit: () => void;
@@ -2118,9 +2279,15 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
          </div>
          <div className="flex flex-wrap gap-1">
 -          {rule.canEdit && (
-+          {canEdit && (
-             <Button size="sm" variant="ghost" disabled={pending || editing} onClick={onEdit}>
+-            <Button size="sm" variant="ghost" disabled={pending || editing} onClick={onEdit}>
 -              {rule.revoked ? "Restore" : "Edit"}
++          {canEdit && (
++            <Button
++              size="sm"
++              variant="ghost"
++              disabled={pending || editing || editBlocked}
++              onClick={onEdit}
++            >
 +              {revoked ? "Restore" : "Edit"}
              </Button>
            )}
@@ -2129,7 +2296,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
              <Button
                size="sm"
                variant="outline"
-@@ -165,7 +226,7 @@
+@@ -165,7 +234,7 @@
                onClick={async () => {
                  setPending(true);
                  setError(undefined);
@@ -2138,7 +2305,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
                  setPending(false);
                  if (Exit.isFailure(result)) setError(appError(result.cause));
                }}
-@@ -176,8 +237,8 @@
+@@ -176,8 +245,8 @@
            <Button
              size="sm"
              variant="ghost"
@@ -2149,7 +2316,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/tool-policies.tsx b/apps/h
            >
              History
            </Button>
-@@ -188,17 +249,8 @@
+@@ -188,17 +257,8 @@
            {error}
          </p>
        )}
@@ -2443,7 +2610,7 @@ diff --git a/apps/hosted/web/src/implementation/pages/approvals-list-client.tsx 
    return (
      <SharedApprovalsPage
 +      // What needs a person waits here; a route that stopped work comes first.
-+      leading={blockers.routes.length === 0 ? undefined : <RouteBlockers blockers={blockers} />}
++      leading={blockers.count === 0 ? undefined : <RouteBlockers blockers={blockers} />}
        query={liveApprovalsAtom(organization)}
        Failure={HostedFailure}
        review={(item) =>
@@ -2546,3 +2713,20 @@ diff --git a/apps/hosted/web/src/implementation/pages/connect-account.tsx b/apps
                  disabled={disabled}
                  onPendingChange={onPendingChange}
                  Failure={HostedFailure}
+diff --git a/packages/ui/src/implementation/dashboard/account-usage-credits.ts b/packages/ui/src/implementation/dashboard/account-usage-credits.ts
+--- a/packages/ui/src/implementation/dashboard/account-usage-credits.ts
++++ b/packages/ui/src/implementation/dashboard/account-usage-credits.ts
+@@ -72,9 +72,12 @@
+ 
+ /**
+  * What the pool does with the account now. The pool's own reason wins where it explains a refusal:
+- * a never policy blocks credits even while the account could otherwise spend them.
++ * a never policy blocks credits even while the account could otherwise spend them. A subscription
++ * that can't use its owner's route has no status here: the host's route line under the row says
++ * it, in the reader's own words ("your route" or "its owner's route").
+  */
+ export function routingStatus(routing: AccountUsageRouting) {
++  if (routing.use === "blocked" && routing.reason === "route_unsupported") return undefined;
+   if (routing.reason === "credit_policy_never" && routing.use === "credits")
+     return { text: "Credits blocked by pool", credit: true };
+   switch (routing.use) {

@@ -48,10 +48,10 @@ test("a change on an earlier day shows its date", () => {
   assert.match(line.rest ?? "", /since \d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$/u);
 });
 
-test("an off route says so without naming an exit", () => {
+test("an off route pauses the routed subscription, without naming an exit", () => {
   assert.deepEqual(routeLine(reading({ state: "off", exitName: null }), now), {
-    tone: "off",
-    lead: "Route off",
+    tone: "bad",
+    lead: "Route off — paused",
     rest: undefined,
   });
 });

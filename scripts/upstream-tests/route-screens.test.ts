@@ -8,7 +8,9 @@ const {
   exitName,
   relayCity,
   routeCondition,
+  routeOff,
   routeTone,
+  rulesThrough,
   teammatesNoteShown,
   unsupportedNote,
   unsupportedRowText,
@@ -122,4 +124,26 @@ test("switching on says which subscriptions stop because they can't use the rout
 test("a pool row says why it doesn't use a subscription, in the reader's words", () => {
   assert.equal(unsupportedRowText(true), "Not used · can't use your route yet");
   assert.equal(unsupportedRowText(false), "Not used · can't use its owner's route yet");
+});
+
+test("a route is off only while no exit is selected and the gateway says off", () => {
+  const exit = { id: "nodeHome", name: "home-exit", online: false, lastSeen: null };
+  const offer = (selected: typeof exit | null, state: Reading["state"]) =>
+    ({ exit: selected, reading: reading({ state }) }) as Pick<RouteOffer, "reading" | "exit"> as RouteOffer;
+  assert.equal(routeOff(offer(null, "off")), true);
+  // An exit that went missing keeps its selection: the route is down, not off.
+  assert.equal(routeOff(offer(exit, "down")), false);
+  assert.equal(routeOff(offer(null, "down")), false);
+});
+
+test("only active rules through the route count as using it", () => {
+  const rules = [
+    { revoked: false, route: { account: "acc_route" } },
+    { revoked: true, route: { account: "acc_route" } },
+    { revoked: false, route: "direct" as const },
+    { revoked: false, route: { account: "acc_other" } },
+    { revoked: false, route: { account: "acc_route" } },
+  ];
+  assert.equal(rulesThrough(rules, "acc_route"), 2);
+  assert.equal(rulesThrough(rules, "acc_none"), 0);
 });

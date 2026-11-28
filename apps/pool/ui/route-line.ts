@@ -32,5 +32,7 @@ export function routeLine(
     };
   if (route.state === "direct_fallback")
     return { tone: "warn", lead: "Direct (route down)", rest: `${exit} since ${since}` };
-  return { tone: "off", lead: "Route off", rest: undefined };
+  // The pool shows a route only for a subscription a rule sends through it, and a route with no
+  // exit refuses those calls, so off here means paused, never direct.
+  return { tone: "bad", lead: "Route off — paused", rest: undefined };
 }
