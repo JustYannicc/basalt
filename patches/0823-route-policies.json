@@ -1,7 +1,7 @@
 {
   "identity": "basalt-route-policies",
   "file": "0823-route-policies.patch",
-  "content_sha256": "c14ebbd7503feeb75ff068ed9cd9cab7418f3ba10c5ee3a73660a6615ae35253",
+  "content_sha256": "9e78cd1649141c8c02816cd83ff7a2037e364733fa6bedb086c48cc7d501eb60",
   "kind": "overlay",
   "upstream_pull_request": null,
   "database_sensitive": true,

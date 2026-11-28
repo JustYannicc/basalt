@@ -146,8 +146,10 @@ test("switching off and revoking restore direct, and history records every chang
       const routes = gateway();
       const rules = commands(sql, owner, routes);
       const row = yield* rules.switchOn({ ...home, exitId: "exit-home", whenDown: "stop" });
+      // A route that is not the default's still ends with no exit, and the other default stays.
       assert.deepEqual(yield* rules.switchOff(office), { policy: null });
-      assert.equal(routes.selected.length, 1);
+      assert.deepEqual(routes.selected.at(-1), { ...office, exitId: null, whenDown: "stop" });
+      assert.equal((yield* rules.resolve({})).policyId, row.id);
       const off = yield* rules.switchOff(home);
       assert.equal(off.policy?.revoked, true);
       assert.deepEqual(routes.selected.at(-1), { ...home, exitId: null, whenDown: "stop" });
