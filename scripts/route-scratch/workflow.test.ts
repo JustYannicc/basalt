@@ -38,11 +38,16 @@ test("each job's step limits leave room inside the job's own limit", () => {
   }
 });
 
-const namesMain = /(?:^|&& )github\.ref == 'refs\/heads\/main'(?: &&|$)/u;
+/** Main is one of the condition's top-level conjuncts, and no `||` can route around it. */
+const namesMain = (condition = "") =>
+  !condition.includes("||") &&
+  condition
+    .split("&&")
+    .map((term) => term.trim())
+    .includes("github.ref == 'refs/heads/main'");
 
 test("every job names main in its condition", () => {
-  for (const [name, job] of Object.entries(workflow.jobs))
-    assert.match(job.if ?? "", namesMain, name);
+  for (const [name, job] of Object.entries(workflow.jobs)) assert.ok(namesMain(job.if), name);
 });
 
 test("every job that reads a secret names main in its condition and refuses any other ref first", () => {
@@ -51,7 +56,7 @@ test("every job that reads a secret names main in its condition and refuses any 
   );
   assert.ok(holders.length > 0);
   for (const [name, job] of holders) {
-    assert.match(job.if ?? "", namesMain, name);
+    assert.ok(namesMain(job.if), name);
     assert.equal(job.steps?.[0]?.run?.trim(), 'test "$GITHUB_REF" = refs/heads/main', name);
   }
 });

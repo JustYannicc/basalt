@@ -1,7 +1,7 @@
 /**
  * A destroy's time budget, and the stack's run inside it. The stack runs as a child of this run in
- * a process group of its own. A destroy's is ended with everything it started once its share of
- * the budget is spent, so the by-name delete and its read-back always keep theirs.
+ * a process group of its own. A destroy's group is ended once its share of the budget is spent, so
+ * the by-name delete and its read-back always keep theirs.
  */
 import { spawn } from "node:child_process";
 import { basename } from "node:path";
@@ -29,8 +29,9 @@ export class StackCut extends Error {
 /**
  * Runs a command in a process group of its own and, given `endAt` (epoch milliseconds), ends the
  * whole group there, rejecting with `StackCut`. Whatever the group still holds when the command
- * exits is ended too, so nothing it started outlives it. Its output can carry account details and
- * is never kept; it is drained so the command never blocks on a full pipe.
+ * exits is ended too, so everything in its group ends with it. A process that leaves the group
+ * (setsid) is not followed. Its output can carry account details and is never kept; it is drained
+ * so the command never blocks on a full pipe.
  */
 export function runStack(
   command: string,
