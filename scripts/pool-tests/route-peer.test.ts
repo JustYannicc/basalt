@@ -739,6 +739,7 @@ test("routed credentials and sign-ins leave only through their route, refused ro
             if (references.length) savedByHome = await proxiesOf(references);
             return routes.settleSignIn(session, references);
           },
+          settleRuleless: (references) => routes.settleRuleless(references),
           // One Home and no slot selection: one image, the one the start proves.
           servingImage: async () => "rig-image",
         },

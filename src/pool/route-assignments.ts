@@ -761,6 +761,19 @@ export class RouteAssignments {
   settleSignIn(session: string, references: readonly string[]) {
     return this.serial(() => this.settlePass(session, references));
   }
+  /**
+   * A direct sign-in whose start said its owner has no rules: its saved credentials are decided
+   * as a hasRules:false mirror is, so a late membership turn or a failed resolve never holds them.
+   */
+  settleRuleless(references: readonly string[]) {
+    return this.serial(async () => {
+      for (const reference of references) {
+        await this.storage.put(hintPrefix + reference, false);
+        await this.record(reference, null);
+        await this.hold(reference, false);
+      }
+    });
+  }
   private async settlePass(session: string, references: readonly string[]) {
     const raw = await this.storage.get(signInPrefix + session);
     if (raw === undefined) return;
