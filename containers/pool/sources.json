@@ -534,6 +534,15 @@
             "mode": "manual",
             "requires": "Carry 0790 ends a non-streamed generation on its credential once its outcome is unknown, whatever scope the failure behind it has: the caller gets the unknown outcome itself and no other credential or retry round receives the request, while the attempt's result is still recorded once with its credential scope. It builds on carry 0649's unknown outcome. Permanent: the pool must never send a request twice after an upstream accepted it, and upstream chooses to fail over in that case and declined no-replay as a default or an option, so this carry does not retire and is re-cut at every pin move. Each re-cut does the same for local credentials and Home dispatch and passes the non-streamed credential-scoped unknown-outcome regression."
           }
+        },
+        {
+          "identity": "cliproxy-node-dispatch-reply-wait",
+          "file": "0827-node-dispatch-reply-wait.patch",
+          "sha256": "bb6b0bbb7840b9a1885f6eb04bfcb74358877b432225e7fefb16d59a227f62be",
+          "retirement": {
+            "mode": "manual",
+            "requires": "Carry 0827 reads Home's answer to an auth dispatch the node has sent for up to 10 s, past the caller's own deadline and the 3 s operation timeout, so a busy Home no longer turns one late answer into an ambiguous lifetime that drains every execution on the node; a planned rebalance waits for its fenced dispatches as long as one can take to settle instead of stopping the service run after the cancel bound. A dispatch cancelled before it is sent stays deterministic, the probe keeps the operation timeout, and a Home silent past the bound stays ambiguous. Retire when the pinned node waits for an issued dispatch's answer beyond its operation timeout and the caller's deadline, settles a rebalance for as long, and passes the late-answer, caller-deadline, cancel-before-send, probe, silent-past-the-bound and rebalance-settle regressions."
+          }
         }
       ]
     }
