@@ -45,6 +45,11 @@ interface SourceState {
   hash: string | null;
   state: "checked" | "changed" | "unavailable";
   entries: readonly PlanAllowance[];
+  /**
+   * The rows this source last stated, kept through a refused fetch or a change. Read only to tell
+   * whether an aged row is a value the source already held, so one bad answer does not end it.
+   */
+  held?: readonly PlanAllowance[];
 }
 interface State {
   nextAttemptAt: number;
@@ -176,11 +181,15 @@ export class PlanAllowances {
             hash: previous?.hash ?? null,
             state: "unavailable",
             entries: previous?.entries ?? [],
+            ...(previous?.held ? { held: previous.held } : {}),
           };
           return;
         }
         const hash = await digest(JSON.stringify(bodies));
         const old = previous?.entries ?? this.seed.entries.filter((entry) => entry.sourceId === id);
+        const lastHeld =
+          previous?.held ??
+          (previous?.entries ?? []).filter((entry) => entry.verification !== "unknown");
         const revoked = (entry: PlanAllowance): PlanAllowance => ({
           ...entry,
           full: null,
@@ -220,7 +229,9 @@ export class PlanAllowances {
           // A row that arrives already expired is kept only as the value this source already held:
           // seen for the first time, renamed or changed, it was never live here and decides nothing.
           const held = (entry: PlanAllowance) =>
-            old.some((known) => known.verification !== "unknown" && sameValue(known, entry));
+            [...old, ...lastHeld].some(
+              (known) => known.verification !== "unknown" && sameValue(known, entry),
+            );
           const stated = entries.filter(
             (entry) => entry.expiresAt === null || entry.expiresAt > now || held(entry),
           );
@@ -232,6 +243,7 @@ export class PlanAllowances {
             hash,
             state: previous?.hash && previous.hash !== hash ? "changed" : "checked",
             entries: [...stated, ...removed],
+            held: stated.filter((entry) => entry.verification !== "unknown"),
           };
         } catch {
           state.sources[id] = {
@@ -240,6 +252,7 @@ export class PlanAllowances {
             hash,
             state: "changed",
             entries: old.map(revoked),
+            held: lastHeld,
           };
         }
       }),

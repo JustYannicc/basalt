@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { allowanceEntry } from "./data.ts";
 import { PlanAllowances } from "./registry.ts";
 import { capacityWeight } from "../capacity/weights.ts";
 
@@ -496,4 +497,60 @@ test("a kept, expired plan is named once more after its expiry, not every day fo
   }
   assert.deepEqual(named, ["2026-11-25", "2026-11-26"]);
   assert.equal((await promax(registry, clock)).multiplier, 37, "still kept after the last name");
+});
+
+test("one answer that does not parse revokes a kept value only until the source states it again", async () => {
+  let clock = now,
+    broken = false;
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: async (input) =>
+      String(input).includes("planyield")
+        ? broken
+          ? new Response("<html>challenge</html>", { status: 200 })
+          : Response.json({ as_of: "2026-11-13", license: "CC BY 4.0", options: [row(37)] })
+        : new Response(null, { status: 503 }),
+  });
+  await registry.refresh();
+  clock = now + 20 * day;
+  await registry.refresh();
+  assert.equal((await promax(registry, clock)).multiplier, 37, "kept past its age");
+  clock += day;
+  broken = true;
+  await registry.refresh();
+  assert.equal((await promax(registry, clock)).known, false, "a changed answer still revokes");
+  clock += day;
+  broken = false;
+  await registry.refresh();
+  const value = await promax(registry, clock);
+  assert.equal(value.known, true, "the same aged value, stated again, is kept again");
+  assert.equal(value.multiplier, 37);
+});
+
+test("a pool with no stored rows keeps an aged row its seed already held", async () => {
+  const clock = now + 20 * day;
+  const seeded = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: {
+      entries: [
+        allowanceEntry({
+          vendor: "openai",
+          plan: "promax",
+          windowSeconds: 604_800,
+          full: 37,
+          unit: { id: "chatgpt-plus-equivalent", label: "Plus-eq" },
+          kind: "dataset",
+          verification: "reported",
+          sources: ["https://planyield.dev/data/calculator.json"],
+          sourceId: "dataset",
+          checkedAt: Date.parse("2026-11-12T00:00:00Z"),
+          fetchedAt: now,
+        }),
+      ],
+    },
+    fetch: dataset(() => [row(37)]),
+  });
+  await seeded.refresh();
+  assert.equal((await promax(seeded, clock)).multiplier, 37);
 });
