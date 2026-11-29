@@ -163,22 +163,35 @@ test("a live journey in the checkout stops the sweep; a dead one's marker does n
 
 test("a stage another process holds open keeps its buckets, and so does an unanswered check", async () => {
   const { stageInUse } = await import("./journey-environment.mjs");
-  const exitWith =
-    (status, stdout = "") =>
-    () => {
-      throw Object.assign(new Error("lsof"), { status, stdout });
-    };
-  assert.equal(
-    stageInUse("/stage", () => `${process.pid}\n`),
-    false,
-  );
-  assert.equal(
-    stageInUse("/stage", () => `${process.pid}\n4242\n`),
-    true,
-  );
-  // lsof exits 1 with nothing listed when no process has a file open there.
-  assert.equal(stageInUse("/stage", exitWith(1)), false);
-  // Any other failure, a timeout included, counts as in use.
-  assert.equal(stageInUse("/stage", exitWith(null)), true);
-  assert.equal(stageInUse("/stage", exitWith(2)), true);
+  const stage = mkdtempSync(join(tmpdir(), "journey-stage-"));
+  try {
+    const exitWith =
+      (status, stdout = "") =>
+      () => {
+        throw Object.assign(new Error("lsof"), { status, stdout });
+      };
+    assert.equal(
+      stageInUse(stage, () => `${process.pid}\n`),
+      false,
+    );
+    assert.equal(
+      stageInUse(stage, () => `${process.pid}\n4242\n`),
+      true,
+    );
+    // lsof exits 1 whenever some file in the tree has no holder, and still lists the holders it
+    // found: on a real stage it always does.
+    assert.equal(stageInUse(stage, exitWith(1)), false);
+    assert.equal(stageInUse(stage, exitWith(1, `${process.pid}\n`)), false);
+    assert.equal(stageInUse(stage, exitWith(1, `${process.pid}\n4242\n`)), true);
+    // Any other failure, a timeout included, counts as in use.
+    assert.equal(stageInUse(stage, exitWith(null)), true);
+    assert.equal(stageInUse(stage, exitWith(2)), true);
+    // A checkout with no stage has no buckets to keep, and lsof isn't asked.
+    assert.equal(
+      stageInUse(join(stage, "missing"), () => assert.fail("lsof must not run")),
+      false,
+    );
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 });

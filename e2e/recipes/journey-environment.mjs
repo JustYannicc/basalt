@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -121,16 +122,25 @@ function ownUpstream(root, upstream) {
  */
 export function stageInUse(
   local,
-  list = (path) => execFileSync("lsof", ["-t", "+D", path], { encoding: "utf8", timeout: 15_000 }),
+  list = (path) =>
+    execFileSync("lsof", ["-t", "+D", path], {
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }),
 ) {
+  // No stage, no buckets to keep, and no lsof complaint about a missing folder on the journey's stderr.
+  if (!existsSync(local)) return false;
+  let holders;
   try {
-    return list(local)
-      .split("\n")
-      .some((pid) => pid.trim() !== "" && Number(pid) !== process.pid);
+    holders = list(local);
   } catch (error) {
-    // lsof exits 1 when nothing has a file open there.
-    return !(error?.status === 1 && String(error?.stdout ?? "").trim() === "");
+    // lsof exits 1 whenever some file in the tree has no holder, and still lists the ones it found.
+    // Any other failure, a timeout included, can't answer.
+    if (error?.status !== 1) return true;
+    holders = String(error?.stdout ?? "");
   }
+  return holders.split("\n").some((pid) => pid.trim() !== "" && Number(pid) !== process.pid);
 }
 
 /** This process's journeys in one checkout: every scope must end green before anything goes. */
