@@ -1,5 +1,11 @@
 import { Schema } from "effect";
+import { probeBudgetMs } from "./availability.ts";
 import type { PoolStatus } from "./lifecycle.ts";
+import {
+  forcedStopGraceMs,
+  runtimeStartupMs,
+  runtimeStatusReadMs,
+} from "./runtime-slots/forced-restart-timing.ts";
 import {
   decodeRecoveryApproval,
   recoveryOperationId as operationId,
@@ -17,8 +23,23 @@ export {
 
 /** Storage, the operations bridge and the stop's own `destroy()`, around the waits below. */
 export const recoveryReplyMarginMs = 15_000;
-/** How long the legacy recovery workflow waits for a restart's reply. */
-export const legacyRestartReplyMs = 195_000;
+/**
+ * How long the legacy recovery workflow waits for a restart's reply. It is the sum of every wait on
+ * that path, each at its limit:
+ * - an automatic restart's check, whose view probe can run out its budget;
+ * - the current boot's read;
+ * - a stop whose container ignores SIGTERM for the whole grace;
+ * - a start whose Home answers only at its last readiness read, which itself takes its bound;
+ * - the margin.
+ * A wait added to the path belongs here; the recovery reply test walks the path at these limits.
+ */
+export const legacyRestartReplyMs =
+  probeBudgetMs +
+  runtimeStatusReadMs +
+  forcedStopGraceMs +
+  runtimeStartupMs +
+  runtimeStatusReadMs +
+  recoveryReplyMarginMs;
 
 export interface RecoveryReceipt {
   operationId: string;
