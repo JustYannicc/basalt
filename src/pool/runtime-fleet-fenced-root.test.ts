@@ -47,4 +47,7 @@ test("a fenced root arms no recovery pass, and the fleet cells keep their own wa
     scheduled.toSorted((left, right) => left - right),
     [now + 500, now + recoveryPassMs],
   );
+  // Only the selection refusal is absorbed: a selection that can't be read still fails the pass.
+  await f.storage.put(slotSelectionKey, { ...selection, active: { fenced: false } });
+  await assert.rejects(fleet.reschedule());
 });
