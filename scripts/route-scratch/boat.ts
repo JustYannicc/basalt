@@ -47,7 +47,9 @@ const deleteTimeoutMs = 3 * 60_000;
 const pollMs = 2_000;
 const maxPages = 50;
 // Boat documents only "bx_ plus 8 characters"; any path-safe id is accepted rather than guessed.
-const sandboxId = /^bx_[A-Za-z0-9]{1,32}$/u;
+/** Boat's sandbox id, the only shape a recorded id may take. */
+export const machineIdShape = /^bx_[A-Za-z0-9]{1,32}$/u;
+const sandboxId = machineIdShape;
 export const isSandboxId = (value: string) => sandboxId.test(value);
 const machineName = new RegExp(`^${machineNamePrefix}[a-z0-9-]{1,40}$`, "u");
 const readyStates = new Set(["ready", "idle", "running"]);
@@ -292,6 +294,18 @@ export function boatClient(deps: BoatDependencies) {
   return {
     findByName,
     remove,
+    /**
+     * The machine with this id in any state, or undefined once Boat answers not found. One
+     * without this test's label is refused, so a recorded id can never delete another machine.
+     */
+    ownMachine: async (id: string) => {
+      if (!sandboxId.test(id)) throw new BoatError("boat_props_refused");
+      const sandbox = await get(id);
+      if (sandbox === undefined) return undefined;
+      if (record(sandbox.labels)?.[machineLabel] !== machineLabelValue)
+        throw new BoatError("boat_props_refused");
+      return { state: sandbox.state };
+    },
     /** How many machines Boat still returns under this test's label, ours or not. */
     remaining: async () => (await list()).length,
     /**

@@ -85,23 +85,26 @@ export async function probe(boat: ProbeBoat, name: string, log: (line: string) =
   });
 }
 
+/** The probe's Boat client: a probe machine whose delete failed is found by id by the final sweep. */
+export const probeBoat = (
+  token: string,
+  runnerTemp: string | undefined,
+  fetch: typeof globalThis.fetch = globalThis.fetch,
+) =>
+  boatClient({
+    fetch,
+    token: () => token,
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    onCreated: (id) => recordMachine(runnerTemp, id),
+  });
+
 if (import.meta.main) {
   const key = process.env.BOAT_API_TOKEN;
   try {
     if (!key) throw new BoatError("boat_props_refused");
     const name = `${machineName(process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT)}-probe`;
-    await probe(
-      boatClient({
-        fetch: globalThis.fetch,
-        token: () => key,
-        now: Date.now,
-        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-        // A probe machine whose delete failed is found by id by the final sweep.
-        onCreated: (id) => recordMachine(process.env.RUNNER_TEMP, id),
-      }),
-      name,
-      (line) => console.log(line),
-    );
+    await probe(probeBoat(key, process.env.RUNNER_TEMP), name, (line) => console.log(line));
   } catch (error) {
     // A BoatError's message holds codes only; anything else is reported by name alone.
     const reason = error instanceof BoatError ? error.message : "unexpected_error";

@@ -5,13 +5,15 @@
  */
 import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
-
-const idShape = /^[A-Za-z0-9_-]{1,80}$/u;
+import { machineIdShape as idShape } from "./boat.ts";
 const file = (runnerTemp: string) => join(runnerTemp, "route-scratch-boat-machines");
 
-/** Records an id as soon as Boat accepts the create. Without a runner folder there is nothing to keep. */
+/**
+ * Records an id as soon as Boat accepts the create. Without a runner folder it can't be kept, so
+ * it fails, and the create fails and deletes the machine with it.
+ */
 export async function recordMachine(runnerTemp: string | undefined, id: string) {
-  if (!runnerTemp) return;
+  if (!runnerTemp) throw new Error("route_scratch_runner_temp_missing");
   if (!idShape.test(id)) throw new Error("route_scratch_machine_id_invalid");
   await appendFile(file(runnerTemp), `${id}\n`, { mode: 0o600 });
 }

@@ -8,45 +8,57 @@
 import { BoatError, boatClient } from "./boat.ts";
 import { recordedMachines } from "./machine-ids.ts";
 
-/** What the read-back looked for, as its two fixed lines say. */
-export const sweepLookedFor =
-  "Boat machines carrying this test's label, and each one this job created, by id";
+/** What the read-back looked for, as its two fixed lines say: by id only when it has ids. */
+export const sweepLookedFor = (byId: boolean) =>
+  byId
+    ? "Boat machines carrying this test's label, and each one this job created, by id"
+    : "Boat machines carrying this test's label";
 
-/**
- * The label sweep, then every recorded id: a machine Boat still holds in any state, a stopped one
- * included, is deleted by id. "none" only when the label list is empty and every id reads not found.
- */
-/** What the sweep needs of Boat: whether a machine is held is all it reads. */
+/** What the sweep needs of Boat. */
 export interface SweepBoat {
   sweep(): Promise<number>;
   remaining(): Promise<number>;
-  read(id: string): Promise<unknown>;
+  ownMachine(id: string): Promise<unknown>;
   remove(id: string): Promise<void>;
 }
 
+/**
+ * The label sweep, then every recorded id: a machine Boat still holds in any state, a stopped one
+ * included, is deleted by id, even when the label sweep failed. "none" only when the label list is
+ * empty and every id reads not found.
+ */
 export async function sweepAndReadBack(
   boat: SweepBoat,
   ids: readonly string[],
   log: (line: string) => void,
 ) {
-  let deleted = await boat.sweep();
+  const lookedFor = sweepLookedFor(ids.length > 0);
+  let failed = false;
+  let deleted = await boat.sweep().catch(() => {
+    failed = true;
+    return 0;
+  });
   for (const id of ids)
-    if ((await boat.read(id)) !== undefined) {
+    if ((await boat.ownMachine(id)) !== undefined) {
       await boat.remove(id);
       deleted += 1;
     }
-  log(JSON.stringify({ boatSweep: "deleted", lookedFor: sweepLookedFor, machines: deleted }));
-  let left = (await boat.remaining()) !== 0;
-  for (const id of ids) if ((await boat.read(id)) !== undefined) left = true;
-  log(
-    JSON.stringify({
-      boatSweep: "read back",
-      lookedFor: sweepLookedFor,
-      left: left ? "one or more" : "none",
-    }),
-  );
+  log(JSON.stringify({ boatSweep: "deleted", lookedFor, machines: deleted }));
+  let left = failed || (await boat.remaining()) !== 0;
+  for (const id of ids) if ((await boat.ownMachine(id)) !== undefined) left = true;
+  log(JSON.stringify({ boatSweep: "read back", lookedFor, left: left ? "one or more" : "none" }));
   return !left;
 }
+
+/** The sweep's Boat client: it lists, reads and deletes only, whatever state its machines are in. */
+export const sweepBoat = (token: string, fetch: typeof globalThis.fetch = globalThis.fetch) =>
+  boatClient({
+    fetch,
+    token: () => token,
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    destroyOnly: true,
+  });
 
 if (import.meta.main) {
   const key = process.env.BOAT_API_TOKEN;
@@ -59,14 +71,7 @@ if (import.meta.main) {
     console.error(JSON.stringify({ boatSweep: "refused", reason: "BOAT_API_TOKEN is not set" }));
     process.exit(1);
   }
-  const boat = boatClient({
-    fetch: globalThis.fetch,
-    token: () => key,
-    now: Date.now,
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    // A sweep lists, reads and deletes only, whatever state its machines are in.
-    destroyOnly: true,
-  });
+  const boat = sweepBoat(key);
   try {
     const clean = await sweepAndReadBack(
       boat,

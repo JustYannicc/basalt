@@ -35,7 +35,7 @@ export interface OperateDependencies {
   ) => Promise<void>;
   readonly checks: (origin: string, signingKey: string) => Promise<Record<string, CheckOutcome>>;
   readonly log: (line: string) => void;
-  /** What a stage holds outside Cloudflare (the exit-node run's Boat machine), read back by name. */
+  /** What a stage holds outside Cloudflare (the exit-node run's Boat machine), read back by name and by each id the job recorded. */
   readonly outside?: {
     readonly remains: () => Promise<boolean>;
     readonly remove: () => Promise<void>;

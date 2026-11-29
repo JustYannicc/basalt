@@ -145,6 +145,7 @@ test("whichever move fails, every verdict row behind it reads not run, never fai
       `${knob}: a row behind the failed move read red on its own`,
     );
     assert.equal(results[passTable.fallback], "not run", knob);
+    assert.equal(steps[moves.thawFallback], "not run", `${knob}: the thaw behind it too`);
   }
 });
 

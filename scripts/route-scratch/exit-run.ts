@@ -375,10 +375,7 @@ export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: E
     log(
       JSON.stringify({
         fact: "Boat's stop time for the machine, since setup",
-        moved:
-          Number.isNaN(timeOf(firstStop)) || Number.isNaN(timeOf(last))
-            ? "unread"
-            : timeOf(last) > timeOf(firstStop) + capSlackMs,
+        moved: stopMoved(firstStop, last),
       }),
     );
   }
@@ -404,9 +401,40 @@ export function machineState(state: unknown) {
 }
 
 /** Whether Boat still holds any of these machines, in any state; only "not found" reads as gone. */
-export async function anyHeld(boat: Pick<BoatClient, "read">, ids: readonly string[]) {
-  for (const id of ids) if ((await boat.read(id)) !== undefined) return true;
+export async function anyHeld(boat: Pick<BoatClient, "ownMachine">, ids: readonly string[]) {
+  for (const id of ids) if ((await boat.ownMachine(id)) !== undefined) return true;
   return false;
+}
+
+/**
+ * The destroy step's own bounds, beside the stack's teardown budget: the state read before the
+ * teardown starts, and each of operate's outside calls after it (a read-back, a delete, a
+ * read-back). `workflow-exit.test.ts` holds their sum to the step's limit.
+ */
+export const destroyBudget = { stateReadMs: 30_000, outsideCallMs: 50_000, outsideCalls: 3 };
+
+/** The work, or a Boat-coded failure once `ms` have passed; nothing is left waiting either way. */
+async function bounded<A>(ms: number, work: () => Promise<A>): Promise<A> {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([
+      work(),
+      pause(ms, undefined, { signal: timer.signal }).then(
+        () => Promise.reject(new BoatError("boat_request_failed")),
+        // Aborted because the work ended first: this side never settles.
+        () => new Promise<never>(() => {}),
+      ),
+    ]);
+  } finally {
+    timer.abort();
+  }
+}
+
+/** Whether Boat's stop time moved later between two reads: "unread" when either won't parse. */
+export function stopMoved(first: unknown, last: unknown): boolean | "unread" {
+  const [from, to] = [timeOf(first), timeOf(last)];
+  if (Number.isNaN(from) || Number.isNaN(to)) return "unread";
+  return to > from + capSlackMs;
 }
 
 /** The read-back after the stack's destroy: Boat holds no machine of this run's name. */
@@ -455,27 +483,35 @@ export async function exitStage(
      * Prints nothing when Boat holds no machine of this run or the read failed.
      */
     reachedByDestroy: async (log: (line: string) => void) => {
-      const state = await boat
-        .findByName(name)
-        .then((found) => (found ? boat.read(found.sandboxId) : undefined))
-        .then(
-          (record) => machineState(record?.state),
-          () => undefined,
-        );
+      const state = await bounded(destroyBudget.stateReadMs, async () => {
+        const found = await boat.findByName(name);
+        if (found) return (await boat.read(found.sandboxId))?.state;
+        // A list that skips stopped machines still leaves the ids this job recorded.
+        for (const id of await recordedMachines(env.RUNNER_TEMP)) {
+          const own = await boat.ownMachine(id);
+          if (own) return own.state;
+        }
+        return undefined;
+      }).then(machineState, () => undefined);
       if (state) log(JSON.stringify({ machineWhenTheDestroyReachedIt: state }));
     },
     // By name through the label list, and by each id this job recorded: a list that skipped a
-    // stopped machine can't read it as gone.
+    // stopped machine can't read it as gone. Each call has its own bound inside the step's limit.
     outside: {
-      remains: async () =>
-        !(await machineGone(boat, name)) ||
-        (await anyHeld(boat, await recordedMachines(env.RUNNER_TEMP))),
-      remove: async () => {
-        const found = await boat.findByName(name);
-        if (found) await boat.remove(found.sandboxId);
-        for (const id of await recordedMachines(env.RUNNER_TEMP))
-          if (await boat.read(id)) await boat.remove(id);
-      },
+      remains: () =>
+        bounded(
+          destroyBudget.outsideCallMs,
+          async () =>
+            !(await machineGone(boat, name)) ||
+            (await anyHeld(boat, await recordedMachines(env.RUNNER_TEMP))),
+        ),
+      remove: () =>
+        bounded(destroyBudget.outsideCallMs, async () => {
+          const found = await boat.findByName(name);
+          if (found) await boat.remove(found.sandboxId);
+          for (const id of await recordedMachines(env.RUNNER_TEMP))
+            if (await boat.ownMachine(id)) await boat.remove(id);
+        }),
     },
   };
 }

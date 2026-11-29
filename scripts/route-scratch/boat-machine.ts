@@ -37,6 +37,24 @@ const attributes = (machine: Machine) => ({
   address: Redacted.make(machine.address),
 });
 
+/**
+ * The provider's Boat client. Under the destroy step's mode it only lists, reads and deletes; in
+ * any other it hands each new machine's id to the runner's file, so the destroy and the sweep can
+ * look it up by id rather than trusting a label list alone.
+ */
+export const providerBoat = (
+  config: { readonly token: string; readonly mode: string; readonly runnerTemp: string },
+  fetch: typeof globalThis.fetch = globalThis.fetch,
+) =>
+  boatClient({
+    fetch,
+    token: () => config.token,
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    destroyOnly: config.mode === "destroy",
+    onCreated: (id) => recordMachine(config.runnerTemp, id),
+  });
+
 /** The token comes only from `BOAT_API_TOKEN`, a secret of the scratch workflow's own `route-scratch` environment. */
 export const BoatMachineProvider = (client?: BoatClient) =>
   Provider.effect(
@@ -52,16 +70,7 @@ export const BoatMachineProvider = (client?: BoatClient) =>
             runnerTemp: Config.String("RUNNER_TEMP").pipe(Config.withDefault("")),
           }).pipe(Effect.orDie);
       const boat =
-        client ??
-        boatClient({
-          fetch: globalThis.fetch,
-          token: () => (key ? Redacted.value(key) : ""),
-          now: Date.now,
-          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-          destroyOnly: mode === "destroy",
-          // The destroy and the sweep look each machine up by this id, not by a label list alone.
-          onCreated: (id) => recordMachine(runnerTemp, id),
-        });
+        client ?? providerBoat({ token: key ? Redacted.value(key) : "", mode, runnerTemp });
       return {
         list: () => Effect.succeed([]),
         // A create that never recorded its id (a crash, a lost answer) is still found by its unique

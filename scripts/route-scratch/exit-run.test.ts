@@ -8,6 +8,7 @@ import {
   exitStage,
   lifetimeCapped,
   machineState,
+  stopMoved,
   policyFact,
   setupChecks,
   setUpThenCheck,
@@ -369,4 +370,11 @@ test("only stage 2's deploy goes through the cut; stage 1's stack is passed thro
     "stage 2's deploy is cut",
   );
   assert.equal(operationStack(stack, false), stack);
+});
+
+test("whether Boat moved the stop time reads true, false or unread, never a guess", () => {
+  assert.equal(stopMoved("2026-11-29T11:00:00Z", "2026-11-29T11:00:05Z"), false);
+  assert.equal(stopMoved("2026-11-29T11:00:00Z", "2026-11-29T11:30:00Z"), true);
+  assert.equal(stopMoved("2026-11-29T11:00:00Z", "soon"), "unread");
+  assert.equal(stopMoved(undefined, "2026-11-29T11:00:00Z"), "unread");
 });

@@ -12,7 +12,9 @@ import { Redacted } from "effect";
 import { maxLifetimeSeconds } from "./boat.ts";
 import { worstCaseMs } from "./checks.ts";
 import { exitSchedule } from "./exit-checks.ts";
-import { accountReadsMs, settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
+import { accountReadsMs, destroyBudget, settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
+import { REQUEST_TIMEOUT_MS } from "./stage-api.mjs";
+import { teardownBudgetMs } from "./stack-child.ts";
 import { exitRunLimits } from "./settings.ts";
 import { simulatedStage } from "./test/simulated-stage.ts";
 
@@ -121,6 +123,15 @@ test("every limit is exitRunLimits: the run step holds its worst case, and Boat'
   assert.ok(exitRunLimits.runStep < exitRunLimits.lifetime);
   // The most a Boat trial allows, so the run doesn't depend on the plan.
   assert.ok(exitRunLimits.lifetime <= 120);
+  // The destroy step: the state read, then the stack's teardown budget and one request after it,
+  // then each of operate's outside calls at its bound, and a minute for node's start and the lines.
+  const destroyWorst =
+    destroyBudget.stateReadMs +
+    teardownBudgetMs +
+    REQUEST_TIMEOUT_MS +
+    destroyBudget.outsideCalls * destroyBudget.outsideCallMs +
+    60_000;
+  assert.ok(destroyWorst <= minutes(destroy) * 60_000, `${destroyWorst / 60_000} minutes`);
   // Every step's limit fits the job's; steps without one are the job's few seconds of setup.
   assert.ok(
     steps.reduce((sum, step) => sum + (step["timeout-minutes"] ?? 0), 0) <= exitRunLimits.job,

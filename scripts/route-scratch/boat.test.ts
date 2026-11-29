@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { providerBoat } from "./boat-machine.ts";
+import { exitStage } from "./exit-run.ts";
+import { recordedMachines, recordMachine } from "./machine-ids.ts";
+import { probeBoat } from "./probe.ts";
+import { sweepBoat } from "./sweep.ts";
 import {
   boatClient,
   BoatError,
@@ -37,6 +45,8 @@ interface FakeOptions {
   dropCursor?: boolean;
   deleteConflict?: (id: string) => boolean;
   operationStuck?: boolean;
+  /** The label list leaves out stopped (`archived`) machines, the case Boat's docs leave open. */
+  listHidesStopped?: boolean;
   /** Boat's answer to a command; the request it received is in `commandsSent`. */
   exec?: () => { status: number; body: Record<string, unknown> };
 }
@@ -137,7 +147,9 @@ function fakeBoat(options: FakeOptions = {}) {
     if (method === "GET" && path === "/sandboxes") {
       const [key, value] = (url.searchParams.get("label") ?? "").split("=");
       const all = [...sandboxes.values()].filter(
-        (sandbox) => options.ignoreLabelFilter || sandbox.labels?.[key!] === value,
+        (sandbox) =>
+          (options.ignoreLabelFilter || sandbox.labels?.[key!] === value) &&
+          !(options.listHidesStopped && sandbox.state === "archived"),
       );
       if (options.listWithoutKey) return json(200, { ok: true, items: all });
       const size = options.pageSize ?? 200;
@@ -552,7 +564,7 @@ test("a destroy-only client finds, reads and deletes a machine Boat stopped at i
   assert.ok(onlyDestroySent());
   // Every other method, today's or one added later, is refused, and sends only what a destroy may:
   // a failed create still looks its name up, to delete what it may have left.
-  const destroySide = new Set(["findByName", "read", "remove", "remaining", "sweep"]);
+  const destroySide = new Set(["findByName", "read", "ownMachine", "remove", "remaining", "sweep"]);
   const args: Record<string, unknown[]> = {
     exec: ["bx_stopped01", "true", { timeoutSeconds: 30 }],
     create: [{ name: "basalt-route-scratch-run7-2", setupScript }],
@@ -596,4 +608,116 @@ test("a new machine's id is handed over the moment Boat accepts it, and a failed
     ![...fake.sandboxes.values()].some((sandbox) => sandbox.name === "basalt-route-scratch-run8-2"),
     "the machine whose id could not be kept is deleted",
   );
+});
+
+test("a machine is read by id in any state, gone only once Boat answers not found, and never one without this test's label", async () => {
+  const fake = fakeBoat();
+  fake.sandboxes.set(
+    "bx_stopped02",
+    ours("basalt-route-scratch-run9-1", "bx_stopped02", { state: "archived" }),
+  );
+  fake.sandboxes.set("bx_foreign01", {
+    ...ours("someone-else", "bx_foreign01"),
+    labels: { team: "x" },
+  });
+  const boat = client(fake);
+  assert.deepEqual(await boat.ownMachine("bx_stopped02"), { state: "archived" });
+  assert.equal(await boat.ownMachine("bx_missing01"), undefined);
+  assert.equal((await failure(boat.ownMachine("bx_foreign01"))).code, "boat_props_refused");
+  assert.equal((await failure(boat.ownMachine("../x"))).code, "boat_props_refused");
+});
+
+test("each client is built as the run builds it: the provider records ids or only deletes, the sweep only deletes, the probe records", async () => {
+  const runnerTemp = await mkdtemp(join(tmpdir(), "route-scratch-clients-"));
+  try {
+    const fake = fakeBoat();
+    const made = await providerBoat({ token, mode: "run", runnerTemp }, fake.fetch).create({
+      name: "basalt-route-scratch-run9-2",
+      setupScript,
+    });
+    const probed = await probeBoat(token, runnerTemp, fake.fetch).create({
+      name: "basalt-route-scratch-run9-3",
+      setupScript,
+    });
+    assert.deepEqual(await recordedMachines(runnerTemp), [made.sandboxId, probed.sandboxId]);
+    for (const destroyOnly of [
+      providerBoat({ token, mode: "destroy", runnerTemp }, fake.fetch),
+      sweepBoat(token, fake.fetch),
+    ])
+      assert.equal(
+        (await failure(destroyOnly.exec(made.sandboxId, "true", { timeoutSeconds: 30 }))).code,
+        "boat_destroy_refused",
+      );
+    // Without a runner folder the id can't be kept: the create fails and leaves no machine.
+    await failure(
+      providerBoat({ token, mode: "run", runnerTemp: "" }, fake.fetch).create({
+        name: "basalt-route-scratch-run9-4",
+        setupScript,
+      }),
+    );
+    assert.ok(
+      ![...fake.sandboxes.values()].some(
+        (sandbox) => sandbox.name === "basalt-route-scratch-run9-4",
+      ),
+    );
+  } finally {
+    await rm(runnerTemp, { recursive: true, force: true });
+  }
+});
+
+test("the id is handed over before the wait for an address, so a machine that never gets ready is still on record", async () => {
+  const told: string[] = [];
+  let now = 0;
+  const boat = boatClient({
+    fetch: fakeBoat({ readyAfter: 1_000_000 }).fetch,
+    token: () => token,
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    onCreated: async (id) => {
+      told.push(id);
+    },
+  });
+  assert.equal(
+    (await failure(boat.create({ name: "basalt-route-scratch-run9-5", setupScript }))).code,
+    "boat_machine_not_ready",
+  );
+  assert.equal(told.length, 1, "the id was on record before the machine was given up");
+});
+
+test("the destroy finds a stopped machine the label list hides, by its recorded id, says it was stopped, and deletes it", async () => {
+  const runnerTemp = await mkdtemp(join(tmpdir(), "route-scratch-destroy-"));
+  try {
+    const fake = fakeBoat({ listHidesStopped: true });
+    const name = "basalt-route-scratch-77-1";
+    fake.sandboxes.set("bx_hidden001", ours(name, "bx_hidden001", { state: "archived" }));
+    await recordMachine(runnerTemp, "bx_hidden001");
+    const exit = await exitStage(
+      "test-route-scratch-2",
+      "destroy",
+      {
+        BOAT_API_TOKEN: token,
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_RUN_ID: "77",
+        GITHUB_RUN_ATTEMPT: "1",
+      },
+      fake.fetch,
+    );
+    assert.ok(exit);
+    const lines: string[] = [];
+    await exit.reachedByDestroy((line) => lines.push(line));
+    assert.deepEqual(lines, [JSON.stringify({ machineWhenTheDestroyReachedIt: "stopped" })]);
+    assert.equal(
+      await exit.outside.remains(),
+      true,
+      "a list that hides it does not read it as gone",
+    );
+    await exit.outside.remove();
+    assert.equal(fake.sandboxes.has("bx_hidden001"), false);
+    assert.equal(await exit.outside.remains(), false);
+    assert.ok(fake.seen.every(({ method }) => method === "GET" || method === "DELETE"));
+  } finally {
+    await rm(runnerTemp, { recursive: true, force: true });
+  }
 });

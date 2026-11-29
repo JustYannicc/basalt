@@ -161,7 +161,7 @@ jobs:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
       - name: Destroy the stage and read back that nothing is left
         if: always() && needs.gate.result == 'success'
-        timeout-minutes: 12
+        timeout-minutes: 14
         run: node scripts/route-scratch/run.ts
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

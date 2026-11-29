@@ -32,7 +32,7 @@ export const exitRunLimits = {
   lifetime: 120,
   runStep: 105,
   deploy: 30,
-  destroy: 12,
+  destroy: 14,
   sweep: 5,
   job: 170,
 } as const;
