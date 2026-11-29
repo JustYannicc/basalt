@@ -27,10 +27,15 @@ const Attempt = Schema.Struct({
   operationId: uuid,
   instanceId: hex,
   at: timestamp,
-  status: Schema.Literals(["started", "ready", "failed", "expired"]),
+  // `expired`: its receipt aged past the restart path's bound. `expired-without-receipt`: its
+  // receipt was never written. A Worker from before these reads either as invalid state and
+  // refuses automatic restarts until a Worker that knows them is released again, which reads the
+  // attempt as closed; meanwhile a reviewed restart still runs, as it never reads this budget.
+  status: Schema.Literals(["started", "ready", "failed", "expired", "expired-without-receipt"]),
 });
 const Budget = Schema.Struct({ lastAt: timestamp, attempts: Schema.Array(Attempt) });
 export type AutomaticBudget = typeof Budget.Type;
+export type AttemptOutcome = Exclude<AutomaticBudget["attempts"][number]["status"], "started">;
 
 export function automaticEvidence(samples: readonly AutomaticSample[], now: number) {
   if (samples.length !== 3) return "insufficient-failures";
@@ -91,7 +96,7 @@ export function consumeAutomaticAttempt(
 export function finishAutomaticAttempt(
   retained: unknown,
   operationId: string,
-  status: "ready" | "failed" | "expired",
+  status: AttemptOutcome,
 ): AutomaticBudget {
   const state = decodeAutomaticBudget(retained);
   if (!state.attempts.some((a) => a.operationId === operationId))
