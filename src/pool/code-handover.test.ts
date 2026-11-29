@@ -42,6 +42,8 @@ function harness(
     /** This instance's own version: v1 unless a test names another, or null for none. */
     version?: WorkerVersion | null;
     putFails?: boolean;
+    /** Runs as the record is written, with the time since the harness started. */
+    onPut?: (elapsed: number) => void;
     abortThrows?: boolean;
   } = {},
 ) {
@@ -65,6 +67,7 @@ function harness(
       put: async (key, value) => {
         if (options.putFails) throw new Error("storage overloaded");
         stored.set(key, value);
+        options.onPut?.(now - start);
       },
     },
     inFlight: () => (options.inFlight ?? (() => 0))(now - start),
@@ -402,6 +405,26 @@ test("work still running at the bound is cut like a stream, and the line says so
   assert.equal(line!.reason, "bound");
   assert.equal(line!.busy, true);
   assert.equal(line!.remaining, 0);
+});
+
+test("object work that starts while the record is written holds the reset until it ends", async (context) => {
+  // An alarm pass starts just as the drain's record is written, and runs for a second.
+  let workFrom: number | undefined;
+  const h = harness(context, {
+    onPut: (elapsed) => {
+      workFrom ??= elapsed;
+    },
+    busy: (elapsed) => workFrom !== undefined && elapsed < workFrom + 1_000,
+  });
+  h.handover.offer(next);
+  await h.settle();
+  assert.deepEqual(h.aborted, ["code handover"]);
+  const [line] = h.lines();
+  assert.equal(line!.reason, "drained");
+  assert.ok(
+    Number(line!.waitedMs) >= 1_000,
+    "the reset came before the work started during the write ended",
+  );
 });
 
 test("a record that cannot be written does not stop the handover", async (context) => {

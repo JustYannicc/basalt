@@ -109,6 +109,7 @@ export async function runDatabaseBudgetCommand(
   const commandMs = mode === "ready" ? databaseReadinessCommandMs : databaseVerificationCommandMs;
   let refusals: BudgetReceipt["refusals"];
   let reconnect: ((signal: AbortSignal) => Promise<RuntimeConnection>) | undefined;
+  let saidFirstRead = false;
   const awaitReady = async (signal: AbortSignal) => {
     for (;;) {
       try {
@@ -119,10 +120,13 @@ export async function runDatabaseBudgetCommand(
           refused: (refusal) => {
             refusals = { count: (refusals?.count ?? 0) + 1, ...refusal };
           },
-          // Said in its own line, so a wait that never ran is never read as one that passed, and
-          // only when the release's own record of the serving upload before its apply shows this
-          // one: a ready first read after an upload the platform reset onto silently is no skip.
+          // Said once, by the readiness command only, and only for a wait that refused nothing: a
+          // wait that never ran is never read as one that passed. The skip is claimed only when the
+          // release's own record of the serving upload before its apply shows this one: a ready
+          // first read after an upload the platform reset onto silently is no skip.
           skipped: (ready) => {
+            if (mode !== "ready" || refusals !== undefined || saidFirstRead) return;
+            saidFirstRead = true;
             if (servedBeforeApply(source.DATABASE_BUDGET_SERVING, ready.version))
               console.log(
                 `pool adoption wait skipped: production already runs revision ${ready.workerInput} and image ${ready.imageHash}`,

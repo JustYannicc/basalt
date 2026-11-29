@@ -16,6 +16,8 @@ export const codeHandoverHeader = "X-Signalbox-Pool-Handover";
 const pollMs = 250;
 /** How long refusals outlast the reset call, in case the platform doesn't reset the object. */
 const graceMs = 5_000;
+/** How long the handover's record may take to write before the reset goes ahead without it. */
+const recordWriteBoundMs = 2_000;
 /**
  * A recorded handover keeps a new instance that still runs the old code from draining again: the
  * platform hasn't served it the new version yet. Past this, the record no longer counts.
@@ -196,7 +198,7 @@ export class CodeHandover {
   get draining() {
     // In memory only. It ends by itself shortly after the reset call even if no reset came.
     if (this.started === undefined) return false;
-    return this.now() < (this.ended ?? this.started + this.bound()) + graceMs;
+    return this.now() < (this.ended ?? this.started + this.bound() + recordWriteBoundMs) + graceMs;
   }
   /** The deployed entrypoint's code and version, from its signed adoption read only. Idempotent. */
   offer(caller: ControllerCode, version?: WorkerVersion) {
@@ -251,18 +253,26 @@ export class CodeHandover {
       // Written once the drain has ended, so an instance restarted in the middle of one finds no
       // record and drains again rather than wait while it admits calls the platform's reset would
       // cut. The drain refuses new calls, so only object work can start during the write: the wait
-      // runs again for it. Losing the record costs at most a second drain.
+      // runs again for it. A write that fails or doesn't confirm within its bound doesn't hold the
+      // reset; the refusals cover the bound, and the next instance, finding no record, drains again
+      // at its next adoption read.
       for (;;) {
         while (pending() && within()) await wait(pollMs);
-        await this.deps.storage
-          .put(recordKey, {
+        let bounded: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.deps.storage.put(recordKey, {
             from: own.code,
             to: to.code,
             at: startedAt,
             ...(own.version ? { fromVersion: own.version.id } : {}),
             ...(to.version ? { toVersion: to.version.id } : {}),
-          })
-          .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"));
+          }),
+          new Promise((done) => {
+            bounded = setTimeout(done, recordWriteBoundMs);
+          }),
+        ])
+          .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"))
+          .finally(() => clearTimeout(bounded));
         if (!pending() || !within()) break;
       }
       remaining = this.deps.inFlight();
