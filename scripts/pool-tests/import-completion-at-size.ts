@@ -29,6 +29,9 @@ scoped.searchParams.set("options", `-c search_path=${schema}`);
 const importRows = Number(process.env.AT_SIZE_IMPORT_ROWS ?? 2_263_794);
 const otherRows = Number(process.env.AT_SIZE_OTHER_ROWS ?? 1_300_000);
 const selectionFile = process.env.AT_SIZE_SELECTION ?? "import-at-size.selection.json";
+const bucketsFile = process.env.AT_SIZE_BUCKETS ?? "import-at-size.buckets.json";
+// A call must end with this much of the 20 s session to spare.
+const longestCallMs = 15_000;
 const pool = "app_00000000-0000-4000-8000-00000000a512";
 const source = "11111111-2222-4333-8444-555555555555";
 const key = "a".repeat(64);
@@ -91,7 +94,18 @@ async function load() {
     );
     await client.query("VACUUM ANALYZE basalt_model_requests");
     await client.query("CHECKPOINT");
-    // The selection a correct manifest proof makes, from the rows themselves and in JavaScript order.
+    await writeManifestSide(client, scope);
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * The selection a correct manifest proof makes, and each of the 256 ranges' count and digest,
+ * from the rows themselves, sorted and hashed in JavaScript as the proof does.
+ */
+async function writeManifestSide(client: pg.Client, scope: { pool: string; source: string }) {
+  {
     const rows = (
       await client.query(
         "SELECT id::text AS id, timestamp_exact AS at FROM basalt_model_requests WHERE pool=$1 AND source=$2",
@@ -105,10 +119,17 @@ async function load() {
       bucket.push(row.id);
       buckets.set(row.id.slice(0, 2), bucket);
     }
+    const perRange = Object.fromEntries(
+      [...buckets.keys()].map((prefix) => [
+        prefix,
+        { rows: buckets.get(prefix)!.length, digest: sha(buckets.get(prefix)!.sort().join("\n")) },
+      ]),
+    );
+    writeFileSync(bucketsFile, JSON.stringify(perRange));
     const idsDigest = sha(
-      [...buckets.keys()]
+      Object.keys(perRange)
         .sort()
-        .map((prefix) => `${prefix}:${sha(buckets.get(prefix)!.sort().join("\n"))}`)
+        .map((prefix) => `${prefix}:${perRange[prefix]!.digest}`)
         .join("\n"),
     );
     const times = rows.map((row) => row.at).sort();
@@ -127,7 +148,16 @@ async function load() {
         idsDigest,
       }),
     );
-    console.log(JSON.stringify({ phase: "selection", rows: rows.length }));
+    console.log(JSON.stringify({ phase: "selection", rows: rows.length, ranges: buckets.size }));
+  }
+}
+
+/** Writes the manifest side again from an already loaded database. */
+async function manifestSide() {
+  const client = new pg.Client({ connectionString: scoped.toString() });
+  await client.connect();
+  try {
+    await writeManifestSide(client, await importCompletionScope({ pool, source }));
   } finally {
     await client.end();
   }
@@ -199,7 +229,33 @@ async function run() {
       }),
       fetcher,
     );
-    outcome = { result: "certified", writes: applied.writes, matches: applied.matches };
+    // Every stored range against the manifest side, all 256, not a sample.
+    const expected = JSON.parse(readFileSync(bucketsFile, "utf8")) as Record<
+      string,
+      { rows: number; digest: string }
+    >;
+    const stored = await stats.query(
+      `SELECT range_index, bucket, rows::int AS rows, digest FROM ${schema}.basalt_model_import_reconcile
+      ORDER BY range_index`,
+    );
+    assert.equal(stored.rows.length, 256);
+    let compared = 0;
+    for (const row of stored.rows) {
+      const prefix = (row.range_index as number).toString(16).padStart(2, "0");
+      const want = expected[prefix];
+      assert.equal(row.rows, want?.rows ?? 0, `range ${prefix} rows`);
+      assert.equal(row.digest, want?.digest ?? null, `range ${prefix} digest`);
+      compared++;
+    }
+    const widest = Math.max(...stored.rows.map((row) => row.rows as number));
+    outcome = {
+      result: "certified",
+      writes: applied.writes,
+      matches: applied.matches,
+      rangesCompared: compared,
+      mostIdsInOneRange: widest,
+      idBytesInOneRange: widest * 65,
+    };
   } catch (error) {
     const receipt = (error as { receipt?: unknown }).receipt;
     outcome = { result: "refused", receipt };
@@ -207,6 +263,8 @@ async function run() {
     await stats.end();
   }
   const times = calls.map((call) => call.ms).sort((a, b) => a - b);
+  if (outcome.result === "certified")
+    assert.ok(times.at(-1)! <= longestCallMs, `longest call ${times.at(-1)} ms`);
   console.log(
     JSON.stringify({
       phase: "run",
@@ -221,4 +279,8 @@ async function run() {
   );
 }
 
-await (process.env.AT_SIZE_PHASE === "run" ? run() : load());
+await (process.env.AT_SIZE_PHASE === "run"
+  ? run()
+  : process.env.AT_SIZE_PHASE === "manifest"
+    ? manifestSide()
+    : load());

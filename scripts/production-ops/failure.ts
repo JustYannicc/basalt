@@ -176,6 +176,7 @@ const completionReasons = [
   "go_mismatch",
   "live_source",
   "unguarded",
+  "table_too_large",
   "differences",
   "reconciling",
   "source_changed",

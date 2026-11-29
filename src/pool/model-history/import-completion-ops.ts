@@ -18,7 +18,7 @@ import {
   savedCompletion,
 } from "./import-completion.ts";
 import { importCompletionOpsName } from "./import-completion-ops-paths.ts";
-import { inLimitedTransaction, ReconcileUnguarded } from "./import-reconcile.ts";
+import { inLimitedTransaction, ReconcileTooLarge, ReconcileUnguarded } from "./import-reconcile.ts";
 import { historyTimeoutReason, HistoryTimeoutFailure } from "./series-deadline.ts";
 import { HistoryInputError } from "./record.ts";
 import type { HistoryDatabase } from "./schema.ts";
@@ -44,7 +44,8 @@ type Reason =
   | "unauthenticated"
   | "go_mismatch"
   | "live_source"
-  | "unguarded";
+  | "unguarded"
+  | "table_too_large";
 class Refused extends Error {
   readonly status: number;
   readonly reason: Reason;
@@ -197,7 +198,9 @@ export async function handleImportCompletionOps(
           ? new Refused(400, "request_invalid")
           : error instanceof ReconcileUnguarded
             ? new Refused(409, "unguarded")
-            : undefined;
+            : error instanceof ReconcileTooLarge
+              ? new Refused(409, "table_too_large")
+              : undefined;
     const elapsedMs = Date.now() - started;
     // Fixed words and numbers only: never the request, the envelope or a driver's error.
     const detail = refusal

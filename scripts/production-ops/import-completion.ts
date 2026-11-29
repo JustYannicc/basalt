@@ -229,8 +229,8 @@ export async function importCompletionOperation(
   if (reply.status === 202)
     throw refused("reconciling", { httpStatus: 202, ranges: ranges(body.ranges) ?? 0 });
   const stop = completionStop(body);
-  if (reply.status === 409 && body.error === "unguarded")
-    throw refused("unguarded", { httpStatus: 409, stop });
+  if (reply.status === 409 && (body.error === "unguarded" || body.error === "table_too_large"))
+    throw refused(body.error, { httpStatus: 409, stop });
   if (reply.status === 409)
     throw refused("differences", { httpStatus: 409, ...differencesOf(body.differences) });
   if (reply.status === 400 || reply.status === 401 || reply.status === 413) {

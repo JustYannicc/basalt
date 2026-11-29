@@ -5,11 +5,95 @@ const hex = "0123456789abcdef";
 // ending at "g" cover each row exactly once in a deterministic collation; ranges refuse otherwise.
 const bounds = [...[...hex].flatMap((first) => [...hex].map((second) => first + second)), "g"];
 export const reconcileRanges = bounds.length - 1;
-const rangeBuckets = `SELECT left(id,2) AS bucket, count(*)::bigint AS rows,
-    min(timestamp_exact) AS first_at, max(timestamp_exact) AS last_at,
-    encode(sha256(convert_to(string_agg(id::text,E'\\n' ORDER BY id),'UTF8')),'hex') AS digest
-  FROM basalt_model_requests WHERE pool=$1 AND source=$2 AND id >= $3 AND id < $4 GROUP BY left(id,2)`;
 type Scope = { pool: string; source: string };
+
+/**
+ * About this many rows per statement: a range is read in as many equal ID-prefix sub-ranges as its
+ * share of the table's estimated size needs, so each statement stays far inside its 5 s bound.
+ */
+const statementRows = 1_000;
+/**
+ * One range is 1/256 of the whole table, every source, and its rows are fetched from the heap at
+ * random by primary key. Measured cold at production size on the smallest database size with
+ * storage throttled to 3,000 random reads a second: about 1,900 rows a second. A range must finish
+ * with room inside the 20 s session, so above this estimated size the dry run refuses before it
+ * reads, instead of failing in the middle; a range then needs a cheaper read, not a longer call.
+ */
+export const maxTableRows = 5_800_000;
+/** Memory bound for one range's IDs in the Worker: about 65 bytes each. */
+const maxRangeRows = 2 * Math.ceil(maxTableRows / 256);
+
+/** The table holds more rows than one range can be read in, inside a call, with room. */
+export class ReconcileTooLarge extends Error {
+  constructor() {
+    super("The history table is too large for import completion to read a range in one call");
+  }
+}
+
+/** The planner's estimate of the table's rows, from its partitions' statistics; reads no row. */
+async function estimatedRows(db: HistoryDatabase) {
+  const result = await db.query(
+    `SELECT COALESCE(sum(GREATEST(c.reltuples,0)),0)::bigint::text AS rows
+    FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+    WHERE i.inhparent = 'basalt_model_requests'::regclass`,
+  );
+  return Number(result.rows[0]!.rows);
+}
+
+/** The range's [low, high) ID-prefix sub-ranges, in order, covering it exactly. */
+function subRanges(index: number, tableRows: number): [string, string][] {
+  const perRange = tableRows / reconcileRanges;
+  let digits = 0;
+  while (digits < 3 && perRange / 16 ** digits > statementRows) digits++;
+  const count = 16 ** digits;
+  return Array.from({ length: count }, (_, part) => [
+    bounds[index]! + (digits ? part.toString(16).padStart(digits, "0") : ""),
+    part + 1 < count
+      ? bounds[index]! + (part + 1).toString(16).padStart(digits, "0")
+      : bounds[index + 1]!,
+  ]);
+}
+
+async function sha256Hex(text: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * One range's count, first and last time and IDs digest, computed here exactly as the manifest
+ * proof does: IDs sorted in byte order, joined by newlines, hashed. Nothing relies on the
+ * database's ORDER BY or collation; every row is checked to lie in its sub-range in byte order.
+ */
+async function readRange(db: HistoryDatabase, scope: Scope, index: number, tableRows: number) {
+  const ids: string[] = [];
+  let first: string | null = null,
+    last: string | null = null;
+  for (const [low, high] of subRanges(index, tableRows)) {
+    const { rows } = await db.query(
+      `SELECT id::text AS id, timestamp_exact AS at FROM basalt_model_requests
+      WHERE pool=$1 AND source=$2 AND id >= $3 AND id < $4`,
+      [scope.pool, scope.source, low, high],
+    );
+    for (const row of rows) {
+      const id = String(row.id),
+        at = String(row.at);
+      if (!(id >= low && id < high))
+        throw new Error("Import completion ranges do not match the ID prefixes");
+      ids.push(id);
+      if (first === null || at < first) first = at;
+      if (last === null || at > last) last = at;
+    }
+    if (ids.length > maxRangeRows) throw new ReconcileTooLarge();
+  }
+  ids.sort();
+  return {
+    bucket: ids.length ? bounds[index]! : null,
+    rows: ids.length,
+    first,
+    last,
+    digest: ids.length ? await sha256Hex(ids.join("\n")) : null,
+  };
+}
 
 /**
  * The usage rollup's insert trigger. It is the change mark's only writer, so plan and apply refuse
@@ -85,10 +169,13 @@ async function changeMark(db: HistoryDatabase, scope: Scope) {
 /**
  * Stores per-range digests for as many ranges as fit in budgetMs, each range in its own short
  * transaction, so a large source reconciles across operator calls instead of racing the session's
- * total deadline. The first call records the fence the plan checks.
+ * total deadline. The first call records the change mark the plan checks. A range starts only
+ * when the previous one's time still fits the budget, so a cold call reads one range and stops.
  */
 export async function reconcileStep(db: HistoryDatabase, scope: Scope, budgetMs: number) {
   const started = Date.now();
+  const tableRows = await estimatedRows(db);
+  if (tableRows > maxTableRows) throw new ReconcileTooLarge();
   const stored = (
     await db.query(
       `SELECT range_index, fence::text AS fence, rewrites::text AS rewrites
@@ -104,39 +191,38 @@ export async function reconcileStep(db: HistoryDatabase, scope: Scope, budgetMs:
         () => changeMark(db, scope),
       );
   const done = new Set(stored.map((row) => Number(row.range_index)));
-  let computed = 0;
+  let computed = 0,
+    lastRangeMs = 0;
   for (let index = 0; index < reconcileRanges; index++) {
     if (done.has(index)) continue;
-    if (computed && Date.now() - started >= budgetMs) break;
-    await inLimitedTransaction(db, "BEGIN", async () => {
-      const { rows } = await db.query(rangeBuckets, [
-        scope.pool,
-        scope.source,
-        bounds[index],
-        bounds[index + 1],
-      ]);
-      // A range holding any other prefix means the collation does not order hex IDs bytewise.
-      if (rows.length > 1 || (rows.length === 1 && rows[0]!.bucket !== bounds[index]))
-        throw new Error("Import completion ranges do not match the ID prefixes");
-      const row = rows[0];
-      await db.query(
-        `INSERT INTO basalt_model_import_reconcile
+    if (computed && Date.now() - started + lastRangeMs > budgetMs) break;
+    const rangeStarted = Date.now();
+    // One snapshot for the range's sub-ranges and its stored row.
+    await inLimitedTransaction(
+      db,
+      "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+      async () => {
+        const row = await readRange(db, scope, index, tableRows);
+        await db.query(
+          `INSERT INTO basalt_model_import_reconcile
         (pool,source,fence,rewrites,range_index,bucket,rows,first_at,last_at,digest)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (pool,source,range_index) DO NOTHING`,
-        [
-          scope.pool,
-          scope.source,
-          fence.fence,
-          fence.rewrites,
-          index,
-          row?.bucket ?? null,
-          row?.rows ?? 0,
-          row?.first_at ?? null,
-          row?.last_at ?? null,
-          row?.digest ?? null,
-        ],
-      );
-    });
+          [
+            scope.pool,
+            scope.source,
+            fence.fence,
+            fence.rewrites,
+            index,
+            row.bucket,
+            row.rows,
+            row.first,
+            row.last,
+            row.digest,
+          ],
+        );
+      },
+    );
+    lastRangeMs = Date.now() - rangeStarted;
     done.add(index);
     computed++;
   }
@@ -152,33 +238,42 @@ export async function resetReconcile(db: HistoryDatabase, scope: Scope) {
 }
 
 /**
- * Inside the caller's REPEATABLE READ snapshot: the single-statement reconciliation result from
- * complete progress whose fence still holds; otherwise ReconcileIncomplete. An unchanged fence
- * means every stored digest is still exact.
+ * Inside the caller's REPEATABLE READ snapshot: the reconciliation result from complete progress
+ * whose change mark still holds; otherwise ReconcileIncomplete. An unchanged mark means every
+ * stored digest is still exact. The IDs digest combines the ranges in byte order, as the proof does.
  */
 export async function reconciledProgress(db: HistoryDatabase, scope: Scope) {
   const isolation = await db.query("SELECT current_setting('transaction_isolation') AS level");
   if (isolation.rows[0]?.level !== "repeatable read")
     throw new Error("Import completion reconciliation needs one REPEATABLE READ snapshot");
-  const row = (
+  const ranges = (
     await db.query(
-      `SELECT count(*)::int AS ranges, count(DISTINCT (fence, rewrites))::int AS fences,
-        min(fence)::text AS fence, min(rewrites)::text AS rewrites,
-        COALESCE(sum(rows),0)::text AS rows, min(first_at) AS "frozenFrom", max(last_at) AS "frozenTo",
-        encode(sha256(convert_to(COALESCE(string_agg(bucket||':'||digest,E'\\n' ORDER BY bucket)
-          FILTER (WHERE rows > 0),''),'UTF8')),'hex') AS "idsDigest"
+      `SELECT fence::text AS fence, rewrites::text AS rewrites, bucket, rows::text AS rows,
+        first_at, last_at, digest
       FROM basalt_model_import_reconcile WHERE pool=$1 AND source=$2`,
       [scope.pool, scope.source],
     )
-  ).rows[0]!;
-  if (Number(row.ranges) !== reconcileRanges) throw new ReconcileIncomplete(Number(row.ranges));
+  ).rows;
+  if (ranges.length !== reconcileRanges) throw new ReconcileIncomplete(ranges.length);
   const current = await changeMark(db, scope);
-  if (Number(row.fences) !== 1 || current.fence !== row.fence || current.rewrites !== row.rewrites)
+  if (
+    !ranges.every((range) => range.fence === current.fence && range.rewrites === current.rewrites)
+  )
     throw new ReconcileIncomplete(0);
+  const filled = ranges
+    .filter((range) => BigInt(String(range.rows)) > 0n)
+    .map((range) => ({
+      bucket: String(range.bucket),
+      digest: String(range.digest),
+      first: String(range.first_at),
+      last: String(range.last_at),
+    }))
+    .sort((a, b) => (a.bucket < b.bucket ? -1 : a.bucket > b.bucket ? 1 : 0));
+  const byteOrder = (values: string[]) => values.sort();
   return {
-    rows: String(row.rows),
-    frozenFrom: row.frozenFrom ?? null,
-    frozenTo: row.frozenTo ?? null,
-    idsDigest: String(row.idsDigest),
+    rows: ranges.reduce((sum, range) => sum + BigInt(String(range.rows)), 0n).toString(),
+    frozenFrom: filled.length ? byteOrder(filled.map((range) => range.first))[0]! : null,
+    frozenTo: filled.length ? byteOrder(filled.map((range) => range.last)).at(-1)! : null,
+    idsDigest: await sha256Hex(filled.map((range) => `${range.bucket}:${range.digest}`).join("\n")),
   };
 }

@@ -8,7 +8,7 @@ import { handleImportCompletionOps } from "../../src/pool/model-history/import-c
 import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
 import { importCompletionScope } from "../../src/pool/model-history/import-completion-contract.ts";
 import { digest } from "../../src/pool/backend-users.ts";
-import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
+import { maxTableRows, reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 import { HistoryTimeoutFailure } from "../../src/pool/model-history/series-deadline.ts";
 import type { HistoryDatabase } from "../../src/pool/model-history/schema.ts";
 import { pool, seriesFixture } from "./series-fixture.ts";
@@ -304,6 +304,13 @@ test("a source that keeps changing while it reconciles is refused after one rest
   });
 });
 
+/** Sets the planner's row estimate the operation sizes its reads by, on one partition. */
+async function estimateTable(client: { query(text: string): Promise<unknown> }, rows: number) {
+  await client.query(
+    `UPDATE pg_class SET reltuples = ${rows} WHERE oid = 'basalt_model_requests_0'::regclass`,
+  );
+}
+
 /** Index entries and heap rows read from the history table so far, by this test's own backend. */
 async function historyReads(db: HistoryDatabase) {
   // Pending counts reach the shared statistics at this statement's end; the next read sees them.
@@ -336,6 +343,8 @@ test("each call reads a bounded share of the history table, however large the so
       [template!.id, size],
     );
     await client.query("VACUUM ANALYZE basalt_model_requests");
+    // The planner's estimate at production's size, so each range is read in 16 sub-statements.
+    await estimateTable(client, 3_563_794);
     const ids = (
       await db.query("SELECT id::text AS id FROM basalt_model_requests WHERE source=$1", [
         scope.source,
@@ -355,8 +364,10 @@ test("each call reads a bounded share of the history table, however large the so
     });
     const plan = await ops.run("migrate", "dry-run", await requestFor(ids));
     assert.equal(plan.reconciled, true);
-    // A range is 1/256 of the table; a call reads at most one, plus the plan's own read of none.
-    const bound = 2 * Math.ceil(size / reconcileRanges) + 64;
+    // A range is 1/256 of the table and a call reads at most one. Each of its 16 statements may
+    // also cost the planner's probe of the 16 partitions' index ends, a few entries each, at the
+    // table's lowest and highest IDs. None of it grows with the source.
+    const bound = 2 * Math.ceil(size / reconcileRanges) + 16 * 16 * 4;
     assert.ok(perCall.length > reconcileRanges);
     assert.ok(
       perCall.every((rows) => rows <= bound),
@@ -438,5 +449,18 @@ test("a call the pool cannot answer says why, where and after how long, in fixed
     assert.equal(failed.completion?.cause, "database");
     assert.equal(failed.completion?.sqlStateClass, "57");
     assert.ok(!JSON.stringify(failed).includes("example"));
+  });
+});
+
+test("a table estimated past what one call can read is refused before any range is read", async () => {
+  await seriesFixture(async ({ db, schema, client, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source })).map((entry) => entry.id);
+    await estimateTable(client, maxTableRows + 1);
+    const receipt = await refusal(lane(schema).run("migrate", "dry-run", await requestFor(ids)));
+    assert.equal(receipt.completion?.reason, "table_too_large");
+    assert.equal(receipt.completion?.phase, "reconcile");
+    const progress = await db.query("SELECT count(*)::int AS n FROM basalt_model_import_reconcile");
+    assert.equal(progress.rows[0]!.n, 0);
   });
 });

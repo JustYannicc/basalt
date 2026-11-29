@@ -180,9 +180,11 @@ try {
     }${
       reason === "reconciling"
         ? ` ${ranges ?? 0} of ${reconcileRanges} ranges stored; progress is kept, dispatch the same dry run again to continue.`
-        : reason === "source_changed"
-          ? " The source changed twice while it reconciled; dry-run again once nothing writes into it."
-          : ""
+        : reason === "table_too_large"
+          ? " One range of the history table no longer fits a call; it needs a cheaper read before this runs."
+          : reason === "source_changed"
+            ? " The source changed twice while it reconciled; dry-run again once nothing writes into it."
+            : ""
     }`;
     process.stderr.write(`::error::${detail}\n`);
     if (process.env.GITHUB_STEP_SUMMARY)
