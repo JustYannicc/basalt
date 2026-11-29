@@ -214,7 +214,8 @@ test("invalidation survives restart, is scoped, and fences an in-flight old resu
   const fresh = cache.view("a", true, read);
   pending.resolve(data("Obsolete"));
   assert.equal((await fresh).data.accounts[0]!.label, "After change");
-  assert.equal(reads, 3);
+  // The obsolete read is neither saved nor read again; the fresh read reads once after it.
+  assert.equal(reads, 2);
   const restored = new PoolViewSnapshots(storage, () => {});
   assert.equal((await restored.view("b", false, async () => data())).source, "snapshot");
   await restored.invalidate();
@@ -450,4 +451,207 @@ test("a fresh view reloads group policy changed by another Home writer", async (
     2,
     "a committed change's fresh read cannot reuse process-local group metadata",
   );
+});
+
+test("the page's saved-only read never reads Home: a miss answers nothing, a hit starts no revalidation", async () => {
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  const read = async () => {
+    reads++;
+    return data("Live");
+  };
+  assert.equal(await cache.retained("a"), undefined, "nothing saved yet");
+  assert.equal(reads, 0);
+  await cache.view("a", true, read);
+  assert.equal(reads, 1);
+  const jobsBefore = jobs.length;
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Live", "the fresh read saved it");
+  assert.equal(reads, 1, "a hit reads nothing");
+  assert.equal(jobs.length, jobsBefore, "and starts no revalidation");
+});
+
+test("a fresh read during a burst of invalidations reads Home once; the view is saved once they pause, so the next load hits", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  let invalidating = true;
+  const read = async () => {
+    reads++;
+    if (reads > 20) throw new Error(`Home read ${reads} times for one view`);
+    const label = `Read ${reads}`;
+    // A Home write through the pool lands while this read runs.
+    if (invalidating) await cache.invalidate("a");
+    return data(label);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  // The first load answers from its one read, which a write overtook, so it is not saved.
+  const first = await cache.view("a", true, read);
+  assert.equal(first.data.accounts[0]!.label, "Read 1");
+  assert.equal(reads, 1);
+  assert.equal(await cache.retained("a"), undefined);
+  // Writes keep landing every half second for ten seconds: nothing reads meanwhile.
+  for (let ms = 500; ms <= 10_000; ms += 500) {
+    await cache.invalidate("a");
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(reads, 1, "no read while invalidations continue");
+  invalidating = false;
+  // Five seconds after the burst the next load's saved-only read is a hit.
+  for (let ms = 0; ms < 5_000; ms += 100) {
+    t.mock.timers.tick(100);
+    await settle();
+  }
+  assert.equal(reads, 2, "one read saved the view once the writes paused");
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 2");
+  await Promise.all(jobs);
+});
+
+test("the pool's saved-only view never calls Home, and a saved view shows its reading's age", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  const home = new PoolHome(
+    new HomeClient(async () => {
+      throw Error("Home was called");
+    }),
+    "pool-a",
+  );
+  assert.equal(await home.savedView(true, cache), undefined, "nothing saved: no answer, no Home");
+  await cache.view("pool-a", true, async () => data());
+  const saved = await home.savedView(true, cache);
+  assert.equal(saved?.reading?.source, "snapshot");
+  assert.equal(saved?.accounts[0]!.freshness, "stale", "a saved reading is never shown as fresh");
+  assert.equal(saved?.accounts[0]!.observedAt, observed, "it keeps the reading's own time");
+});
+
+test("an agent's retained read during steady invalidations reads once, and a page's fresh read after it reads once more", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  let reads = 0;
+  const started = gate<void>();
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times`);
+    started.resolve();
+    // Every read is overtaken by a Home write through the pool.
+    await cache.invalidate();
+    return data(`Read ${reads}`);
+  };
+  const agent = cache.view("a", false, read);
+  // The page arrives while the agent's read runs.
+  await started.promise;
+  const page = cache.view("a", true, read);
+  assert.equal((await agent).data.accounts[0]!.label, "Read 1");
+  assert.equal((await page).data.accounts[0]!.label, "Read 2");
+  assert.equal(reads, 2);
+});
+
+test("fresh reads that arrive together share one Home read", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  let reads = 0;
+  const read = async () => {
+    reads++;
+    return data("Live");
+  };
+  await Promise.all(Array.from({ length: 5 }, () => cache.view("a", true, read)));
+  assert.equal(reads, 1);
+});
+
+test("a save waiting for invalidations to pause gives up after a minute, and pool-wide invalidations count", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  let invalidating = true;
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times for one view`);
+    if (invalidating) await cache.invalidate();
+    return data(`Read ${reads}`);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await cache.view("a", true, read);
+  assert.equal(reads, 1);
+  // Every pool's view is invalidated every second for two minutes.
+  for (let ms = 1_000; ms <= 120_000; ms += 1_000) {
+    await cache.invalidate();
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+  invalidating = false;
+  for (let ms = 0; ms < 10_000; ms += 1_000) {
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+  assert.equal(reads, 1, "it never read while they continued, and gave up");
+  assert.equal(await cache.retained("a"), undefined, "the next fresh read saves it");
+  await Promise.all(jobs);
+});
+
+test(
+  "after a write overtakes a read, an open page's read saves the view and the background save reads nothing",
+  { timeout: 10_000 },
+  async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const jobs: Promise<void>[] = [];
+    const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+    let reads = 0;
+    let invalidating = true;
+    // Each Home read takes two seconds; the first is overtaken by a Home write through the pool.
+    const read = async () => {
+      reads++;
+      if (invalidating) await cache.invalidate();
+      invalidating = false;
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      return data(`Read ${reads}`);
+    };
+    const advance = async (ms: number) => {
+      for (let at = 0; at < ms; at += 100) {
+        t.mock.timers.tick(100);
+        for (let index = 0; index < 20; index++)
+          await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    const first = cache.view("a", true, read);
+    await advance(2_200);
+    await first;
+    // The page sees that write as a membership change and reads again at once, half a second
+    // later; the background save wakes while that read runs.
+    await advance(300);
+    const page = cache.view("a", true, read);
+    await advance(10_000);
+    await page;
+    assert.equal(reads, 2, "the save waited for the page's read and read nothing");
+    assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 2");
+    await Promise.all(jobs);
+  },
+);
+
+test("a background save that a write overtakes tries again once writes pause", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  // The page's read and the save's first try are both overtaken by a write.
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times for one view`);
+    if (reads <= 2) await cache.invalidate("a");
+    return data(`Read ${reads}`);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await cache.view("a", true, read);
+  for (let ms = 0; ms < 20_000; ms += 500) {
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(reads, 3, "the second try saved it");
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 3");
+  await Promise.all(jobs);
 });
