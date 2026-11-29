@@ -214,3 +214,17 @@ test("a reserved planned replacement covers a later runtime failure without allo
   assert.equal(rows[0]?.phase, "ready");
   assert.equal((await f.replacement.inspect("planned-before-failure"))?.status, "retired");
 });
+
+test("a planned replacement whose new row left unserved is cancelled, and the old cell can be replaced again", async () => {
+  const f = await fixture();
+  const operation = await f.replacement.plan("replace", f.old);
+  // Its start never served: held as unproven, then reclaimed once its instance was gone.
+  await f.state.startRefused(operation.replacement, { path: "start", rule: "unproven", reads: [] });
+  await f.state.reclaimUnstarted(operation.replacement);
+  await f.replacement.upkeep();
+  assert.equal((await f.replacement.inspect("replace"))?.status, "cancelled");
+  assert.equal(await f.replacement.keepReady(f.old), false);
+  const again = await f.replacement.plan("again", f.old);
+  assert.equal(again.status, "reserved");
+  assert.notEqual(again.replacement.slotId, operation.replacement.slotId);
+});
