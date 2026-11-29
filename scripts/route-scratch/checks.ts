@@ -1,11 +1,13 @@
 /**
  * The stage-1 checks against a deployed scratch stage. They drive the real receiver, gateway object
  * and pool route peer over the public workers.dev origin, signed with the run's own key, and report
- * only pass or fail per check: no reading, link, name or address reaches the log.
+ * one closed word per check: no reading, link, name or address reaches the log.
  */
 import { randomBytes } from "node:crypto";
+import { setTimeout as pause } from "node:timers/promises";
 import { signEnvelope } from "../../src/pool/token.ts";
 import { harnessPurpose, scratchAccount, scratchOwner, scratchRoute } from "./identity.ts";
+import { echoes, echoTunnel, tunnel } from "./tunnel.ts";
 
 export interface CheckOptions {
   readonly origin: string;
@@ -14,11 +16,71 @@ export interface CheckOptions {
   readonly idleMs: number;
 }
 
+export const defaultIdleMs = 600_000;
+
+/** "not run": a check it needs did not pass, so this one would only repeat that failure. */
+export type CheckOutcome = "passed" | "failed" | "timed out" | "not run";
+export interface Check {
+  readonly name: string;
+  /** Past it the check reads "timed out", whatever it was doing is ended, and the run goes on. */
+  readonly deadlineMs: number;
+  readonly needs?: readonly string[];
+  readonly work: (signal: AbortSignal) => Promise<boolean>;
+}
+/** Steps run in order; the checks of one step run side by side. */
+export type Schedule = ReadonlyArray<Check | readonly Check[]>;
+
+const steps = (schedule: Schedule) => schedule.map((step) => ("name" in step ? [step] : step));
+
+/** The longest a schedule can run: each step's longest deadline, summed. */
+export const worstCaseMs = (schedule: Schedule) =>
+  steps(schedule).reduce((sum, step) => sum + Math.max(...step.map((c) => c.deadlineMs)), 0);
+
+async function within({ deadlineMs, work }: Check): Promise<CheckOutcome> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<CheckOutcome>((resolve) => {
+    timer = setTimeout(() => resolve("timed out"), deadlineMs);
+  });
+  try {
+    return await Promise.race([
+      work(controller.signal).then(
+        (ok): CheckOutcome => (ok ? "passed" : "failed"),
+        (): CheckOutcome => "failed",
+      ),
+      deadline,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    // Whatever the check left open, a socket or a pause, ends with it, at its deadline too.
+    controller.abort();
+  }
+}
+
+export async function runSchedule(schedule: Schedule, log: (line: string) => void) {
+  const results: Record<string, CheckOutcome> = {};
+  const one = async (check: Check) => {
+    results[check.name] = (check.needs ?? []).every((need) => results[need] === "passed")
+      ? await within(check)
+      : "not run";
+    log(JSON.stringify({ check: check.name, result: results[check.name] }));
+  };
+  for (const step of steps(schedule)) await Promise.all(step.map(one));
+  return results;
+}
+
 type Reply = { status: number; body: Record<string, unknown> };
 const routed = (reply: Reply) =>
   (reply.body.reading as { state?: string } | undefined)?.state === "active";
+const bounded = (signal: AbortSignal, ms: number) =>
+  AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
-export async function runChecks({ origin, key, idleMs }: CheckOptions) {
+const answers = "the stage answers";
+const linkIssued = "sign-in link issued";
+const signedIn = "sign-in completes";
+const routedExit = "exit selected and routed";
+
+export function stageSchedule({ origin, key, idleMs }: CheckOptions): Schedule {
   // The checks call only the scratch stage's own Worker, nothing else on workers.dev or beyond.
   const target = new URL(origin);
   if (
@@ -30,17 +92,8 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     target.pathname !== "/"
   )
     throw new Error("Refusing a target outside the scratch stage");
-  const results: Record<string, boolean> = {};
-  const check = async (name: string, work: () => Promise<boolean>) => {
-    try {
-      results[name] = await work();
-    } catch {
-      results[name] = false;
-    }
-    console.log(JSON.stringify({ check: name, passed: results[name] }));
-  };
 
-  async function acquire(action: string, extra: object = {}): Promise<Reply> {
+  async function acquire(signal: AbortSignal, action: string, extra: object = {}): Promise<Reply> {
     const at = Date.now();
     const person = ["start", "status", "cancel"].includes(action)
       ? { owner: scratchOwner }
@@ -56,7 +109,7 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     const response = await fetch(`${origin}/route/v1/acquisitions`, {
       method: "POST",
       body: JSON.stringify({ envelope: await signEnvelope(key, "sbra1", claims) }),
-      signal: AbortSignal.timeout(60_000),
+      signal: bounded(signal, 60_000),
     });
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   }
@@ -66,158 +119,140 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
     return `${origin.replace(/^https?/u, scheme === "ws" ? "wss" : "https")}${path}?auth=${encodeURIComponent(auth)}`;
   }
 
-  await check("the stage answers", async () => {
-    // A fresh workers.dev name can take a moment to route; the receiver's own refusal proves it does.
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      const response = await fetch(`${origin}/route/v1/acquisitions`, {
-        method: "POST",
-        body: "{}",
-        signal: AbortSignal.timeout(10_000),
-      }).catch(() => undefined);
-      const body = (await response?.json().catch(() => undefined)) as
-        | { error?: string }
-        | undefined;
-      if (response?.status === 400 && body?.error === "bad_request") return true;
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-    }
-    return false;
-  });
-  if (!results["the stage answers"]) return results;
-  await check("sign-in link issued", async () => {
-    const start = await acquire("start", { app: "tailscale" });
-    return start.status === 200 && typeof start.body.url === "string";
-  });
-  await check("sign-in completes", async () => {
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      const status = await acquire("status");
-      if (status.body.state === "connected") return true;
-      if (status.body.state !== "waiting") return false;
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-    }
-    return false;
-  });
-  await check("exit selected and routed", async () => {
-    const select = await acquire("select", { exitId: "n1", whenDown: "stop" });
-    const reading = await acquire("reading");
-    return select.status === 200 && routed(select) && routed(reading);
-  });
-  await check("exits listed", async () => {
-    const exits = await acquire("exits");
-    return exits.status === 200 && Array.isArray(exits.body.exits);
-  });
-  await check("50 MB both ways, byte-exact", async () => {
-    const sent = randomBytes(50 * 1024 * 1024);
-    const t = await echoTunnel(await harness(`/peer/${scratchRoute}`));
-    const [, back] = await Promise.all([t.write(sent), t.read(sent.length)]);
-    t.fin();
-    return Buffer.compare(back, sent) === 0;
-  });
-  await check("an idle tunnel still carries bytes", async () => {
-    const t = await echoTunnel(await harness(`/peer/${scratchRoute}`));
-    await new Promise((resolve) => setTimeout(resolve, idleMs));
-    const probe = randomBytes(1024);
-    await t.write(probe);
-    const echoed = Buffer.compare(await t.read(1024), probe) === 0;
-    t.fin();
-    return echoed;
-  });
-  await check("a restart keeps the identity, with no new approval", async () => {
-    const kill = await fetch(await harness("/kill", "http"), {
-      signal: AbortSignal.timeout(60_000),
-    });
-    await kill.body?.cancel();
-    const reading = await acquire("reading");
-    const status = await acquire("status");
-    return kill.ok && routed(reading) && status.body.state === "connected";
-  });
-  await check("an unassigned route is refused with 1008", async () => {
-    const stranger = tunnel(await harness(`/peer/rt_${"z".repeat(26)}`));
-    return (await stranger.closed).code === 1008;
-  });
-  await check("a pool without the class is refused with 1013", async () => {
-    const bare = tunnel(await harness(`/bare/${scratchRoute}`));
-    return (await bare.closed).code === 1013;
-  });
-  await check("disconnect is accepted", async () => (await acquire("remove")).status === 200);
-  return results;
-}
-
-/** The Home peer relay wire from the pool's side: credit-limited binary frames plus fin. */
-export function tunnel(url: string) {
-  const socket = new WebSocket(url);
-  socket.binaryType = "arraybuffer";
-  let credit = 0;
-  const inbox: Buffer[] = [];
-  let buffered = 0;
-  let finished = false;
-  const waiters: Array<() => void> = [];
-  const wake = () => waiters.splice(0).forEach((resolve) => resolve());
-  const closed = new Promise<{ code: number }>((resolve) =>
-    socket.addEventListener("close", (event) => {
-      finished = true;
-      wake();
-      resolve({ code: event.code });
-    }),
-  );
-  socket.addEventListener("message", (event) => {
-    if (typeof event.data === "string") {
-      const message = JSON.parse(event.data) as { credit?: number; fin?: boolean };
-      if (message.credit) credit += message.credit;
-      if (message.fin) finished = true;
-    } else {
-      const bytes = Buffer.from(event.data as ArrayBuffer);
-      inbox.push(bytes);
-      buffered += bytes.byteLength;
-      socket.send(JSON.stringify({ credit: bytes.byteLength }));
-    }
-    wake();
-  });
-  const opened = new Promise<void>((resolve, reject) => {
-    socket.addEventListener("open", () => {
-      socket.send(JSON.stringify({ credit: 65_536 }));
-      resolve();
-    });
-    socket.addEventListener("error", () => reject(new Error("tunnel error")));
-  });
-  // A refusal check awaits only `closed`; a handshake that fails must not end the run unhandled.
-  opened.catch(() => {});
-  const next = () => new Promise<void>((resolve) => waiters.push(resolve));
-  return {
-    opened,
-    closed,
-    async write(bytes: Buffer) {
-      for (let offset = 0; offset < bytes.length;) {
-        while (!credit) {
-          if (finished) throw new Error("tunnel closed");
-          await next();
+  return [
+    {
+      name: answers,
+      // A healthy edge serves a new workers.dev script seconds after its upload; past 90 s the red
+      // is account or edge setup, which more tries would not change.
+      deadlineMs: 90_000,
+      work: async (signal) => {
+        while (!signal.aborted) {
+          const response = await fetch(`${origin}/route/v1/acquisitions`, {
+            method: "POST",
+            body: "{}",
+            signal: bounded(signal, 10_000),
+          }).catch(() => undefined);
+          const body = (await response?.json().catch(() => undefined)) as
+            | { error?: string }
+            | undefined;
+          if (response?.status === 400 && body?.error === "bad_request") return true;
+          await pause(2_000, undefined, { signal }).catch(() => {});
         }
-        const size = Math.min(credit, 16_384, bytes.length - offset);
-        socket.send(Uint8Array.from(bytes.subarray(offset, offset + size)));
-        credit -= size;
-        offset += size;
-      }
+        return false;
+      },
     },
-    async read(count: number) {
-      while (buffered < count && !finished) await next();
-      const all = Buffer.concat(inbox.splice(0));
-      const rest = all.subarray(count);
-      if (rest.length) inbox.push(rest);
-      buffered = rest.length;
-      return all.subarray(0, count);
+    {
+      name: linkIssued,
+      // The gateway's first start has 30 s (runtime.ts); the rest is its login and the round trips.
+      deadlineMs: 60_000,
+      needs: [answers],
+      work: async (signal) => {
+        const start = await acquire(signal, "start", { app: "tailscale" });
+        return start.status === 200 && typeof start.body.url === "string";
+      },
     },
-    fin: () => socket.send(JSON.stringify({ fin: true })),
-  };
+    {
+      name: signedIn,
+      // The stand-in approves 5 s after its login; the gateway's login alarm polls every 2 s.
+      deadlineMs: 60_000,
+      needs: [linkIssued],
+      work: async (signal) => {
+        while (!signal.aborted) {
+          const status = await acquire(signal, "status");
+          if (status.body.state === "connected") return true;
+          if (status.body.state !== "waiting") return false;
+          await pause(2_000, undefined, { signal }).catch(() => {});
+        }
+        return false;
+      },
+    },
+    {
+      name: routedExit,
+      deadlineMs: 30_000,
+      needs: [signedIn],
+      work: async (signal) => {
+        const select = await acquire(signal, "select", { exitId: "n1", whenDown: "stop" });
+        const reading = await acquire(signal, "reading");
+        return select.status === 200 && routed(select) && routed(reading);
+      },
+    },
+    {
+      name: "exits listed",
+      deadlineMs: 20_000,
+      needs: [signedIn],
+      work: async (signal) => {
+        const exits = await acquire(signal, "exits");
+        return exits.status === 200 && Array.isArray(exits.body.exits);
+      },
+    },
+    // The transfer runs inside the idle tunnel's wait, each on its own tunnel, so an idle limit
+    // still sees a connection that carried nothing for the whole wait.
+    [
+      {
+        name: "50 MB both ways, byte-exact",
+        // The bad case is about 4 min: 64 KiB of credit per round trip from the runner to the EU
+        // object. Past 6 min it is a stall, not slowness.
+        deadlineMs: 360_000,
+        needs: [routedExit],
+        work: async (signal) =>
+          echoes(await harness(`/peer/${scratchRoute}`), randomBytes(50 * 1024 * 1024), signal),
+      },
+      {
+        name: "an idle tunnel still carries bytes",
+        deadlineMs: idleMs + 60_000,
+        needs: [routedExit],
+        work: async (signal) => {
+          const t = await echoTunnel(await harness(`/peer/${scratchRoute}`), signal);
+          await pause(idleMs, undefined, { signal });
+          const probe = randomBytes(1024);
+          await t.write(probe);
+          const echoed = Buffer.compare(await t.read(1024), probe) === 0;
+          t.fin();
+          return echoed;
+        },
+      },
+    ],
+    {
+      name: "a restart keeps the identity, with no new approval",
+      // The replacement container has the same 30 s start as the first.
+      deadlineMs: 90_000,
+      needs: [routedExit],
+      work: async (signal) => {
+        const kill = await fetch(await harness("/kill", "http"), {
+          signal: bounded(signal, 60_000),
+        });
+        await kill.body?.cancel();
+        const reading = await acquire(signal, "reading");
+        const status = await acquire(signal, "status");
+        return kill.ok && routed(reading) && status.body.state === "connected";
+      },
+    },
+    {
+      name: "an unassigned route is refused with 1008",
+      deadlineMs: 20_000,
+      needs: [answers],
+      work: async (signal) => {
+        const stranger = tunnel(await harness(`/peer/rt_${"z".repeat(26)}`), signal);
+        return (await stranger.closed).code === 1008;
+      },
+    },
+    {
+      name: "a pool without the class is refused with 1013",
+      deadlineMs: 20_000,
+      needs: [answers],
+      work: async (signal) => {
+        const bare = tunnel(await harness(`/bare/${scratchRoute}`), signal);
+        return (await bare.closed).code === 1013;
+      },
+    },
+    {
+      name: "disconnect is accepted",
+      deadlineMs: 20_000,
+      needs: [linkIssued],
+      work: async (signal) => (await acquire(signal, "remove")).status === 200,
+    },
+  ];
 }
 
-/** A tunnel through the stand-in's SOCKS port to the echo it serves itself. */
-async function echoTunnel(url: string) {
-  const t = tunnel(url);
-  await t.opened;
-  await t.write(Buffer.from([5, 1, 0]));
-  if (Buffer.compare(await t.read(2), Buffer.from([5, 0])) !== 0) throw new Error("socks greeting");
-  const host = Buffer.from("echo.invalid");
-  await t.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([0, 7])]));
-  const reply = await t.read(10);
-  if (reply[1] !== 0) throw new Error("socks refused");
-  return t;
-}
+export const runChecks = (options: CheckOptions, log: (line: string) => void = console.log) =>
+  runSchedule(stageSchedule(options), log);

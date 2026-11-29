@@ -3,7 +3,7 @@
  * the address given, await only its close, print the close code and end. A rejection nobody
  * handled ends this process with a failure, as it would end run.ts.
  */
-import { tunnel } from "../checks.ts";
+import { tunnel } from "../tunnel.ts";
 
 const refused = tunnel(process.argv[2]!);
 console.log((await refused.closed).code);

@@ -5,7 +5,7 @@
  * it, is printed only through `publicFailure`.
  */
 import { fileURLToPath } from "node:url";
-import { runChecks } from "./checks.ts";
+import { defaultIdleMs, runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
 import { operate, publicFailure } from "./operate.ts";
 import { guard, type Stage } from "./settings.ts";
@@ -73,7 +73,11 @@ if (import.meta.main) {
       ),
       stack: releaseStack(cloud),
       checks: (origin, key) =>
-        runChecks({ origin, key, idleMs: Number(process.env.ROUTE_SCRATCH_IDLE_MS ?? 600_000) }),
+        runChecks({
+          origin,
+          key,
+          idleMs: Number(process.env.ROUTE_SCRATCH_IDLE_MS ?? defaultIdleMs),
+        }),
       log: (line) => console.log(line),
     });
     if (!passed) process.exitCode = 1;

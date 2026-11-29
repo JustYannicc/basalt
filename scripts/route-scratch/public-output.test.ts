@@ -42,7 +42,7 @@ async function printed(
           fake.live.scripts!.push(script("basalt-route-scratch-1-pool"));
         }
       },
-      checks: async () => ({ "the stage answers": true, "sign-in completes": false }),
+      checks: async () => ({ "the stage answers": "passed", "sign-in completes": "timed out" }),
       log: (line) => lines.push(line),
     });
   } catch (error) {
