@@ -1644,6 +1644,8 @@ test("a deferred base controller receives no startup call from the signed adopti
       body: JSON.stringify({
         envelope: await signEnvelope(key, "sbpdr1", {
           ...target,
+          // The version the release deployed, which this entrypoint runs.
+          version: version.id,
           phase: "adoption",
           at,
           expiresAt: at + 60_000,
