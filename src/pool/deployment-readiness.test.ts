@@ -147,10 +147,13 @@ test("while both versions answer, only an entrypoint on the release's own upload
   // each is refused before the controller is read, so none can start or steer a handover.
   for (const [envelope, entry] of [
     [release, "22222222-2222-4222-8222-222222222222"],
-    [release, undefined],
     [unsigned, entryVersion],
   ] as const)
     assert.equal((await answer(envelope, entry)).status, 409);
+  // This code deployed without its version binding: refused at once, never waited out.
+  const unbound = await answer(release, undefined);
+  assert.equal(unbound.status, 412);
+  assert.deepEqual(await unbound.json(), { outcome: "version-unavailable", stage: "readiness" });
   assert.equal(reached, 0);
   assert.equal((await answer(release, entryVersion)).status, 200);
   assert.equal(reached, 1);

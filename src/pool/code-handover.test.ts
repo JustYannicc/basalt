@@ -327,7 +327,20 @@ test("case 3: a rollback drains once to its upload, whether a new upload of olde
 
 test("case 4: the record holds only the same handover from the same upload, and only for fifteen minutes", async (context) => {
   const handedOver = { from: own, to: own, fromVersion: v1.id, toVersion: v2.id };
-  // A controller restarted in the middle of its drain, still on v1, finds the record and waits.
+  // Restarted in the middle of its drain: nothing is recorded until the drain ends, so a new
+  // instance drains again rather than wait while admitting calls the platform's reset would cut.
+  let recordedDuringDrain: boolean | undefined;
+  const midDrain: ReturnType<typeof harness> = harness(context, {
+    busy: (elapsed) => {
+      if (elapsed === 1_000) recordedDuringDrain = midDrain.stored.has(recordKey);
+      return elapsed < 2_000;
+    },
+  });
+  midDrain.handover.offer(own, v2);
+  await midDrain.settle();
+  assert.equal(recordedDuringDrain, false, "the record was written before the drain ended");
+  assert.deepEqual(midDrain.aborted, ["code handover"]);
+  // Restarted after its drain ended, still on v1: it finds the record and waits for the platform.
   const restarted = harness(context, { record: { ...handedOver, at: 1_000_000 - 30_000 } });
   restarted.handover.offer(own, v2);
   await restarted.settle();

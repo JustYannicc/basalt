@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
@@ -41,6 +42,25 @@ function list(value: string | undefined) {
 async function save(path: string, value: unknown) {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, JSON.stringify(value) + "\n", { mode: 0o600 });
+}
+
+/**
+ * Whether the pool Worker ran `version` before this release's apply, by the release's own record of
+ * the serving uploads (`deploy.ts serving`): a plan that uploads no pool Worker leaves it out, and
+ * one that does records the version it replaces. No record means no claim.
+ */
+export function servedBeforeApply(record: string | undefined, version: string | undefined) {
+  if (!record || !version) return false;
+  try {
+    const { workers } = JSON.parse(readFileSync(record, "utf8")) as {
+      workers?: { fqn?: unknown; version?: unknown }[];
+    };
+    if (!Array.isArray(workers)) return false;
+    const pool = workers.find((worker) => worker.fqn === "PoolWorker");
+    return pool === undefined || pool.version === version;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -121,11 +141,16 @@ export async function runDatabaseBudgetCommand(
           refused: (refusal) => {
             refusals = { count: (refusals?.count ?? 0) + 1, ...refusal };
           },
-          // Said in its own line, so a wait that never ran is never read as one that passed.
-          skipped: (ready) =>
-            console.log(
-              `pool adoption wait skipped: production already runs revision ${ready.workerInput} and image ${ready.imageHash}`,
-            ),
+          // Said in its own line, so a wait that never ran is never read as one that passed, and
+          // only when the release's own record of the serving upload before its apply shows this
+          // one: a ready first read after an upload the platform reset onto silently is no skip.
+          skipped: (ready) => {
+            if (servedBeforeApply(source.DATABASE_BUDGET_SERVING, ready.version))
+              console.log(
+                `pool adoption wait skipped: production already runs revision ${ready.workerInput} and image ${ready.imageHash}`,
+              );
+            else console.log(`pool readiness passed at its first read, on upload ${ready.version}`);
+          },
         });
       } catch (error) {
         // Only the bridge failing is worth a fresh one, after a pause, inside the same deadline.

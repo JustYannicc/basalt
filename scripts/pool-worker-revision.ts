@@ -33,9 +33,9 @@ const releaseModule = ".upstream/apps/hosted/cloud/src/implementation/production
 // Every relative import, whatever its clause: a static `from`, a side-effect import, a literal
 // dynamic import, or a type import.
 const specifiers =
-  /\bfrom\s*["'](\.{1,2}\/[^"']+)["']|\bimport\s*\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)|^\s*import\s*["'](\.{1,2}\/[^"']+)["']/gm;
+  /\bfrom\s*["'](\.{1,2}\/[^"']+)["']|\bimport\s*\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)|\bimport\s*["'](\.{1,2}\/[^"']+)["']/g;
 const packageSpecifiers =
-  /\bfrom\s*["']([@a-z][\w.@/:-]*)["']|\bimport\s*\(\s*["']([@a-z][\w.@/:-]*)["']\s*\)|^\s*import\s*["']([@a-z][\w.@/:-]*)["']/gm;
+  /\bfrom\s*["']([@a-z][\w.@/:-]*)["']|\bimport\s*\(\s*["']([@a-z][\w.@/:-]*)["']\s*\)|\bimport\s*["']([@a-z][\w.@/:-]*)["']/g;
 /**
  * Imports the walk can't follow: a dynamic import of anything but a plain string, a subpath import
  * (`#...`), and `require`. Each counts as unseen, so the revision never passes over one.

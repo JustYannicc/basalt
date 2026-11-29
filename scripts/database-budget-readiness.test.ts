@@ -248,10 +248,14 @@ const wait = async (service: { fetch(request: Request): Promise<Response> }, ver
     connect: async () => ({ env: { POOL_OPERATIONS: service }, async dispose() {} }),
   });
   const skipped: unknown[] = [];
+  let pauses = 0;
   try {
     const ready = await readyAfterAdoption(connection, target, {
       signal: new AbortController().signal,
-      pause: async () => {},
+      // A wait that never ends is a failure here, not a hang.
+      pause: async () => {
+        if (++pauses > 100) throw new Error("readiness never passed");
+      },
       refused: () => {},
       skipped: (value) => skipped.push(value),
     });
@@ -264,8 +268,10 @@ const wait = async (service: { fetch(request: Request): Promise<Response> }, ver
 test("case 1: old and new entrypoints interleaved: one handover, to the release's upload, never back", async () => {
   const previous = "00000000-0000-4000-8000-000000000000";
   const controller = { version: previous };
-  // A minute of rollout: the previous upload keeps answering every other request.
-  const answers = Array.from({ length: 24 }, (_, index) => (index % 2 ? upload : previous));
+  // A minute of rollout, unevenly interleaved, so readiness and adoption reads each reach both the
+  // previous upload's entrypoint and the release's.
+  const order = [previous, previous, upload, previous, upload, upload, previous, upload, previous];
+  const answers = Array.from({ length: 36 }, (_, index) => order[index % order.length]!);
   const { service, offers } = rollout(answers, controller);
   const { ready, skipped } = await wait(service, upload);
   assert.equal(ready.version, upload);

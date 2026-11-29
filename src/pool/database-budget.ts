@@ -40,6 +40,8 @@ export const verifyRuntimeDatabaseBudget = (
           DATABASE_BUDGET_IMAGE_HASH: target.imageHash,
           DATABASE_BUDGET_WORKER_INPUT: target.workerInput,
           DATABASE_BUDGET_CANDIDATE: target.candidate,
+          // The release's record of the uploads serving before its apply (`deploy.ts serving`).
+          DATABASE_BUDGET_SERVING: resolve(cwd, "../.local/release/serving.json"),
         }
       : {};
     const ready = target

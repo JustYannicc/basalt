@@ -70,10 +70,16 @@ export async function handleDeploymentReadiness(
     if (
       value.candidate !== target.candidate ||
       value.workerInput !== target.workerInput ||
-      value.imageHash !== target.imageHash ||
-      !sameVersion(value.version, entryVersion)
+      value.imageHash !== target.imageHash
     )
       return new Response(null, { status: 409 });
+    // This code without its version binding can never be judged ready: said at once, not waited out.
+    if (entryVersion === undefined)
+      return Response.json(
+        { outcome: "version-unavailable", stage: "readiness" },
+        { status: 412, headers: { "Cache-Control": "no-store" } },
+      );
+    if (!sameVersion(value.version, entryVersion)) return new Response(null, { status: 409 });
     const phase = value.phase ?? "runtime";
     const observed = await ready(phase);
     const entry = entryVersion === undefined ? {} : { entryVersion };

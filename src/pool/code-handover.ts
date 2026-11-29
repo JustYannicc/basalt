@@ -58,8 +58,8 @@ export const workerVersionOf = (value: unknown): WorkerVersion | undefined => {
 
 /**
  * Whether `caller` is an upload other than this object's own. An unknown version on either side
- * always is: two absent ids are never the same upload. Versions have no order here: a rollback
- * deploys an older one, and it must drain like any other. What keeps two versions answering at
+ * always is: two absent ids are never the same upload. Versions have no order here: an older one,
+ * as a rollback re-points to, drains like any other once a read names it. What keeps two versions answering at
  * once from draining the controller back and forth is the adoption read itself: only an
  * entrypoint on the version the release signed passes it (`handleDeploymentReadiness`).
  */
@@ -245,21 +245,26 @@ export class CodeHandover {
       busy = false;
     try {
       atStart = this.deps.inFlight();
-      // Written first, so nothing is awaited between the last idle check and the reset. It only
-      // keeps a new instance on the old code from draining again, so losing it costs at most a
-      // second drain and the handover goes ahead without it.
-      await this.deps.storage
-        .put(recordKey, {
-          from: own.code,
-          to: to.code,
-          at: startedAt,
-          ...(own.version ? { fromVersion: own.version.id } : {}),
-          ...(to.version ? { toVersion: to.version.id } : {}),
-        })
-        .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"));
       const wait = this.deps.wait ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms)));
       const pending = () => this.deps.inFlight() > 0 || this.deps.busy?.() === true;
-      while (pending() && this.now() - startedAt < this.bound()) await wait(pollMs);
+      const within = () => this.now() - startedAt < this.bound();
+      // Written once the drain has ended, so an instance restarted in the middle of one finds no
+      // record and drains again rather than wait while it admits calls the platform's reset would
+      // cut. The drain refuses new calls, so only object work can start during the write: the wait
+      // runs again for it. Losing the record costs at most a second drain.
+      for (;;) {
+        while (pending() && within()) await wait(pollMs);
+        await this.deps.storage
+          .put(recordKey, {
+            from: own.code,
+            to: to.code,
+            at: startedAt,
+            ...(own.version ? { fromVersion: own.version.id } : {}),
+            ...(to.version ? { toVersion: to.version.id } : {}),
+          })
+          .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"));
+        if (!pending() || !within()) break;
+      }
       remaining = this.deps.inFlight();
       busy = this.deps.busy?.() === true;
     } catch (error) {
