@@ -10,6 +10,7 @@ import {
   isAcceptanceIdentity,
   registerAcceptanceTestDevice,
   revokeAcceptanceTestDevice,
+  TestPoolRefused,
   testDeviceSecret,
 } from "./acceptance-test-device.ts";
 
@@ -94,6 +95,43 @@ test("on production the test pool's own registration makes a models-only device,
   );
   admitted.release();
   assert.ok(admitted.request.headers.get("authorization"));
+});
+
+test("a runner whose clock is ahead of the pool's still registers: the intent keeps a margin", async () => {
+  // The box's runners sit milliseconds to a second ahead of the pool's clock; an intent signed to
+  // expire exactly setupTtl after the runner's clock is then past the pool's own bound. The outer
+  // assertion's own 5 s of slack (25 s signed, 30 s accepted) bounds how far ahead a runner may be.
+  for (const aheadMs of [1, 1_000, 4_000]) {
+    const f = await testPoolRegistry();
+    const registered = await registerAcceptanceTestDevice(
+      input,
+      async (url, init) => f.nativeControl(new Request(url, init)),
+      () => f.now() + aheadMs,
+    );
+    assert.equal((await f.registry())[registered.computer]?.state, "active", String(aheadMs));
+  }
+});
+
+test("a refused registration says which of the pool's checks refused it, in a closed word", async () => {
+  const answer = (message: string) => async () =>
+    Response.json({ error: "unauthorized", message }, { status: 401 });
+  for (const [message, check] of [
+    ["A current native host assertion is required.", "assertion"],
+    ["Open setup again from your pool. This setup session has expired.", "intent"],
+    ["Something new.", "other"],
+  ] as const)
+    await assert.rejects(
+      registerAcceptanceTestDevice(input, answer(message)),
+      (error: unknown) =>
+        error instanceof TestPoolRefused && error.status === 401 && error.check === check,
+      check,
+    );
+  // A message the pool did not write never leaves as text.
+  await assert.rejects(
+    registerAcceptanceTestDevice(input, answer("host secret-acct.example.dev")),
+    (error: unknown) =>
+      error instanceof TestPoolRefused && !String(error.message).includes("secret-acct"),
+  );
 });
 
 test("only the acceptance identity throughout, never a person, gets a test device", async () => {
