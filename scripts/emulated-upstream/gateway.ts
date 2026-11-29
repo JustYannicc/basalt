@@ -56,6 +56,23 @@ export async function keyed(request: Request, key: string): Promise<boolean> {
 }
 
 /** Every route, profile b's control included, is refused here before the mock's object wakes. */
+/** Whether the stage's lease, its `DELETE_BY` epoch milliseconds, is still ahead of `now`. */
+export const leaseOpen = (deleteBy: string | undefined, now: number) => {
+  const at = Number(deleteBy);
+  return /^\d+$/u.test(deleteBy ?? "") && Number.isSafeInteger(at) && now < at;
+};
+
+/**
+ * The stage's own end: once its lease has passed, every call is refused, before the key gate and
+ * before anything wakes the mock. So the container's inactivity timeout stops it, and nothing starts
+ * it again, whenever the scheduled expiry runs. A missing or malformed lease is no lease. The
+ * Worker's fetch calls this first (gateway.test.mjs reads that from its source).
+ */
+export const leaseRefusal = (deleteBy: string | undefined, now: number): Response | undefined =>
+  leaseOpen(deleteBy, now)
+    ? undefined
+    : Response.json({ error: { type: "lease_ended" } }, { status: 410 });
+
 export async function gate(
   request: Request,
   key: string,

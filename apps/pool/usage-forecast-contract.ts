@@ -53,7 +53,11 @@ export type UsageForecast =
       readonly thisWeek: UsageProjection;
       readonly nextWeek: UsageProjection;
       readonly month: UsageProjection;
-      /** Remaining use today; full forecast days thereafter. */
+      /**
+       * From `calculatedAt` on: the rest of that day, then full forecast days. While today is
+       * still being captured the forecast is made as of today's start, so the first entry is all of
+       * today.
+       */
       readonly daily: readonly {
         readonly day: string;
         readonly median: number;
