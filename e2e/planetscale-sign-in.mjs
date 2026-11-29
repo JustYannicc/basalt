@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { Cause, Context, Effect, Layer, Redacted } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./recipes/journey-environment.mjs";
 import { prepareScenario } from "../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../.upstream/e2e/support/platform.ts";
@@ -127,7 +127,7 @@ const program = Effect.gen(function* () {
         requireScopeConfirmation: false,
       }
     : undefined;
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   const registry = yield* lockedNpmRegistry;
   const prepared = yield* prepareScenario(base.target, `PlanetScale ${mode} sign-in`);
   serverLog = join(prepared.directory, "server.log");
