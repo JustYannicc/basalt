@@ -149,8 +149,8 @@ const horizonDays = (forecast: CapacityForecast, to: number) => {
  * - Tight: a forecast projects a run-out, or every serving account read 0 left this week.
  * - Covered: every weekly forecast for the lab is estimated and projects no run-out.
  * - Not enough use: no estimate, and the usage forecast says the lab is too little used.
- * - Unavailable: a forecast exists but its own state says an input is missing, or the limits
- *   couldn't be read at all.
+ * - Unavailable: a forecast exists but its own state says an input is missing, the limits
+ *   couldn't be read at all, or accounts that couldn't be read could still decide the answer.
  * - Learning: too few completed weeks yet, with how many more.
  */
 export function labVerdict(input: {
@@ -164,10 +164,43 @@ export function labVerdict(input: {
   failed: boolean;
   /** The page's clock: a run-out already past is the last reading's expectation, not a fact. */
   now: number;
+  /**
+   * Serving accounts withheld on this load because a read it needed failed. They may well have
+   * room, so no answer that rests on their figures can be given for this load.
+   */
+  unreadable?: number;
+  /** Serving accounts with no weekly reading, failed reads among them, when `weekly` is null. */
+  unread?: number;
 }): LabVerdict | null {
   const { lab, weekly, capacity, summary } = input;
+  const unreadable = input.unreadable ?? 0;
+  const unread = weekly?.unread ?? input.unread ?? unreadable;
+  // No "just now": nothing re-reads on a timer, so this can stay on screen long after the check.
+  const lost =
+    unreadable === 0
+      ? null
+      : `${plural(unreadable, "account", "accounts")} couldn't be read on the last check`;
   const history = refusalText(limitRefusals(summary, lab), input.name);
-  const withHistory = (text: string) => (history === null ? text : `${text} ${history}`.trim());
+  const withHistory = (text: string) =>
+    [text, lost === null ? null : `${lost}.`, history]
+      .filter((part): part is string => part !== null && part !== "")
+      .join(" ");
+  // Only "every serving account read 0 left" rests on the figures this page reads. Every other
+  // answer is the pool's forecast, made from the pool's own readings, which this viewer's reads
+  // never change. So failed reads leave the answer unknown while that one could still be it
+  // (nothing else is unread, and every serving account that was read has 0 left), unless the
+  // forecast's own answer is Tight as well.
+  const unknown: LabVerdict | null =
+    unreadable > 0 && unread === unreadable && (weekly === null || weekly.left === 0)
+      ? {
+          chip: "Unavailable",
+          tone: "muted",
+          title: null,
+          text: [`${lost}, so ${input.name}'s answer isn't known.`, history]
+            .filter((part): part is string => part !== null)
+            .join(" "),
+        }
+      : null;
   if (weekly !== null && weekly.unread === 0 && weekly.of > 0 && weekly.left === 0)
     return {
       chip: "Tight",
@@ -175,23 +208,19 @@ export function labVerdict(input: {
       title: "Weekly limit used up.",
       text: withHistory(weekly.resetAt === null ? "" : `Back ${whenText(weekly.resetAt)}.`),
     };
-  if (capacity === undefined)
-    return input.failed
-      ? {
-          chip: "Unavailable",
-          tone: "muted",
-          title: null,
-          text: "Limits couldn't be read just now.",
-        }
-      : null;
-  if (!capacity.ok)
-    return {
-      chip: "Unavailable",
-      tone: "muted",
-      title: null,
-      text: "Limits couldn't be read just now.",
-    };
-  const left = weekly === null ? null : `${formatShare(weekly.share)} of the weekly limit left.`;
+  const limitsUnread: LabVerdict = {
+    chip: "Unavailable",
+    tone: "muted",
+    title: null,
+    text: "Limits couldn't be read just now.",
+  };
+  if (capacity === undefined) return input.failed ? (unknown ?? limitsUnread) : null;
+  if (!capacity.ok) return unknown ?? limitsUnread;
+  // A lab-wide share would rest on the accounts that couldn't be read.
+  const left =
+    weekly === null || unreadable > 0
+      ? null
+      : `${formatShare(weekly.share)} of the weekly limit left.`;
   const week = forecastsOf(capacity.value, lab, weekSeconds);
   const short = forecastsOf(capacity.value, lab, fiveHourSeconds);
   const runOut = [...week, ...short]
@@ -212,6 +241,7 @@ export function labVerdict(input: {
       ),
     };
   }
+  if (unknown !== null) return unknown;
   if (week.length > 0 && week.every((entry) => entry.status === "estimated")) {
     const days = horizonDays(week[0]!, capacity.value.to);
     return {

@@ -42,6 +42,8 @@ export interface EnoughRow {
   readonly notServing: number;
   /** Serving accounts with no weekly reading since their window last reset. */
   readonly unread: number;
+  /** Of those, the ones withheld on this load because a read it needed failed. */
+  readonly unreadable: number;
   readonly weekly:
     | (LabWindow & { readonly resetAt: string | null; readonly resets: number })
     | null;
@@ -101,6 +103,7 @@ export function enoughRows(
       const short = windowSum(active, fiveHourSeconds, now);
       const resets = resetSummary({ ...view, accounts: members }, now);
       const unread = active.length - (week?.of ?? 0);
+      const unreadable = active.filter((account) => account.viewUnavailable === true).length;
       const weekly =
         week === null
           ? null
@@ -129,6 +132,7 @@ export function enoughRows(
         resets: resets.parts.length === 0 ? null : resetSummaryText(resets),
         notServing: members.length - active.length,
         unread,
+        unreadable,
         weekly,
         fiveHour:
           short === null
@@ -156,6 +160,8 @@ export function enoughRows(
           summary,
           failed,
           now,
+          unreadable,
+          unread,
         }),
       };
     })
@@ -173,8 +179,20 @@ export function weeklyText(row: Pick<EnoughRow, "weekly" | "notServing">) {
   };
 }
 
+/** The weekly cell of a lab with no weekly figure: why, when its accounts say. */
+export function missingWeeklyText(row: EnoughRow) {
+  return row.notServing === row.accounts || row.unreadable > 0
+    ? uncountedText(row)
+    : "No weekly reading";
+}
+
 /** Why some accounts don't count toward the weekly figure, or null when all do. */
-export function uncountedText(row: Pick<EnoughRow, "accounts" | "notServing" | "unread">) {
+export function uncountedText(
+  row: Pick<EnoughRow, "accounts" | "notServing" | "unread"> & { readonly unreadable?: number },
+) {
+  const unreadable = row.unreadable ?? 0;
+  // Unreadable accounts are among the unread: a withheld account carries no windows.
+  const unread = row.unread - unreadable;
   const parts = [
     row.notServing > 0 &&
       (row.notServing === row.accounts
@@ -182,7 +200,8 @@ export function uncountedText(row: Pick<EnoughRow, "accounts" | "notServing" | "
           ? "It isn't serving"
           : `None of ${row.accounts} is serving`
         : `${row.notServing} of ${row.accounts} ${row.notServing === 1 ? "isn't" : "aren't"} serving`),
-    row.unread > 0 && `${row.unread} ${row.unread === 1 ? "has" : "have"} no weekly reading`,
+    unreadable > 0 && `${unreadable} couldn't be read`,
+    unread > 0 && `${unread} ${unread === 1 ? "has" : "have"} no weekly reading`,
   ].filter((part): part is string => typeof part === "string");
   return parts.length === 0 ? null : parts.join(" · ");
 }

@@ -7,7 +7,13 @@ import type { Account, PoolView } from "../contract.ts";
 import type { UsageForecast } from "../usage-forecast-contract.ts";
 import type { PoolUsageSummaryResult, UsageSummaryGroup } from "../usage-overview-contract.ts";
 import { quotaCollectInterval, readingOverdueMs } from "../reading-cadence.ts";
-import { enoughRows, readAgeText, uncountedText, weeklyText } from "./enough-accounts.ts";
+import {
+  enoughRows,
+  missingWeeklyText,
+  readAgeText,
+  uncountedText,
+  weeklyText,
+} from "./enough-accounts.ts";
 import { labVerdict, limitRefusals, waitingFor, waitReasons } from "./enough-verdict.ts";
 import { healthText, isServing, labHealth } from "./lab-health.ts";
 import { accountsInPoolText, labAccounts } from "./overview-accounts.ts";
@@ -599,4 +605,157 @@ test("a reading's age shows only once the collector is late, from the collector'
     now,
   );
   assert.equal(readAgeText(row?.weekly?.readAt ?? null, now), "read 3h ago");
+});
+
+// A source read that threw twice withholds the account for this load, though it may well have room:
+// the lab's answer isn't known, and says why. A refusal stays as before.
+test("an account whose read failed twice makes the lab's answer not known for this load", () => {
+  const withheld = (id: string, failed: boolean): Member => ({
+    ...seat(id, "claude", null),
+    plan: null,
+    windows: [],
+    freshness: "never",
+    nativeAccountId: null,
+    ...(failed ? { viewUnavailable: true as const } : {}),
+  });
+  const used = [seat("a", "claude", 0), seat("b", "claude", 0)];
+  const [failed] = enoughRows(view([...used, withheld("c", true)]), learning, undefined, now);
+  assert.deepEqual(
+    [failed?.verdict?.chip, failed?.verdict?.text],
+    [
+      "Unavailable",
+      "1 account couldn't be read on the last check, so Claude's answer isn't known.",
+    ],
+  );
+  assert.equal(uncountedText(failed!), "1 couldn't be read");
+  // A lab whose only reading account failed has no weekly figure, and still says why.
+  const [alone] = enoughRows(view([withheld("c", true)]), learning, undefined, now);
+  assert.deepEqual([alone?.weekly, missingWeeklyText(alone!)], [null, "1 couldn't be read"]);
+  const [refused] = enoughRows(view([...used, withheld("c", false)]), learning, undefined, now);
+  assert.equal(refused?.verdict?.chip, "Learning");
+  assert.equal(uncountedText(refused!), "1 has no weekly reading");
+});
+
+// A verdict is shown when it would be the same whatever the unread account holds. Only "every
+// serving account read 0 left" rests on the figures this page reads; the pool's forecast doesn't.
+test("a verdict the failed read can't change is shown, with the failure beside it", () => {
+  const withheld = (id: string, failedRead: boolean): Member => ({
+    ...seat(id, "claude", null),
+    plan: null,
+    windows: [],
+    freshness: "never",
+    nativeAccountId: null,
+    ...(failedRead ? { viewUnavailable: true as const } : {}),
+  });
+  const failed = (id: string) => withheld(id, true);
+  const note = "1 account couldn't be read on the last check.";
+  // Another serving account has room, so the lab can't be "used up" whatever the failed one holds.
+  const [room] = enoughRows(
+    view([seat("a", "claude", 0), seat("b", "claude", 0.5), failed("c")]),
+    learning,
+    undefined,
+    now,
+  );
+  assert.equal(room?.verdict?.chip, "Learning");
+  assert.ok(room?.verdict?.text.endsWith(note), room?.verdict?.text);
+  // The forecast's run-out stays, but not the lab's share, which would rest on the failed account.
+  const runOut = capacity([
+    forecast({ status: "estimated", runsOutAt: Date.parse("2026-11-27T17:00:00Z") }),
+  ]);
+  const [tight] = enoughRows(view([seat("a", "claude", 0.5), failed("c")]), runOut, undefined, now);
+  assert.deepEqual(
+    [tight?.verdict?.chip, tight?.verdict?.title, tight?.verdict?.text],
+    ["Tight", null, `Projected to run out ~Fri 18:00. ${note}`],
+  );
+  // A refused account is never read, so the lab can't be "used up" either: the forecast stands.
+  const [mixed] = enoughRows(
+    view([seat("a", "claude", 0), withheld("d", false), failed("c")]),
+    runOut,
+    undefined,
+    now,
+  );
+  assert.deepEqual(
+    [mixed?.verdict?.chip, mixed?.verdict?.text],
+    ["Tight", `Projected to run out ~Fri 18:00. ${note}`],
+  );
+});
+
+// The edge: every other serving account read 0 left and one is unread, so that one decides between
+// "Weekly limit used up" and the forecast's answer.
+test("with every other serving account at 0 left, one failed read leaves the answer not known", () => {
+  const failed: Member = {
+    ...seat("c", "claude", null),
+    plan: null,
+    windows: [],
+    freshness: "never",
+    nativeAccountId: null,
+    viewUnavailable: true,
+  };
+  const [row] = enoughRows(
+    view([seat("a", "claude", 0), seat("b", "claude", 0), failed]),
+    learning,
+    undefined,
+    now,
+  );
+  assert.deepEqual(
+    [row?.verdict?.chip, row?.verdict?.title, row?.verdict?.text],
+    [
+      "Unavailable",
+      null,
+      "1 account couldn't be read on the last check, so Claude's answer isn't known.",
+    ],
+  );
+  // "Covered" too would be "Weekly limit used up" with the failed account at 0.
+  const covered = capacity([
+    forecast({
+      status: "estimated",
+      points: [{ at: now + 71 * hour, median: 1, low: 1, high: 1, busy: 1 }],
+    }),
+  ]);
+  const [cover] = enoughRows(
+    view([seat("a", "claude", 0), seat("b", "claude", 0), failed]),
+    covered,
+    undefined,
+    now,
+  );
+  assert.equal(cover?.verdict?.chip, "Unavailable");
+});
+
+// A run-out the pool's forecast projects is Tight whatever the failed account holds, so it stays,
+// with the failure beside it: the lab's own figures would only add "Weekly limit used up".
+test("a projected run-out stays Tight beside a failed read, even with every other seat at 0", () => {
+  const failed = (id: string): Member => ({
+    ...seat(id, "claude", null),
+    plan: null,
+    windows: [],
+    freshness: "never",
+    nativeAccountId: null,
+    viewUnavailable: true,
+  });
+  const runsOutAt = Date.parse("2026-11-27T17:00:00Z");
+  const of = (accounts: readonly Member[], windowSeconds: number) =>
+    enoughRows(
+      view(accounts),
+      capacity([forecast({ status: "estimated", windowSeconds, runsOutAt })]),
+      undefined,
+      now,
+    )[0]?.verdict;
+  const used = [seat("a", "claude", 0), seat("b", "claude", 0)];
+  assert.deepEqual(
+    [of([...used, failed("c")], 604_800)?.chip, of([...used, failed("c")], 604_800)?.title],
+    ["Tight", null],
+  );
+  assert.equal(
+    of([...used, failed("c")], 604_800)?.text,
+    "Projected to run out ~Fri 18:00. 1 account couldn't be read on the last check.",
+  );
+  assert.equal(
+    of([...used, failed("c")], 18_000)?.text,
+    "The 5-hour limit is projected to run out ~Fri 18:00. 1 account couldn't be read on the last check.",
+  );
+  // An identity failure leaves no account read at all; the pool's run-out still stands.
+  assert.equal(
+    of([failed("c"), failed("d")], 604_800)?.text,
+    "Projected to run out ~Fri 18:00. 2 accounts couldn't be read on the last check.",
+  );
 });
