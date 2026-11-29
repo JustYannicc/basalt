@@ -16,7 +16,7 @@ interface WorkerBundler {
     entry: { kind: "external" };
     stack: { name: string; stage: string };
     extraOptions: { input: { plugins: { name: string; load(id: string): string | null }[] } };
-  }): Effect.Effect<{ hash: string }, unknown>;
+  }): Effect.Effect<{ hash: string }, Error>;
 }
 
 // Alchemy's own Worker bundler, as the release runs it: a plan uploads exactly when its hash moves.
