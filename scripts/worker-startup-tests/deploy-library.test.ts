@@ -23,7 +23,7 @@ test("a Worker's line names every deploy library module its uploaded modules map
     ],
   });
   const found = deployLibraryModules(bundle(["worker.js", "chunks/apply-1a2b3c4d.js"]), read);
-  assert.deepEqual(found, { names: ["Apply", "Cloudflare/DNS/Record", "Plan"], unmapped: 0 });
+  assert.deepEqual(found, { names: ["Apply", "Cloudflare/DNS/Record", "Plan"], unmapped: [] });
   const line = deployLibraryLine("AppDomainController", found);
   assert.equal(
     line,
@@ -33,18 +33,29 @@ test("a Worker's line names every deploy library module its uploaded modules map
   assert.doesNotMatch(line, /node_modules|\.bun|alchemy@|0123456789abcdef/);
 });
 
-test("a Worker that reaches none says none, and an unmapped module makes the line incomplete", () => {
+test("a Worker that reaches none says none, and a module without a readable map is named apart", () => {
   const none = deployLibraryModules(
-    bundle(["worker.js"]),
+    bundle(["worker.js", "chunks/worker-rolldown-runtime-1a2b3c4d.js"]),
     maps({ "worker.js.map": ["../../../src/site.ts"] }),
   );
+  // The bundler's own runtime chunk has no map and holds no package code.
   assert.equal(deployLibraryLine("Site", none), "Site: deploy library modules: none");
   const partial = deployLibraryModules(
-    bundle(["worker.js", "chunks/lost-9z8y7x6w.js"]),
-    maps({ "worker.js.map": [`${store}/lib/Util/data.js`] }),
+    bundle(["worker.js", "chunks/lost-9z8y7x6w.js", "chunks/broken-1q2w3e4r.js"]),
+    (map) =>
+      map === "worker.js.map"
+        ? JSON.stringify({ sources: [`${store}/lib/Util/data.js`] })
+        : map === "chunks/broken-1q2w3e4r.js.map"
+          ? "{ truncated"
+          : undefined,
   );
   assert.equal(
     deployLibraryLine("PoolWorker", partial),
-    "PoolWorker: deploy library modules: Util/data; incomplete, 1 uploaded module has no source map",
+    "PoolWorker: deploy library modules: Util/data; no readable source map for chunks/broken-1q2w3e4r.js, chunks/lost-9z8y7x6w.js",
   );
+  // A map that cannot be read counts as unreadable instead of failing the check.
+  const throwing = deployLibraryModules(bundle(["worker.js"]), () => {
+    throw new Error("EACCES");
+  });
+  assert.deepEqual(throwing, { names: [], unmapped: ["worker.js"] });
 });
