@@ -395,6 +395,12 @@ export function policyFact(network: unknown) {
   };
 }
 
+/** Boat's state as one of two words: whether the machine runs, or is stopped (`archived`) or gone wrong. */
+export function machineState(state: unknown) {
+  if (typeof state !== "string") return undefined;
+  return ["archiving", "archived", "error", "cancelled"].includes(state) ? "stopped" : "running";
+}
+
 /** The read-back after the stack's destroy: Boat holds no machine of this run's name. */
 export async function machineGone(boat: BoatClient, name: string) {
   return (await boat.findByName(name)) === undefined;
@@ -405,7 +411,12 @@ export async function machineGone(boat: BoatClient, name: string) {
  * the stand-in stage. A destroy names the same stack inputs but never makes a CA: P1's own context
  * stands in for the gateway's, since nothing is built.
  */
-export async function exitStage(stage: Stage, mode: Mode, env: NodeJS.ProcessEnv) {
+export async function exitStage(
+  stage: Stage,
+  mode: Mode,
+  env: NodeJS.ProcessEnv,
+  fetch: typeof globalThis.fetch = globalThis.fetch,
+) {
   if (stage !== "test-route-scratch-2") return undefined;
   const token = env.BOAT_API_TOKEN;
   if (!token) throw new Error("Missing Boat credential");
@@ -413,10 +424,11 @@ export async function exitStage(stage: Stage, mode: Mode, env: NodeJS.ProcessEnv
   if (!base) throw new Error("route_scratch_runner_temp_missing");
   const name = machineName(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
   const boat = boatClient({
-    fetch: globalThis.fetch,
+    fetch,
     token: () => token,
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    destroyOnly: mode === "destroy",
   });
   const prepared = mode === "destroy" ? undefined : await prepareExitStage(base);
   return {
@@ -429,6 +441,20 @@ export async function exitStage(stage: Stage, mode: Mode, env: NodeJS.ProcessEnv
       ROUTE_SCRATCH_GATEWAY_CONTEXT:
         prepared?.context ??
         fileURLToPath(new URL("../../containers/route-gateway/", import.meta.url)),
+    },
+    /**
+     * Whether the machine was still running when the destroy step reached it, in one fixed word.
+     * Prints nothing when Boat holds no machine of this run or the read failed.
+     */
+    reachedByDestroy: async (log: (line: string) => void) => {
+      const state = await boat
+        .findByName(name)
+        .then((found) => (found ? boat.read(found.sandboxId) : undefined))
+        .then(
+          (record) => machineState(record?.state),
+          () => undefined,
+        );
+      if (state) log(JSON.stringify({ machineWhenTheDestroyReachedIt: state }));
     },
     outside: {
       remains: async () => !(await machineGone(boat, name)),

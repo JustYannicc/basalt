@@ -65,7 +65,8 @@ export type BoatErrorCode =
   | "boat_exec_failed"
   | "boat_exec_truncated"
   | "boat_network_policy_unexpected"
-  | "boat_network_policy_refused";
+  | "boat_network_policy_refused"
+  | "boat_destroy_refused";
 
 /** Its message carries the code, the HTTP status and Boat's own error code, and nothing else. */
 export class BoatError extends Error {
@@ -87,7 +88,20 @@ export interface BoatDependencies {
   readonly token: () => string;
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
+  /**
+   * The destroy step's client: it lists, reads and deletes machines, and refuses before sending
+   * anything else, so nothing in that step needs a machine that is running.
+   */
+  readonly destroyOnly?: boolean;
 }
+
+/** What a destroy-only client may send: a machine stopped at its cap answers all of it. */
+const destroyRequests: ReadonlyArray<readonly [string, RegExp]> = [
+  ["GET", /^\/sandboxes(?:\?[^/]*)?$/u],
+  ["GET", /^\/sandboxes\/[A-Za-z0-9_-]+$/u],
+  ["DELETE", /^\/sandboxes\/[A-Za-z0-9_-]+$/u],
+  ["GET", /^\/deletion-operations\/[A-Za-z0-9_-]+$/u],
+];
 
 export interface MachineRequest {
   /** `basalt-route-scratch-<run>-<attempt>`: unique per create, so a replayed key never recurs. */
@@ -161,6 +175,11 @@ export function boatClient(deps: BoatDependencies) {
       timeoutMs?: number;
     } = {},
   ): Promise<Record<string, unknown> | undefined> => {
+    if (
+      deps.destroyOnly &&
+      !destroyRequests.some(([allowed, shape]) => allowed === method && shape.test(path))
+    )
+      throw new BoatError("boat_destroy_refused");
     let response: Response;
     try {
       response = await deps.fetch(`${boatOrigin}${path}`, {

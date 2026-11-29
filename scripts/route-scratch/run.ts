@@ -67,6 +67,7 @@ if (import.meta.main) {
     const exit = await exitStage(stage, mode, process.env);
     // The release entry's child inherits this environment, so the stack reads its inputs there.
     if (exit) Object.assign(process.env, exit.stackEnv);
+    if (exit && mode === "destroy") await exit.reachedByDestroy((line) => console.log(line));
     const stack = releaseStack(cloud);
     try {
       const passed = await operate(stage, mode, {

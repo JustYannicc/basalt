@@ -518,3 +518,52 @@ test("a public IPv4 excludes private, shared, loopback and link-local ranges", (
   ])
     assert.equal(isPublicIPv4(value), false, String(value));
 });
+
+test("a destroy-only client finds, reads and deletes a machine Boat stopped at its cap, and refuses everything else before it sends", async () => {
+  const fake = fakeBoat();
+  fake.sandboxes.set(
+    "bx_stopped01",
+    ours("basalt-route-scratch-run7-1", "bx_stopped01", { state: "archived" }),
+  );
+  let now = 0;
+  const boat = boatClient({
+    fetch: fake.fetch,
+    token: () => token,
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    destroyOnly: true,
+  });
+  // The destroy step's own work: the machine is stopped, and all of it still reaches it.
+  assert.equal((await boat.findByName("basalt-route-scratch-run7-1"))?.sandboxId, "bx_stopped01");
+  assert.equal((await boat.read("bx_stopped01"))?.state, "archived");
+  await boat.remove("bx_stopped01");
+  assert.equal(await boat.remaining(), 0);
+  assert.equal(await boat.sweep(), 0);
+  // A list, a read, a delete and its operation: what a stopped machine still answers.
+  const destroySent = ({ method, path }: { method: string; path: string }) =>
+    (method === "GET" &&
+      /^\/api\/v1\/(?:sandboxes(?:\/bx_[a-z0-9]+)?(?:\?.*)?|deletion-operations\/.+)$/u.test(
+        path,
+      )) ||
+    (method === "DELETE" && /^\/api\/v1\/sandboxes\/bx_[a-z0-9]+$/u.test(path));
+  const onlyDestroySent = () => fake.seen.every(destroySent);
+  assert.ok(onlyDestroySent());
+  // Every other method, today's or one added later, is refused, and sends only what a destroy may:
+  // a failed create still looks its name up, to delete what it may have left.
+  const destroySide = new Set(["findByName", "read", "remove", "remaining", "sweep"]);
+  const args: Record<string, unknown[]> = {
+    exec: ["bx_stopped01", "true", { timeoutSeconds: 30 }],
+    create: [{ name: "basalt-route-scratch-run7-2", setupScript }],
+  };
+  for (const [name, method] of Object.entries(boat)) {
+    if (destroySide.has(name)) continue;
+    await assert.rejects(
+      (async () =>
+        (method as (...input: unknown[]) => unknown)(...(args[name] ?? ["bx_stopped01"])))(),
+      name,
+    );
+    assert.ok(onlyDestroySent(), `${name} sent only what a destroy may`);
+  }
+});

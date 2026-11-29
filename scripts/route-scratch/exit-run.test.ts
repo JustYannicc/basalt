@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Redacted } from "effect";
 import type { Check } from "./checks.ts";
-import { maxLifetimeSeconds } from "./boat.ts";
+import { BoatError, maxLifetimeSeconds } from "./boat.ts";
 import {
   cutDeploy,
+  exitStage,
   lifetimeCapped,
+  machineState,
   policyFact,
   setupChecks,
   setUpThenCheck,
@@ -307,4 +309,43 @@ test("stage 2's deploy is cut at its own limit and reads as the deploy's; a dest
     { action: "destroy", endAt: 5_000 },
     { action: "destroy" },
   ]);
+});
+
+test("the destroy step's Boat client can't send a command, and reads the machine's state in two words", async () => {
+  assert.equal(machineState("archived"), "stopped");
+  assert.equal(machineState("archiving"), "stopped");
+  assert.equal(machineState("error"), "stopped");
+  assert.equal(machineState("running"), "running");
+  assert.equal(machineState("ready"), "running");
+  assert.equal(machineState(undefined), undefined);
+  const sent: string[] = [];
+  const boatAnswers = (async (input: string | URL | Request, init?: RequestInit) => {
+    sent.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname}`);
+    return new Response(JSON.stringify({ sandboxes: [], pageInfo: { hasMore: false } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof globalThis.fetch;
+  const exit = await exitStage(
+    "test-route-scratch-2",
+    "destroy",
+    {
+      BOAT_API_TOKEN: "boat_test",
+      RUNNER_TEMP: "unused",
+      GITHUB_RUN_ID: "7",
+      GITHUB_RUN_ATTEMPT: "1",
+    },
+    boatAnswers,
+  );
+  assert.ok(exit && exit.prepared === undefined);
+  await assert.rejects(
+    exit.boat.exec("bx_abc", "true", { timeoutSeconds: 30 }),
+    (error: Error) => error instanceof BoatError && error.code === "boat_destroy_refused",
+  );
+  assert.equal(await exit.outside.remains(), false);
+  const lines: string[] = [];
+  // Boat holds no machine of this run: nothing to name, so nothing is printed.
+  await exit.reachedByDestroy((line) => lines.push(line));
+  assert.deepEqual(lines, []);
+  assert.ok(sent.length > 0 && sent.every((line) => line === "GET /api/v1/sandboxes"), sent.join());
 });

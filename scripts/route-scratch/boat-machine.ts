@@ -41,8 +41,14 @@ export const BoatMachineProvider = (client?: BoatClient) =>
   Provider.effect(
     BoatMachine,
     Effect.gen(function* () {
-      // A missing key ends the deploy before any request; the error names the variable only.
-      const key = client ? undefined : yield* Config.Redacted("BOAT_API_TOKEN").pipe(Effect.orDie);
+      // A missing key ends the deploy before any request; the error names the variable only. The
+      // destroy step's stack only deletes: its client can't send what needs a running machine.
+      const { key, mode } = client
+        ? { key: undefined, mode: "" }
+        : yield* Config.all({
+            key: Config.Redacted("BOAT_API_TOKEN"),
+            mode: Config.String("ROUTE_SCRATCH_MODE").pipe(Config.withDefault("")),
+          }).pipe(Effect.orDie);
       const boat =
         client ??
         boatClient({
@@ -50,6 +56,7 @@ export const BoatMachineProvider = (client?: BoatClient) =>
           token: () => (key ? Redacted.value(key) : ""),
           now: Date.now,
           sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+          destroyOnly: mode === "destroy",
         });
       return {
         list: () => Effect.succeed([]),

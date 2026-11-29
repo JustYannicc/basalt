@@ -21,6 +21,8 @@ const boat = boatClient({
   token: () => key,
   now: Date.now,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  // A sweep lists and deletes only, whatever state its machines are in.
+  destroyOnly: true,
 });
 // What the read-back looked for, and the two fixed lines it prints: no id, address or name.
 const lookedFor = "Boat machines carrying this test's label";
