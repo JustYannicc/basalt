@@ -1,20 +1,35 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import {
+  DependencyKeyMismatch,
   frameworkPreparation,
+  generationName,
   pinPreparation,
   pinnedPreparation,
   rebuildInput,
   sha256,
   verifyGeneration,
 } from "./framework-rebuild/input.ts";
-import { frameworkHashes, hashManifest, moduleMapSha256 } from "./framework-rebuild/manifest.ts";
-import { generationName } from "./upstream-dependencies.ts";
+import {
+  finishRebuild,
+  frameworkHashes,
+  hashManifest,
+  moduleMapSha256,
+} from "./framework-rebuild/manifest.ts";
+import { generationName as preparationGenerationName } from "./upstream-dependencies.ts";
 
 const { parse } = createRequire(new URL("./architecture/package.json", import.meta.url))("yaml");
 
@@ -59,14 +74,24 @@ test("rebuild inputs preserve logged profiles and refuse partial or injectable i
   for (const fields of [
     { REBUILD_COMMIT: "main" },
     { REBUILD_COMMIT: `${commit}; echo unsafe` },
-    { REBUILD_GENERATION_UUID: "" },
     { REBUILD_DEPENDENCY_KEY: "" },
     { REBUILD_DEPENDENCY_KEY: "../cache" },
+    { REBUILD_EXPECTED_FRAMEWORK: "a".repeat(64) },
+    { REBUILD_EXPECTED_FRAMEWORK: `1.0.0 -${"a".repeat(64)}` },
     { REBUILD_GENERATION_UUID: "not-a-uuid" },
     { REBUILD_TOOLCHAIN: "ubuntu-latest" },
     { REBUILD_TOOLCHAIN: "__proto__" },
   ])
     assert.throws(() => rebuildInput({ ...environment, ...fields }));
+  // A key-named source logs its key and no UUID.
+  const keyOnly = rebuildInput({ ...environment, REBUILD_GENERATION_UUID: "" });
+  assert.equal(keyOnly.uuid, "");
+  assert.equal(keyOnly.key, key);
+  const expected = `1.2.3-${"a".repeat(64)}`;
+  assert.equal(
+    rebuildInput({ ...environment, REBUILD_EXPECTED_FRAMEWORK: expected }).expectedFramework,
+    expected,
+  );
 });
 
 test("the historical calculated key refuses before an install while the UUID is pinned", () => {
@@ -106,6 +131,8 @@ test("framework preparation executes source and dependencies without later app o
     'await installUpstreamDependencies(upstream, pin.commit, process.argv.includes("--cache-hit-only"));',
     "await installUpstreamDependencies(upstream, pin.commit);",
     'run("bun", ["install", "--frozen-lockfile"], upstream);',
+    // The formatter's wrapped form, which preparation has used since 22-11.
+    'const dependencies = await installUpstreamDependencies(\n  upstream,\n  pin.commit,\n  process.argv.includes("--cache-hit-only"),\n);',
   ]) {
     const source = `const upstream = ".upstream", pin = { commit: "pin" };
 const calls = ["source"];
@@ -121,6 +148,21 @@ ${boundary}\nthrow new Error("must not build a Worker");`;
     assert.deepEqual(JSON.parse(result.stdout), ["source", "dependencies"]);
   }
   assert.throws(() => frameworkPreparation("unknown preparation"));
+  const wrapped = "await installUpstreamDependencies(\n  upstream,\n  pin.commit,\n);";
+  assert.throws(() => frameworkPreparation(wrapped + wrapped), /unsupported/);
+  assert.throws(
+    () => frameworkPreparation("await installUpstreamDependencies(\n  upstream,\n  other,\n);"),
+    /unsupported/,
+  );
+});
+
+test("the rebuild cuts today's own preparation after its dependency install", () => {
+  // The real entry, so a reformatted call cannot pass on a stand-in.
+  const source = readFileSync(new URL("./prepare-upstream.ts", import.meta.url), "utf8");
+  const cut = frameworkPreparation(source);
+  assert.ok(source.startsWith(cut.trimEnd()));
+  assert.match(cut.trimEnd(), /await installUpstreamDependencies\([^;]*\);$/);
+  assert.ok(cut.length < source.length);
 });
 
 test("historical entry and generation helper are restored; direct installs invent no identity", () => {
@@ -151,7 +193,7 @@ test("historical entry and generation helper are restored; direct installs inven
       join(root, ".upstream/.basalt-dependencies.json"),
       JSON.stringify({ key, store }),
     );
-    verifyGeneration(root, input, root, "pin");
+    assert.deepEqual(verifyGeneration(root, input, root, "pin"), { check: "key-verified", key });
     assert.throws(() => verifyGeneration(root, { ...input, uuid: "another" }, root, "pin"));
     assert.throws(() => verifyGeneration(root, direct, root, "pin"));
   } finally {
@@ -197,7 +239,7 @@ test("hashes bind identical runtime bytes in both packages and reject mismatched
   );
 });
 
-test("the complete manifest hashes real package files and emits no bodies or absolute paths", () => {
+test("the complete manifest hashes real package files and emits no bodies or absolute paths", (context) => {
   const root = mkdtempSync(join(tmpdir(), "framework-hashes-"));
   const git = (cwd: string, args: string[]) =>
     execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -261,26 +303,92 @@ test("the complete manifest hashes real package files and emits no bodies or abs
       cwd: join(upstream, ".local/test-runtime"),
     });
     const actualInput = { ...input, commit: git(root, ["rev-parse", "HEAD"]) };
-    const manifest = hashManifest(root, actualInput, commit);
-    assert.equal(manifest.status, "built");
+    const unlogged = { check: "key-not-logged", key } as const;
+    const manifest = hashManifest(root, actualInput, commit, unlogged);
+    // Nothing to compare against: the manifest must not read as the recorded bytes.
+    assert.equal(manifest.status, "unverified");
+    assert.deepEqual(manifest.dependencies, unlogged);
+    assert.equal(
+      manifest.identity,
+      `${manifest.framework.version}-${manifest.framework.serverModuleMapSha256}`,
+    );
+    const compared = (expectedFramework: string) =>
+      hashManifest(root, { ...actualInput, expectedFramework }, commit, unlogged).status;
+    assert.equal(compared(manifest.identity), "matched");
+    assert.equal(compared(`${manifest.framework.version}-${"0".repeat(64)}`), "differs");
+    // A rebuild that differs ends red, names both identities, and still leaves its manifest to upload.
+    const recorded = `${manifest.framework.version}-${"0".repeat(64)}`;
+    const differs = hashManifest(
+      root,
+      { ...actualInput, expectedFramework: recorded },
+      commit,
+      unlogged,
+    );
+    // Outside the checkout, as the runner's temp folder is: inside it the source would read as changed.
+    const output = mkdtempSync(join(tmpdir(), "framework-rebuild-hashes-"));
+    context.after(() => rmSync(output, { recursive: true, force: true }));
+    const errors: string[] = [];
+    assert.equal(
+      finishRebuild(
+        output,
+        differs,
+        () => {},
+        (line) => errors.push(line),
+      ),
+      1,
+    );
+    assert.equal(
+      JSON.parse(readFileSync(join(output, "hash-manifest.json"), "utf8")).status,
+      "differs",
+    );
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0]!.includes(manifest.identity) && errors[0]!.includes(recorded), errors[0]);
+    const matching = hashManifest(
+      root,
+      { ...actualInput, expectedFramework: manifest.identity },
+      commit,
+      unlogged,
+    );
+    assert.equal(
+      finishRebuild(
+        output,
+        matching,
+        () => {},
+        (line) => errors.push(line),
+      ),
+      0,
+    );
+    assert.equal(
+      finishRebuild(
+        output,
+        manifest,
+        () => {},
+        (line) => errors.push(line),
+      ),
+      0,
+    );
+    assert.equal(errors.length, 1);
     assert.equal(manifest.bundles.length, 3);
     assert.equal(manifest.framework.declarations.length, 1);
     assert.doesNotMatch(JSON.stringify(manifest), /secret body|declaration body|framework-hashes-/);
     writeFileSync(join(root, "unexpected"), "changed");
-    assert.throws(() => hashManifest(root, actualInput, commit), /historical source changed/);
+    assert.throws(
+      () => hashManifest(root, actualInput, commit, { check: "key-verified", key }),
+      /historical source changed/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("workflow dispatch has four inputs, no credentials and uploads only the hash manifest", () => {
+test("workflow dispatch has five inputs, no credentials and uploads only the hash manifest", () => {
   const text = readFileSync(
     new URL("../.github/workflows/framework-rebuild.yml", import.meta.url),
     "utf8",
   );
   const workflow = parse(text);
   assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch"]);
-  assert.equal(Object.keys(workflow.on.workflow_dispatch.inputs).length, 4);
+  assert.equal(Object.keys(workflow.on.workflow_dispatch.inputs).length, 5);
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.equal(workflow.jobs.rebuild.if, "github.ref == 'refs/heads/main'");
   assert.equal(workflow.jobs.rebuild.environment, undefined);
@@ -289,6 +397,8 @@ test("workflow dispatch has four inputs, no credentials and uploads only the has
     (step: { uses?: string }) => step.uses === "actions/upload-artifact@v4",
   );
   assert.equal(upload.with.path, "${{ runner.temp }}/framework-rebuild-hashes/hash-manifest.json");
+  // A run that failed as differs must still upload what it built.
+  assert.equal(upload.if, "always()");
 });
 
 test("a source that names its generation by its key rebuilds without a logged UUID", () => {
@@ -314,7 +424,17 @@ test("a source that names its generation by its key rebuilds without a logged UU
     mkdirSync(join(root, ".upstream"));
     const record = join(root, ".upstream/.basalt-dependencies.json");
     writeFileSync(record, JSON.stringify({ key, store }));
-    verifyGeneration(root, direct, root, "pin");
+    // With no logged key the check says so instead of passing as verified.
+    assert.deepEqual(verifyGeneration(root, direct, root, "pin"), { check: "key-not-logged", key });
+    const logged = { ...direct, key };
+    assert.deepEqual(verifyGeneration(root, logged, root, "pin"), { check: "key-verified", key });
+    assert.throws(
+      () => verifyGeneration(root, { ...direct, key: "c".repeat(64) }, root, "pin"),
+      (error) =>
+        error instanceof DependencyKeyMismatch &&
+        error.expected === "c".repeat(64) &&
+        error.actual === key,
+    );
     // Any other name is a generation the source did not name.
     const other = join(store, "..", uuid);
     mkdirSync(other);
@@ -322,5 +442,26 @@ test("a source that names its generation by its key rebuilds without a logged UU
     assert.throws(() => verifyGeneration(root, direct, root, "pin"), /unexpectedly selected/u);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the rebuild names a dependency generation exactly as preparation does", () => {
+  for (const key of ["0".repeat(64), "f".repeat(64), sha256("historical dependency key")])
+    assert.equal(generationName(key), preparationGenerationName(key));
+});
+
+test("the workflow's staged controller loads from a copy of its folder alone", () => {
+  const staged = mkdtempSync(join(tmpdir(), "basalt-rebuild-controller-"));
+  try {
+    // As the stage step does: the folder alone, outside any checkout.
+    cpSync(new URL("./framework-rebuild/", import.meta.url), staged, { recursive: true });
+    const result = spawnSync(process.execPath, [join(staged, "run.ts"), "build"], {
+      env: { PATH: process.env.PATH ?? "" },
+      encoding: "utf8",
+    });
+    assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND|Cannot find module/);
+    assert.match(result.stderr, /Historical framework rebuild failed during validation/);
+  } finally {
+    rmSync(staged, { recursive: true, force: true });
   }
 });

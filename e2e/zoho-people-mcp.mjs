@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { Context, Effect, Layer, Redacted } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./recipes/journey-environment.mjs";
 import { prepareScenario } from "../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../.upstream/e2e/support/managed-server.ts";
 import { controlRequest } from "../.upstream/e2e/support/server-control.ts";
@@ -131,7 +131,7 @@ const program = Effect.gen(function* () {
     ),
   );
   fixture.setCatalog({ entry: zohoPeople.entry, source: { ...source, files } });
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   const registry = yield* lockedNpmRegistry;
   const prepared = yield* prepareScenario(base.target, "Zoho People private MCP endpoint");
   const authSecret = randomBytes(32).toString("hex");

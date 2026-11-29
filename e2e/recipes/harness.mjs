@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { Effect, Layer, Context, Redacted, Schedule } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./journey-environment.mjs";
 import { prepareScenario } from "../../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../../.upstream/e2e/support/platform.ts";
@@ -29,7 +29,7 @@ export const recipeHarness = (
   scenarioLabel = "Private check recipe public path",
 ) =>
   Effect.gen(function* () {
-    const base = yield* startEnvironment({ target: "self-host", headless: true });
+    const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
     const registry = yield* lockedNpmRegistry;
     const prepared = yield* prepareScenario(base.target, scenarioLabel);
     const authSecret = randomBytes(32).toString("hex");

@@ -3,7 +3,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Context, Effect, Exit, Layer } from "effect";
-import { startEnvironment } from "../../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./journey-environment.mjs";
 import { prepareScenario } from "../../.upstream/e2e/sdk/scenario.ts";
 import { Target } from "../../.upstream/e2e/support/platform.ts";
 import { SessionClients } from "../../.upstream/e2e/support/api.ts";
@@ -140,7 +140,7 @@ export const poolCloudHarness = (
       ),
       (setup) => Effect.promise(() => setup.restore()),
     );
-    const base = yield* startEnvironment({ target: "cloud", headless: true });
+    const base = yield* startJourneyEnvironment({ target: "cloud", headless: true });
     const target = yield* prepareScenario(base.target, "Native pool recipe public path");
     setup.fixture.product(target.metadata.origin);
     const services = yield* Layer.build(

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Context, Effect, Layer, Redacted } from "effect";
-import { startEnvironment } from "../../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "../recipes/journey-environment.mjs";
 import { prepareScenario } from "../../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../../.upstream/e2e/support/platform.ts";
@@ -16,7 +16,7 @@ import { RecordingFocus } from "../../.upstream/e2e/support/recording-focus.ts";
 /** The normal local product uses the same catalog guide and reversible method choices. */
 export const verifyLocalGuidance = ({ fixture, directory }) =>
   Effect.gen(function* () {
-    const base = yield* startEnvironment({ target: "local", headless: true });
+    const base = yield* startJourneyEnvironment({ target: "local", headless: true });
     const registry = yield* lockedNpmRegistry;
     const prepared = yield* prepareScenario(base.target, "Local management connection guidance");
     const server = yield* startManagedServer(prepared, "product", {

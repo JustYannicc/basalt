@@ -88,11 +88,59 @@ const modelRequest = (headers: Record<string, string> = {}) =>
   });
 
 test("a streamed model response is one event whose hops add up to its total", async (context) => {
+  // The test's own clock, moved by a different amount at each step, so each hop is exact and
+  // none depends on how the machine's timers run under load: 5 ms before the forward path starts,
+  // 7 in the membership check, 11 warming the runtime, 30 to its headers, 3 to its first chunk
+  // and 40 more to its last.
+  let now = 1_000_000;
+  const epoch = Date.now() - now;
+  context.mock.method(performance, "now", () => now);
+  context.mock.method(Date, "now", () => epoch + now);
   const h = harness(context);
   const received = Date.now() - 250;
   const arrival = poolArrival(stampPoolReceive(modelRequest(), received, received + 60));
   assert.equal(arrival.request.headers.has("x-basalt-pool-receive"), false);
-  const response = await h.forward(arrival.request, { arrival });
+  now += 5;
+  const chunks = ['data: {"choices":[{"delta":"private-response"}]}\n\n', "data: [DONE]\n\n"];
+  const response = await h.forward(arrival.request, {
+    arrival,
+    memberships: {
+      configured: async () => {
+        now += 7;
+        return false;
+      },
+    },
+    lifecycle: Promise.resolve({
+      warm: async () => {
+        now += 11;
+        return { boot_id: "fixture" };
+      },
+    }),
+    fetch: async (outbound: Request) => {
+      now += 30;
+      return new Response(
+        // Pulled only as it is read, so the chunks' time falls after the headers.
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              if (chunks.length === 2) now += 3;
+              if (chunks.length === 1) now += 40;
+              const next = chunks.shift();
+              if (next === undefined) controller.close();
+              else controller.enqueue(text.encode(next));
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "X-Basalt-Request-Id": outbound.headers.get("X-Basalt-Request-Id") ?? "",
+          },
+        },
+      );
+    },
+  });
   const body = await response.text();
   await h.drain();
 
@@ -104,15 +152,19 @@ test("a streamed model response is one event whose hops add up to its total", as
   assert.equal(event!.status, 200);
   assert.equal(event!.bytes, text.encode(body).byteLength);
   assert.equal(event!.inFlight, 3);
-  assert.equal(event!.workerMs, 60);
-  assert.ok(Number(event!.queueMs) >= 190, `queueMs ${event!.queueMs}`);
-  assert.ok(Number(event!.firstByteMs) >= 25, `firstByteMs ${event!.firstByteMs}`);
-  assert.ok(Number(event!.streamMs) >= 35, `streamMs ${event!.streamMs}`);
+  // Each hop holds exactly its own part of the clock: the stamp's 60 ms in the Worker, the 190 ms
+  // after it in the queue, 5 + 7 in admission, 11 in dispatch, 30 to the headers, 3 + 40 after.
+  const hops = ["workerMs", "queueMs", "admissionMs", "dispatchMs", "firstByteMs", "streamMs"];
+  assert.deepEqual(Object.fromEntries(hops.map((hop) => [hop, event![hop]])), {
+    workerMs: 60,
+    queueMs: 190,
+    admissionMs: 12,
+    dispatchMs: 11,
+    firstByteMs: 30,
+    streamMs: 43,
+  });
   assert.equal(
-    ["workerMs", "queueMs", "admissionMs", "dispatchMs", "firstByteMs", "streamMs"].reduce(
-      (total, hop) => total + Number(event![hop]),
-      0,
-    ),
+    hops.reduce((total, hop) => total + Number(event![hop]), 0),
     event!.totalMs,
   );
   // A burst is grouped by an opaque reference: the pool's name, its people and its keys stay out.

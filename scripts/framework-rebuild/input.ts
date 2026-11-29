@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { generationName } from "../upstream-dependencies.ts";
 
 export const toolchains = {
   "ubuntu-24.04-bun-1.4.2": { runner: "ubuntu-24.04", bun: "1.4.2", checkout: "candidate" },
@@ -14,6 +13,14 @@ export const toolchains = {
   },
 } as const;
 
+/**
+ * The dependency store's generation name for a key. The workflow runs this controller from a copy
+ * of its folder alone, after the checkout moved to the historical commit, so it carries the rule
+ * itself instead of importing preparation code; a test holds it equal to preparation's own.
+ */
+export const generationName = (key: string) =>
+  createHash("sha256").update(`dependency-generation:${key}`).digest("hex").slice(0, 32);
+
 export const sha256 = (bytes: string | Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 
@@ -22,30 +29,39 @@ export function rebuildInput(env: NodeJS.ProcessEnv) {
   const toolchain = env.REBUILD_TOOLCHAIN ?? "";
   const uuid = env.REBUILD_GENERATION_UUID ?? "";
   const key = env.REBUILD_DEPENDENCY_KEY ?? "";
+  const expectedFramework = env.REBUILD_EXPECTED_FRAMEWORK ?? "";
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("commit must be a full lowercase Git SHA");
   if (!Object.hasOwn(toolchains, toolchain)) throw new Error("unsupported logged toolchain");
   if (uuid && !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(uuid))
     throw new Error("generation UUID must be a logged UUID v4");
   if (key && !/^[a-f0-9]{64}$/.test(key)) throw new Error("dependency key must be a SHA-256");
-  if (Boolean(uuid) !== Boolean(key))
-    throw new Error("generation UUID and dependency key must be supplied together");
+  if (expectedFramework && !/^[^\s]+-[a-f0-9]{64}$/.test(expectedFramework))
+    throw new Error("expected framework must be a recorded version-sha256 identity");
+  // A key-named source has no UUID, so its logged key may come alone; a UUID never does.
+  if (uuid && !key) throw new Error("a generation UUID needs its dependency key");
   const profile = toolchains[toolchain as keyof typeof toolchains];
-  return { commit, toolchain, uuid, key, ...profile };
+  return { commit, toolchain, uuid, key, expectedFramework, ...profile };
 }
 
 export type RebuildInput = ReturnType<typeof rebuildInput>;
 
+/**
+ * Every form a historical preparation's dependency install took. The formatter wraps the call once
+ * it grows, so the match allows any whitespace between arguments, a trailing comma and an assigned
+ * result, but no other argument.
+ */
+const preparationBoundaries = [
+  /(?:const \w+ = )?await installUpstreamDependencies\(\s*upstream,\s*pin\.commit(?:,\s*process\.argv\.includes\("--cache-hit-only"\))?,?\s*\);/g,
+  /run\("bun", \["install", "--frozen-lockfile"\], upstream\);/g,
+];
+
 export function frameworkPreparation(source: string) {
-  const boundaries = [
-    'await installUpstreamDependencies(upstream, pin.commit, process.argv.includes("--cache-hit-only"));',
-    "await installUpstreamDependencies(upstream, pin.commit);",
-    'run("bun", ["install", "--frozen-lockfile"], upstream);',
-  ].filter((boundary) => source.includes(boundary));
-  if (boundaries.length !== 1 || source.split(boundaries[0]!).length !== 2)
+  const boundaries = preparationBoundaries.flatMap((pattern) => [...source.matchAll(pattern)]);
+  if (boundaries.length !== 1)
     throw new Error("unsupported historical dependency preparation boundary");
   const boundary = boundaries[0]!;
   // Framework packaging needs the prepared source and dependencies, before unrelated app and Worker builds.
-  return source.slice(0, source.indexOf(boundary) + boundary.length) + "\n";
+  return source.slice(0, boundary.index + boundary[0].length) + "\n";
 }
 
 export function pinnedPreparation(source: string, input: RebuildInput) {
@@ -97,10 +113,40 @@ export function pinPreparation(root: string, input: RebuildInput) {
   };
 }
 
-export function verifyGeneration(root: string, input: RebuildInput, home: string, pin: string) {
+/** The logged dependency key differs from the one this rebuild's preparation installed. */
+export class DependencyKeyMismatch extends Error {
+  // Declared fields, not parameter properties: Node's type stripping refuses those at load.
+  readonly expected: string;
+  readonly actual: string;
+  constructor(expected: string, actual: string) {
+    super("Historical dependency key differs");
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/**
+ * How the installed dependencies were checked against the build being reproduced: by its logged
+ * key, not at all because none was logged, or not applicable to a direct install.
+ */
+export type DependencyCheck = {
+  readonly check: "key-verified" | "key-not-logged" | "direct-install";
+  /** The key the rebuild installed, so an unverified run still names it. */
+  readonly key: string;
+};
+
+export function verifyGeneration(
+  root: string,
+  input: RebuildInput,
+  home: string,
+  pin: string,
+): DependencyCheck {
   const file = join(root, ".upstream/.basalt-dependencies.json");
   if (!input.uuid) {
-    if (!existsSync(file)) return;
+    if (!existsSync(file)) {
+      if (input.key) throw new Error("a logged dependency key needs a prepared dependency record");
+      return { check: "direct-install", key: "" };
+    }
     // A key-named generation needs no logged UUID; anything else is a direct install that chose one.
     const named: unknown = JSON.parse(readFileSync(file, "utf8"));
     if (
@@ -116,7 +162,8 @@ export function verifyGeneration(root: string, input: RebuildInput, home: string
     const expected = join(home, ".cache/basalt/upstream/prepared", pin, key, "generations");
     if (realpathSync(store) !== join(expected, generationName(key)))
       throw new Error("prepared generation location differs");
-    return;
+    if (input.key && key !== input.key) throw new DependencyKeyMismatch(input.key, key);
+    return { check: input.key ? "key-verified" : "key-not-logged", key };
   }
   const record: unknown = JSON.parse(readFileSync(file, "utf8"));
   if (
@@ -138,4 +185,5 @@ export function verifyGeneration(root: string, input: RebuildInput, home: string
   );
   if (realpathSync(record.store) !== expected)
     throw new Error("prepared generation location differs");
+  return { check: "key-verified", key: input.key };
 }
