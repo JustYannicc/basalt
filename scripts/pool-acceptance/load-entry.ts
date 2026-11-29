@@ -19,7 +19,7 @@ import {
   type LoadRun,
 } from "./load.ts";
 import { killTime, parseLoadShape, type LoadShape } from "./load-shape.ts";
-import { countedRun, observedRestart } from "./load-observe.ts";
+import { countedRun, lateByDriver, observedRestart } from "./load-observe.ts";
 import { mockWitness } from "./load-witness.ts";
 import { RuntimeOrdinals } from "./load-runtimes.ts";
 import { isPoolAppId } from "./pool-app.ts";
@@ -208,14 +208,7 @@ export async function runLoadFromEnvironment(
         error,
         undefined,
         undefined,
-        observe
-          ? observedRestart(
-              ended,
-              new Set(
-                ended.filter((call) => call.classes.includes("delayed")).map((call) => call.call),
-              ),
-            )
-          : undefined,
+        observe ? observedRestart(ended, lateByDriver(ended)) : undefined,
         counting && ended.length ? countedRun(ended) : undefined,
       ),
     };

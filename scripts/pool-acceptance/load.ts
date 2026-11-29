@@ -26,6 +26,7 @@ import { kindRotation, workerStartMs, type LoadShape } from "./load-shape.ts";
 import {
   countedLines,
   countedRun,
+  lateByDriver,
   observedRestart,
   observeLine,
   type Resend,
@@ -264,9 +265,7 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
         ? observedRestart(
             calls,
             // The driver's own late, which a witness's mock_cut would otherwise hide.
-            new Set(
-              judged.filter((call) => call.classes.includes("delayed")).map((call) => call.call),
-            ),
+            lateByDriver(judged),
           )
         : undefined,
       counting && calls.length ? countedRun(calls) : undefined,

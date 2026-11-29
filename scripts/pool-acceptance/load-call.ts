@@ -156,7 +156,14 @@ export async function sendAttempt(
       !capped && (retryStatus(response.status) || answer.retryAfterMs !== undefined);
     return ended({ ...answer, refusal, end: "status", retryable });
   }
-  const read = await readStream(response, kind.shape, kind.stream, since, attemptTimeoutMs);
+  const read = await readStream(
+    response,
+    kind.shape,
+    kind.stream,
+    since,
+    attemptTimeoutMs,
+    context.observe === true,
+  );
   const { text, ...timings } = read;
   if (text === undefined) return ended({ ...answer, ...timings, retryable: false });
   let verdict: Verdict;

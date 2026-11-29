@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { servedClean, type Attempt } from "./load-call.ts";
 import type { JudgedCall, LoadClass } from "./load-classes.ts";
 
@@ -6,8 +7,9 @@ export const cutWindowMs = 3_000;
 
 /**
  * What an observed restart came to, as a closed word. Only `restart_served` means one runtime went,
- * its cut calls were each served on their one resend, every other call passed, and a runtime that
- * did not exist before answered. It is its own word, never the restart phase's "passed".
+ * its cut calls were each served on their one resend, every other call passed, calls went on
+ * after the cut, and a runtime that did not exist before answered. It is its own word, never the
+ * restart phase's "passed".
  */
 export type ObserveWord =
   | "restart_served"
@@ -37,7 +39,17 @@ export interface ObservedRestart {
   readonly newRuntimeAfterMs: number | undefined;
   /** The longest time between two sends that ended served, over the whole run. */
   readonly longestGapMs: number;
+  /**
+   * The gone runtime's boot as the first 12 hex digits of its SHA-256: the boot never leaves the
+   * run, but this matches the crash lane's own target, hashed the same way.
+   */
+  readonly goneBootSha256?: string;
 }
+
+/** The calls the driver itself timed as late, before any witness could replace that class. */
+export const lateByDriver = (
+  calls: readonly { readonly call: number; readonly classes: readonly LoadClass[] }[],
+) => new Set(calls.filter((call) => call.classes.includes("delayed")).map((call) => call.call));
 
 /** A call's one resend in observe mode, and whether it was served like any passing send. */
 export type Resend = Attempt & { readonly passed: boolean };
@@ -134,6 +146,7 @@ export function observedRestart(
     .map(answeredAt);
   const after = calls.filter((call) => call.startedAt > firstCutAt);
   const facts = {
+    goneBootSha256: createHash("sha256").update(boot).digest("hex").slice(0, 12),
     firstCutAt,
     held,
     cut: cuts.length,
@@ -164,7 +177,7 @@ export function observedRestart(
 export function observeLine(observed: ObservedRestart) {
   const at =
     observed.firstCutAt === undefined ? "none" : new Date(observed.firstCutAt).toISOString();
-  return `load observe verdict=${observed.word} first_cut_at=${at} held=${observed.held} cut=${observed.cut} cut_span_ms=${observed.cutSpanMs} resend_served=${observed.resendServed} other_failures=${observed.otherFailures} started_after=${observed.startedAfter} passed_after=${observed.passedAfter} new_runtime_after_ms=${observed.newRuntimeAfterMs ?? "none"} longest_gap_ms=${observed.longestGapMs}`;
+  return `load observe verdict=${observed.word} first_cut_at=${at} held=${observed.held} cut=${observed.cut} cut_span_ms=${observed.cutSpanMs} resend_served=${observed.resendServed} other_failures=${observed.otherFailures} started_after=${observed.startedAfter} passed_after=${observed.passedAfter} new_runtime_after_ms=${observed.newRuntimeAfterMs ?? "none"} longest_gap_ms=${observed.longestGapMs} gone_boot_sha256=${observed.goneBootSha256 ?? "none"}`;
 }
 
 /**

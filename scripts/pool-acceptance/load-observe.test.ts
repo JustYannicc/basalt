@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
@@ -596,4 +597,72 @@ test("observed, a Messages stream that came late and then closed with the pool's
   );
   assert.notEqual(run.verdict.observe?.word, "restart_served");
   assert.equal(run.verdict.passed, false);
+});
+
+/** A chat stream that sent its first frame on time, stalled 60 s, then broke. */
+const stalledThenCut =
+  (clock: ReturnType<typeof testClock>, boot: string): Answer =>
+  (response, path) => {
+    response.writeHead(200, streamHeaders(boot));
+    // The driver reads the content frame on time; only then does the stall start, and it breaks.
+    response.write(streams[path]!("OK").slice(0, 2).join(""), () =>
+      setTimeout(() => {
+        clock.advance(60_000);
+        response.socket?.end();
+      }, 50),
+    );
+  };
+
+test("observed, a chat stream that stalled before its break is late, not a restart's cut", async () => {
+  const clock = testClock();
+  const { run } = await load(
+    [
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, stalledThenCut(clock, gone)),
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, streamed({ withBoot: fresh })),
+    ],
+    3,
+    clock,
+    undefined,
+    true,
+  );
+  assert.ok(run.calls[1]!.classes.includes("delayed"), "the stall before the break is timed");
+  assert.notEqual(run.verdict.observe?.word, "restart_served");
+  assert.equal(run.verdict.passed, false);
+});
+
+test("not observing, a break still times no stall after its last content, as before", async () => {
+  const clock = testClock();
+  const { run } = await load([after(clock, 10, stalledThenCut(clock, gone))], 1, clock);
+  assert.equal(run.calls[0]!.attempts[0]!.end, "cut");
+  assert.equal(run.calls[0]!.attempts[0]!.stallMs, undefined);
+  const observed = await load(
+    [after(testClock(), 10, streamed())],
+    1,
+    testClock(),
+    undefined,
+    true,
+  );
+  assert.equal(observed.run.calls[0]!.attempts[0]!.end, "complete");
+});
+
+test("observed, the gone runtime is named by its boot's hash, to match the crash lane's target", async () => {
+  const clock = testClock();
+  const { run, lines } = await load(
+    [
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, cut(gone)),
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, streamed({ withBoot: fresh })),
+    ],
+    3,
+    clock,
+    undefined,
+    true,
+  );
+  const digest = createHash("sha256").update(gone).digest("hex").slice(0, 12);
+  assert.equal(run.verdict.observe?.goneBootSha256, digest);
+  assert.ok(lines.some((line) => line.endsWith(` gone_boot_sha256=${digest}`)));
+  assert.ok(!lines.some((line) => line.includes(gone)), "the boot itself never leaves the run");
 });
