@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { UsageImportPage, UsageImportResult } from "../import-contract.ts";
 import { prepareSelfImport } from "../../../src/pool/model-history/self-import.ts";
 import { openImportSource, type ImportSource } from "./import-source.ts";
-import { ImportSession, type ImportSend } from "./import-session.ts";
+import { ImportSession, importLine, type ImportSend } from "./import-session.ts";
 
 const row = (index: number) => ({
   event_hash: index.toString(16).padStart(64, "0"),
@@ -240,4 +240,14 @@ test("cancelling the last preview page does not turn it into an approved import"
   assert.equal(session.snapshot.phase, "choose");
   await session.apply();
   assert.equal(backend.saved.size, 0);
+});
+
+test("the App tab shows import only while one runs; History always offers it", () => {
+  assert.equal(importLine("choose", "app"), null);
+  assert.equal(importLine("complete", "app"), null);
+  assert.equal(importLine("choose", "history"), "offer");
+  for (const phase of ["previewing", "importing", "paused", "error"] as const) {
+    assert.equal(importLine(phase, "app"), "progress");
+    assert.equal(importLine(phase, "history"), "progress");
+  }
 });

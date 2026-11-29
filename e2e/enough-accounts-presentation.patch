@@ -1,0 +1,82 @@
+--- a/e2e/tests/pool-provider-native-presentation.spec.ts
++++ b/e2e/tests/pool-provider-native-presentation.spec.ts
+@@ -500,62 +500,35 @@
+ 
+         const url = yield* waitForAppUrl(actors.owner, `${poolPath}/ui`);
+         yield* openPrivateApp(url);
+-        // The usage overview names each lab's banked resets by kind; per-model limits and spending
+-        // stay on the host's Accounts tab.
++        // Each lab's row in "Do we have enough accounts?" counts its banked resets by kind; per-model
++        // limits and spending stay on the host's Accounts tab, so the App tab has no Model limits.
+         for (const width of [1280, 390]) {
+-          const overviewFits = yield* browser.use(
+-            `Read Home banked resets at ${width}px`,
+-            (page) => {
+-              const resets = page.getByRole("list", { name: "Banked resets", exact: true });
+-              return page
+-                .setViewportSize({ width, height: 900 })
+-                .then(() => page.goto(url))
+-                .then(() => resets.getByText(/2 weekly resets/u).waitFor())
+-                .then(() => resets.scrollIntoViewIfNeeded())
+-                .then(() =>
+-                  page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+-                );
+-            },
+-          );
+-          expect(overviewFits).toBe(true);
+-          yield* evidence.attach(
+-            `pool-banked-resets-${width}.png`,
+-            "image/png",
+-            yield* browser.use("Capture Home model limits", (page) =>
+-              page.screenshot({ fullPage: true, animations: "disabled" }),
+-            ),
+-          );
+-          const details = yield* browser.use(`Open model-limit Details at ${width}px`, (page) => {
+-            const dialog = page.getByRole("dialog", { name: "Account limits", exact: true });
++          const overview = yield* browser.use(`Read Home banked resets at ${width}px`, (page) => {
++            const enough = page.getByRole("region", {
++              name: "Do we have enough accounts?",
++              exact: true,
++            });
+             return page
+-              .getByRole("region", { name: "Model limits", exact: true })
+-              .getByRole("button", { name: /Details/ })
+-              .click()
+-              .then(() => dialog.waitFor())
++              .setViewportSize({ width, height: 900 })
++              .then(() => page.goto(url))
++              .then(() => enough.getByText(/2 weekly resets/u).waitFor())
++              .then(() => enough.scrollIntoViewIfNeeded())
+               .then(() =>
+                 Promise.all([
+-                  dialog.innerText(),
++                  page.getByRole("region", { name: "Model limits", exact: true }).count(),
+                   page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+                 ]),
+               )
+-              .then(([text, fits]) => ({ text, fits }));
++              .then(([modelLimits, fits]) => ({ modelLimits, fits }));
+           });
+-          expect(details.text).toContain("Fable weekly");
+-          expect(details.text).toContain("Weekly resets");
+-          expect(details.text).toContain("2 resets");
+-          expect(details.fits).toBe(true);
++          expect(overview).toEqual({ modelLimits: 0, fits: true });
+           yield* evidence.attach(
+-            `pool-account-limits-details-${width}.png`,
++            `pool-banked-resets-${width}.png`,
+             "image/png",
+-            yield* browser.use("Capture Home limits Details", (page) =>
+-              page
+-                .getByRole("dialog", { name: "Account limits", exact: true })
+-                .screenshot({ animations: "disabled" }),
++            yield* browser.use("Capture Home banked resets", (page) =>
++              page.screenshot({ fullPage: true, animations: "disabled" }),
+             ),
+           );
+-          yield* browser.use("Close limits Details", (page) =>
+-            page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click(),
+-          );
+         }
+         const privateTrace = randomUUID().replaceAll("-", "");
+         const privateReply = yield* browser.use("Measure a warm private app query", (page) =>
