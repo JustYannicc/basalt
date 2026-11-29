@@ -465,6 +465,42 @@ function sampleWithAccount(account: string, at: number, remaining: number): Capa
   });
 }
 
+test("an idle rolling seat re-read on the collector's own cadence keeps its chain", async () => {
+  // The collector re-reads an idle account only once its reading is 30 minutes old, so an idle
+  // seat's source changes every 30 minutes; pairing within 15 broke the chain at every re-read.
+  const history = new CapacityHistory(new Memory());
+  const account = "idle-rolling-account";
+  const accountStates = [
+    { account, provider: "claude", windowSeconds: 18_000, usable: true, bankedAvailable: null },
+  ];
+  const observe = (at: number, sourceAt: number, remaining: number) =>
+    history.observe("pool-a", {
+      at,
+      expected: expected(1),
+      accountStates,
+      readings: [
+        reading(account, remaining, {
+          full: 100,
+          observedAt: sourceAt,
+          staleAt: sourceAt + 40 * 60_000,
+          revision: "rolling-r1",
+        }),
+      ],
+    });
+  await observe(start, start, 100); // A full window anchors the chain.
+  await observe(start + 5 * 60_000, start + 5 * 60_000, 80);
+  for (let at = start + 10 * 60_000; at <= start + 30 * 60_000; at += 5 * 60_000)
+    await observe(at, start + 5 * 60_000, 80); // The same source until it is due again.
+  await observe(start + 35 * 60_000, start + 35 * 60_000, 80);
+  // A sampler pass a cooldown skipped puts the next re-read 39 minutes after this one.
+  for (let at = start + 40 * 60_000; at <= start + 70 * 60_000; at += 5 * 60_000)
+    await observe(at, start + 35 * 60_000, 80);
+  await observe(start + 74 * 60_000, start + 74 * 60_000, 75);
+  const data = await history.demandData("pool-a");
+  const chain = Object.values(Object.values(data.rollingComplete)[0]!)[0]!;
+  assert.deepEqual([chain.complete, chain.at], [true, start + 74 * 60_000]);
+});
+
 test("weight policy changes append frozen values without rewriting earlier hours", async () => {
   const history = new CapacityHistory(new Memory()),
     firstAt = start,

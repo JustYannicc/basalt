@@ -37,12 +37,14 @@ export async function readProviderAccountViews(
   const ids = idsToRead ?? selected.map((account) => account.id);
   const reads = new Map<string, SelectedAccountView>();
   const resolved = new Set<string>();
+  /** Accounts whose source read failed twice on this load: withheld, but not refused. */
+  const failed = new Set<string>();
   for (let start = 0; start < ids.length; start += 8) {
     await Promise.all(
       ids.slice(start, start + 8).map(async (id) => {
         const account = selected.find((candidate) => candidate.id === id);
         if (account === undefined) return;
-        try {
+        const attempt = async () => {
           const binding = await account.read();
           if (binding.state === "denied") {
             reads.set(id, binding);
@@ -71,9 +73,20 @@ export async function readProviderAccountViews(
             throw new Error("The source account view changed");
           reads.set(id, value);
           resolved.add(id);
-        } catch {
-          // A refused or interrupted source read must not reveal its old allowance via a fallback.
+        };
+        // A refused or interrupted source read must not reveal its old allowance via a fallback.
+        const withhold = (error: unknown) => {
           reads.set(id, { state: "denied", account: { id: account.id } });
+          if (reportedFailure(error)) failed.add(id);
+        };
+        try {
+          await attempt();
+        } catch (error) {
+          // Only a failure gets one more attempt, at once, so a dropped connection doesn't withhold
+          // an account for the whole load: at most one extra read of this one account. Every
+          // refusal withholds at once, and the retry's own answer decides the mark.
+          if (!reportedFailure(error)) return withhold(error);
+          await attempt().catch(withhold);
         }
       }),
     );
@@ -87,7 +100,12 @@ export async function readProviderAccountViews(
       if (nativeView === undefined)
         return bound ? account : withheldAccount({ ...account, nativeAccountId: null });
       const attached = { ...account, nativeView };
-      if (nativeView.state === "denied" || !nativeView.canInspect) return withheldAccount(attached);
+      if (nativeView.state === "denied" || !nativeView.canInspect)
+        return withheldAccount(
+          failed.has(account.nativeAccountId)
+            ? { ...attached, viewUnavailable: true as const }
+            : attached,
+        );
       return { ...attached, label: nativeView.account.label };
     });
     const providers = view.providers.map((provider): Provider => {
@@ -116,6 +134,23 @@ export async function readProviderAccountViews(
     });
     return { ...view, accounts, providers };
   };
+}
+
+/**
+ * The host throws its refusals as well as its failures. Only its two answers for a failure count as
+ * one: a read that "failed" (lost between this app and the host, or a fault in the host's reading)
+ * and a source call whose outcome is unknown. Anything else, including a throw it doesn't name, is a
+ * refusal, because marking one would tell a refused viewer something about the account. The host
+ * also reports some of its own storage failures as "stale" or "denied", the answers it gives real
+ * refusals; those stay refusals until the host tells them apart.
+ */
+function reportedFailure(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("_tag" in error) || !("reason" in error))
+    return false;
+  return (
+    (error._tag === "SelectedAccountReadFailed" && error.reason === "failed") ||
+    (error._tag === "AppCallFailed" && error.reason === "outcome_unknown")
+  );
 }
 
 /** Keep membership and credential/routing state while withholding identity and allowance data. */

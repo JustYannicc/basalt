@@ -1,10 +1,11 @@
 import { planAllowanceWindows, type PlanAllowanceCatalog } from "apps";
-import type { Account } from "../contract.ts";
+import type { Account, UsageWindow } from "../contract.ts";
+import { quotaCollectInterval } from "../reading-cadence.ts";
 
 export type LimitAccount = Pick<Account, "provider" | "plan" | "windows"> &
   Partial<Pick<Account, "freshness">>;
 
-/** Home readings expire after 30 minutes; a quota reset does not renew the measurement. */
+/** Current means younger than the collector's re-read age; a quota reset does not renew it. */
 export function hasCurrentLimitReading(
   account: LimitAccount,
   seconds: number,
@@ -20,9 +21,26 @@ export function hasCurrentLimitReading(
         Number.isFinite(window.remainingRatio) &&
         Number.isFinite(observed) &&
         observed <= at &&
-        at - observed < 30 * 60_000
+        at - observed < quotaCollectInterval
       );
     })
+  );
+}
+
+/**
+ * A window's last reading counts at its value until the window's own reset passes; after that it
+ * is unread until read again. Its age never drops or changes it. Without a reset time it is held
+ * at most the window's own length from when it was read.
+ */
+export function heldReading(window: UsageWindow, at: number): boolean {
+  if (window.remainingRatio === null || !Number.isFinite(window.remainingRatio)) return false;
+  const reset = Date.parse(window.resetAt ?? "");
+  if (Number.isFinite(reset)) return at < reset;
+  const observed = Date.parse(window.observedAt ?? "");
+  return (
+    window.windowSeconds !== null &&
+    Number.isFinite(observed) &&
+    at < observed + window.windowSeconds * 1000
   );
 }
 
