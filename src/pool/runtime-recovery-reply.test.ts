@@ -8,7 +8,9 @@ import {
   recoveryApprovalLifeMs,
   recoveryApprovalSkewMs,
   recoveryReplyMarginMs,
+  RecoveryRefused,
   RuntimeRecovery,
+  type RecoveryApproval,
 } from "./runtime-recovery.ts";
 
 // The production adapter only needs the container API; Node has no Workers global types.
@@ -57,6 +59,7 @@ async function slowestRoot(neverReady: boolean) {
   let boot = 0;
   let restarted = false;
   let answersFrom = 0;
+  let stops = 0;
   let firstRead: number | undefined;
   let exit = () => {};
   let exited = Promise.resolve();
@@ -72,10 +75,13 @@ async function slowestRoot(neverReady: boolean) {
       exited = new Promise<void>((resolve) => (exit = resolve));
     },
     async destroy() {
+      stops++;
       running = false;
       exit();
     },
-    signal() {},
+    signal() {
+      stops++;
+    },
     monitor: () => exited,
     async setInactivityTimeout() {},
     getTcpPort: () => ({
@@ -151,6 +157,8 @@ async function slowestRoot(neverReady: boolean) {
     firstBootAnswersFrom: (at: number) => {
       answersFrom = at;
     },
+    stops: () => stops,
+    receipt: (operationId: string) => values.get(`runtime-recovery-v1:${operationId}`),
   };
 }
 
@@ -227,3 +235,117 @@ for (const action of ["restart-automatic", "restart-reviewed"] as const)
         `replied after ${elapsedMs} ms, waits counted ${legacyRestartReplyMs - recoveryReplyMarginMs} ms`,
       );
     });
+
+/** An approval for `action`, signed as far ahead of this clock as the decoder admits. */
+function approval(action: RecoveryApproval["action"], bootId: string, operationId: string) {
+  const at = Date.now() + recoveryApprovalSkewMs;
+  return {
+    version: 1,
+    action,
+    operationId,
+    ...identity,
+    at,
+    expiresAt: at + recoveryApprovalLifeMs,
+    ...(action === "restart" ? {} : { release: identity.release, bootId }),
+    ...(action === "restart-automatic"
+      ? { pool: "0123456789abcdef", selection: "d".repeat(64), samples: [] }
+      : {}),
+  } as RecoveryApproval;
+}
+
+/** A root whose first start never answered, so a warm in flight runs a whole readiness loop. */
+async function unservedRoot(context: TestContext) {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+  const root = await slowestRoot(false);
+  root.firstBootAnswersFrom(Number.POSITIVE_INFINITY);
+  await timed(context, () => root.lifecycle.warm().catch(() => {}));
+  root.slowFromNow();
+  return root;
+}
+
+for (const action of ["restart", "restart-reviewed", "restart-automatic"] as const)
+  test(`a ${action} whose approval expires at its guard stops nothing and leaves no started receipt`, async (context) => {
+    const root = await unservedRoot(context);
+    const stopsBefore = root.stops();
+    const signed = approval(action, root.bootId(), crypto.randomUUID());
+    // The automatic route's warm ends inside the approval, so its own check runs it out and only
+    // the guard's last check refuses; the others' warm ends past it, so the first check does.
+    root.firstBootAnswersFrom(
+      action === "restart-automatic"
+        ? signed.expiresAt - probeBudgetMs / 2
+        : signed.expiresAt + poolLifecycle.readinessRetryMs,
+    );
+    const { value, elapsedMs } = await timed(context, () => {
+      void root.lifecycle.warm().catch(() => {});
+      return root.recovery.run(signed).then(
+        () => "restarted",
+        (error: unknown) => error,
+      );
+    });
+    assert.ok(value instanceof RecoveryRefused, `the run ended ${String(value)}`);
+    assert.equal(value.status, 401);
+    assert.equal(root.stops(), stopsBefore);
+    assert.equal(root.receipt(signed.operationId), undefined);
+    assert.ok(
+      elapsedMs <= legacyRestartReplyMs - recoveryReplyMarginMs,
+      `refused after ${elapsedMs} ms`,
+    );
+  });
+
+test("a workflow restart queued behind a plain restart replies inside the workflow's budget", async (context) => {
+  const root = await unservedRoot(context);
+  const plain = approval("restart", root.bootId(), crypto.randomUUID());
+  const reviewed = approval("restart-reviewed", root.bootId(), crypto.randomUUID());
+  // The warm in flight ends as late as still lets the plain restart's guard pass, so it stops and
+  // starts the container while the reviewed one waits behind it.
+  root.firstBootAnswersFrom(
+    plain.expiresAt - poolLifecycle.readinessRetryMs - policyHealthLeaseMs - 3 * stepMs,
+  );
+  const { value, elapsedMs } = await timed(context, () => {
+    void root.lifecycle.warm().catch(() => {});
+    const first = root.recovery.run(plain);
+    const queued = root.recovery.run(reviewed).then(
+      () => "restarted",
+      (error: unknown) => error,
+    );
+    return Promise.all([first, queued]);
+  });
+  const [ran, queued] = value;
+  assert.equal(ran.status, "ready");
+  assert.ok(queued instanceof RecoveryRefused, `the queued run ended ${String(queued)}`);
+  assert.equal(queued.status, 401);
+  assert.equal(root.receipt(reviewed.operationId), undefined);
+  assert.ok(
+    elapsedMs <= legacyRestartReplyMs - recoveryReplyMarginMs,
+    `replied after ${elapsedMs} ms`,
+  );
+});
+
+test("a plain restart whose approval expires behind a warm in flight is refused, and so is the restart queued behind it", async (context) => {
+  const root = await unservedRoot(context);
+  const stopsBefore = root.stops();
+  const plain = approval("restart", root.bootId(), crypto.randomUUID());
+  const reviewed = approval("restart-reviewed", root.bootId(), crypto.randomUUID());
+  // The warm in flight outlasts both approvals: a guard checked before it would stop late.
+  root.firstBootAnswersFrom(plain.expiresAt + 30_000);
+  const { value, elapsedMs } = await timed(context, () => {
+    void root.lifecycle.warm().catch(() => {});
+    const ended = (approval: RecoveryApproval) =>
+      root.recovery.run(approval).then(
+        () => "restarted",
+        (error: unknown) => error,
+      );
+    return Promise.all([ended(plain), ended(reviewed)]);
+  });
+  for (const ended of value) {
+    assert.ok(ended instanceof RecoveryRefused, `a run ended ${String(ended)}`);
+    assert.equal(ended.status, 401);
+  }
+  assert.equal(root.stops(), stopsBefore);
+  assert.equal(root.receipt(plain.operationId), undefined);
+  assert.equal(root.receipt(reviewed.operationId), undefined);
+  assert.ok(
+    elapsedMs <= legacyRestartReplyMs - recoveryReplyMarginMs,
+    `refused after ${elapsedMs} ms`,
+  );
+});

@@ -59,7 +59,9 @@ test("the old reviewed-recovery reader ignores unfamiliar slot and automatic-att
       status: async () => {
         throw new Error("stopped");
       },
-      restart: async () => {
+      // As the lifecycle does: the guard runs directly before the stop.
+      restart: async (beforeStop?: () => Promise<void>) => {
+        await beforeStop?.();
         restarts++;
         return { boot_id: "replacement-boot", started_at: "new-start" };
       },
