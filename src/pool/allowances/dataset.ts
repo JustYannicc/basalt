@@ -41,9 +41,9 @@ export function datasetAllowances(input: unknown, now: number): PlanAllowance[] 
       return [];
     const multiple = row.multiple;
     const checked = date(row.checked);
-    // A row the source still states is kept however old its check. Its expiry only makes it read
-    // as expired: the plan keeps its last decided value (capacity/weights.ts) until the source
-    // withdraws the row or another source decides. Dropping it would read as withdrawn.
+    // A row the source still states is not dropped for the age of its check, which would read as
+    // withdrawn. Its expiry makes it read as expired, and the registry keeps it as the plan's last
+    // value when the source already held it (capacity/weights.ts).
     if (!Number.isFinite(checked) || checked > now) return [];
     // A row the dataset itself marks stale is still stated, but no longer vouched for: it is kept,
     // expired as of the dataset's own date, so a live row from any source decides over it.

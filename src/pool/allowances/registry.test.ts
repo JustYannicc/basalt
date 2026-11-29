@@ -554,3 +554,134 @@ test("a pool with no stored rows keeps an aged row its seed already held", async
   await seeded.refresh();
   assert.equal((await promax(seeded, clock)).multiplier, 37);
 });
+
+const stateKey = "pool-plan-allowances-v1";
+/** The shipped seed's dataset row for promax, as a fresh pool carries it. */
+const seededPromax = (revision?: string) => ({
+  entries: [
+    {
+      ...allowanceEntry({
+        vendor: "openai",
+        plan: "promax",
+        windowSeconds: 604_800,
+        full: 37,
+        unit: { id: "chatgpt-plus-equivalent", label: "Plus-eq" },
+        kind: "dataset",
+        verification: "reported",
+        sources: ["https://planyield.dev/data/calculator.json"],
+        sourceId: "dataset",
+        checkedAt: Date.parse("2026-11-12T00:00:00Z"),
+        fetchedAt: now,
+      }),
+      ...(revision ? { revision } : {}),
+    },
+  ],
+});
+/** A dataset answer per call: "good" states row(37), "bad" is a page that is not the dataset, "refused" a 503. */
+const answers =
+  (next: () => "good" | "bad" | "refused" | "withdrawn"): typeof fetch =>
+  async (input) => {
+    if (!String(input).includes("planyield")) return new Response(null, { status: 503 });
+    const answer = next();
+    if (answer === "refused") return new Response(null, { status: 503 });
+    if (answer === "bad") return new Response("<html>challenge</html>", { status: 200 });
+    return Response.json({
+      as_of: "2026-11-13",
+      license: "CC BY 4.0",
+      options: answer === "withdrawn" ? [] : [row(37)],
+    });
+  };
+
+test("a fresh pool keeps an aged value its seed held, whatever its first answer was", async () => {
+  for (const first of ["bad", "refused"] as const) {
+    let clock = now + 20 * day,
+      answer: "good" | "bad" | "refused" = first;
+    const registry = new PlanAllowances(new Memory(), {
+      now: () => clock,
+      seed: seededPromax(),
+      fetch: answers(() => answer),
+    });
+    await registry.refresh();
+    clock += day;
+    answer = "good";
+    await registry.refresh();
+    const value = await promax(registry, clock);
+    assert.equal(value.known, true, `first answer ${first}`);
+    assert.equal(value.multiplier, 37, `first answer ${first}`);
+  }
+});
+
+test("a value stated again after one bad answer keeps the revision it had", async () => {
+  let clock = now,
+    answer: "good" | "bad" = "good";
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: seededPromax("seed-promax-weekly"),
+    fetch: answers(() => answer),
+  });
+  await registry.refresh();
+  assert.equal((await promax(registry, clock)).revision, "seed-promax-weekly");
+  clock += day;
+  answer = "bad";
+  await registry.refresh();
+  clock += day;
+  answer = "good";
+  await registry.refresh();
+  assert.equal((await promax(registry, clock)).revision, "seed-promax-weekly");
+});
+
+test("the held value lasts through a refused fetch, and only until a good answer states otherwise", async () => {
+  // Good, bad, refused, then good again past its age: still the value it held.
+  let clock = now;
+  const kept: ("good" | "bad" | "refused")[] = ["good", "bad", "refused", "good"];
+  const through = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: answers(() => kept.shift()!),
+  });
+  for (const at of [0, 20, 21, 22]) {
+    clock = now + at * day;
+    await through.refresh();
+  }
+  assert.equal((await promax(through, clock)).multiplier, 37, "kept through a refused fetch");
+  // A good answer that withdraws the row replaces what is held: re-added with its old date, it is not kept.
+  const steps: ("good" | "withdrawn")[] = ["good", "withdrawn", "good"];
+  const withdrawn = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: answers(() => steps.shift()!),
+  });
+  for (const at of [0, 20, 21]) {
+    clock = now + at * day;
+    await withdrawn.refresh();
+  }
+  assert.equal((await promax(withdrawn, clock)).known, false, "re-added after a withdrawal");
+});
+
+test("state stored before rows were remembered keeps live rows as held, and never revoked ones", async () => {
+  for (const stored of ["live", "revoked"] as const) {
+    let clock = now;
+    const memory = new Memory();
+    // Live: stored after one good answer. Revoked: after a good answer, then one that does not parse.
+    const steps: ("good" | "bad")[] = ["good", "bad", "good"];
+    const registry = new PlanAllowances(memory, {
+      now: () => clock,
+      seed: { entries: [] },
+      fetch: answers(() => steps.shift()!),
+    });
+    await registry.refresh();
+    if (stored === "revoked") {
+      clock = now + day;
+      await registry.refresh();
+    }
+    // As the code before this one stored it: no held list.
+    const state = (await memory.get<{ sources: Record<string, { held?: unknown }> }>(stateKey))!;
+    for (const source of Object.values(state.sources)) delete source.held;
+    await memory.put(stateKey, state);
+    for (const at of stored === "live" ? [20, 21] : [20]) {
+      clock = now + at * day;
+      await registry.refresh();
+    }
+    assert.equal((await promax(registry, clock)).known, stored === "live", `stored ${stored}`);
+  }
+});

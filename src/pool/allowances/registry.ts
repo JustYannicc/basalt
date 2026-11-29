@@ -46,8 +46,9 @@ interface SourceState {
   state: "checked" | "changed" | "unavailable";
   entries: readonly PlanAllowance[];
   /**
-   * The rows this source last stated, kept through a refused fetch or a change. Read only to tell
-   * whether an aged row is a value the source already held, so one bad answer does not end it.
+   * The rows this source last stated, kept through a refused fetch or an answer that does not
+   * parse. Read only to tell whether a row that arrives already expired is a value the source
+   * already held, so one bad answer does not end it. A good answer replaces it.
    */
   held?: readonly PlanAllowance[];
 }
@@ -171,6 +172,9 @@ export class PlanAllowances {
         const previous = state.sources[id];
         if (previous && previous.nextAttemptAt > now && previous.nextAttemptAt <= now + dayMs)
           return;
+        // Without stored state the source's seed rows stand in for what it last stated.
+        const old = previous?.entries ?? this.seed.entries.filter((entry) => entry.sourceId === id);
+        const lastHeld = previous?.held ?? old.filter((entry) => entry.verification !== "unknown");
         let bodies: string[];
         try {
           bodies = await Promise.all(urls.map((url) => publicSource(this.fetcher, url)));
@@ -181,15 +185,11 @@ export class PlanAllowances {
             hash: previous?.hash ?? null,
             state: "unavailable",
             entries: previous?.entries ?? [],
-            ...(previous?.held ? { held: previous.held } : {}),
+            held: lastHeld,
           };
           return;
         }
         const hash = await digest(JSON.stringify(bodies));
-        const old = previous?.entries ?? this.seed.entries.filter((entry) => entry.sourceId === id);
-        const lastHeld =
-          previous?.held ??
-          (previous?.entries ?? []).filter((entry) => entry.verification !== "unknown");
         const revoked = (entry: PlanAllowance): PlanAllowance => ({
           ...entry,
           full: null,
@@ -209,6 +209,7 @@ export class PlanAllowances {
                 decidedBy(entry) ??
                 [
                   ...old,
+                  ...lastHeld,
                   ...this.seed.entries.filter(
                     (value) => !old.some((known) => allowanceKey(known) === allowanceKey(value)),
                   ),
@@ -286,9 +287,9 @@ export class PlanAllowances {
     return { entries: markContradictions(entries, this.now()) };
   }
   /**
-   * Reports plans whose last usable row expires within the lead, at most once per UTC day, so a
-   * source that stopped re-checking is fixed before its value goes stale. The day counts only
-   * once the report was delivered. A refused report waits for Sentry's own retry time, or the
+   * Reports plans whose last usable row expires within the lead, or expired less than a day ago,
+   * at most once per UTC day, so a source that stopped re-checking is fixed before its value
+   * goes stale. The day counts only once the report was delivered. A refused report waits for Sentry's own retry time, or the
    * registry's retry cadence, so neither the send nor this read repeats on every upkeep pass.
    */
   async reportExpiring(
@@ -306,8 +307,8 @@ export class PlanAllowances {
       const known = latest.get(allowanceKey(entry));
       if (!known || entry.expiresAt > known.expiresAt!) latest.set(allowanceKey(entry), entry);
     }
-    // Named while it nears its expiry, and once more on the day after it, then no longer: a kept,
-    // expired value is not named every day for ever.
+    // Named while it nears its expiry and for a day after it, then no longer: a kept, expired
+    // value is not named every day for ever.
     const rows = [...latest.values()]
       .filter((entry) => entry.expiresAt! - now <= lead && now - entry.expiresAt! < dayMs)
       .map(({ vendor, plan, windowSeconds, expiresAt }) => ({
