@@ -282,6 +282,86 @@ test("the shape ramps in steps, rotates its mix by weight and carries each kind'
   else assert.throws(() => parseLoadShape(unstreamed), /non-streamed/u);
 });
 
+test("the shape refuses a key it does not know at every level, and a null, before anything runs", () => {
+  // A misspelt key would run as if it were absent: here, 165 workers back to back, not thinking.
+  assert.throws(
+    () => parseLoadShape('{"concurrency":165,"thinkSecond":5}'),
+    /POOL_LOAD_SHAPE "thinkSecond" is not a field of the shape/u,
+  );
+  // A key from a newer sheet than this runner knows.
+  assert.throws(
+    () => parseLoadShape('{"concurrency":5,"rampDownSeconds":60}'),
+    /POOL_LOAD_SHAPE "rampDownSeconds" is not a field of the shape/u,
+  );
+  assert.throws(
+    () => parseLoadShape('{"ramp":{"from":1,"step":1,"intervalSeconds":60,"until":5}}'),
+    /POOL_LOAD_SHAPE ramp\."until" is not a field of the shape/u,
+  );
+  assert.throws(
+    () => parseLoadShape('{"mix":[{"shape":"chat","weight":1,"prompts":"long"}]}'),
+    /POOL_LOAD_SHAPE mix\[0\]\."prompts" is not a field of the shape/u,
+  );
+  // A null is a value of the wrong type, never the default.
+  for (const [json, field] of [
+    ['{"concurrency":null}', "concurrency"],
+    ['{"thinkSeconds":null}', "thinkSeconds"],
+    ['{"durationMinutes":null}', "durationMinutes"],
+    ['{"maxAttempts":null}', "maxAttempts"],
+    ['{"attemptTimeoutSeconds":null}', "attemptTimeoutSeconds"],
+    ['{"mix":null}', "mix"],
+    ['{"mix":[{"shape":"chat","weight":1,"prompt":null}]}', "mix\\[0\\]\\.prompt"],
+    ['{"mix":[{"shape":"chat","weight":1,"stream":null}]}', "mix\\[0\\]\\.stream"],
+    ['{"mix":[{"shape":"chat","weight":1,"model":null}]}', "mix\\[0\\]\\.model"],
+    ['{"mix":[{"shape":"chat","weight":1,"name":null}]}', "mix\\[0\\]\\.name"],
+    ['{"mix":[{"shape":"chat","weight":1,"ttfbProfileMs":null}]}', "mix\\[0\\]\\.ttfbProfileMs"],
+  ])
+    assert.throws(
+      () => parseLoadShape(json),
+      new RegExp(`POOL_LOAD_SHAPE ${field} must be`, "u"),
+      json,
+    );
+  // Wrong types and values out of range.
+  for (const json of [
+    '{"concurrency":"165"}',
+    '{"concurrency":0}',
+    '{"thinkSeconds":5.5}',
+    '{"thinkSeconds":601}',
+    '{"ramp":[]}',
+    '{"ramp":{"from":1,"step":1,"intervalSeconds":"60"}}',
+    '{"mix":{}}',
+    '{"mix":[{"shape":"chat","weight":"1"}]}',
+    '{"mix":[{"shape":"chat","weight":1,"stream":"yes"}]}',
+  ])
+    assert.throws(() => parseLoadShape(json), /POOL_LOAD_SHAPE .+ must be/u, json);
+  // Every key the shape knows still parses, together.
+  const shape = parseLoadShape(
+    JSON.stringify({
+      concurrency: 6,
+      thinkSeconds: 5,
+      durationMinutes: 2,
+      calls: 10,
+      ramp: { from: 2, step: 2, intervalSeconds: 30 },
+      maxAttempts: 2,
+      attemptTimeoutSeconds: 60,
+      mix: [
+        {
+          shape: "chat",
+          prompt: "long",
+          stream: true,
+          model: "emulated-chat",
+          name: "chat-long",
+          weight: 3,
+          ttfbProfileMs: 300,
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(
+    [shape.concurrency, shape.thinkMs, shape.calls, shape.ramp?.intervalMs, shape.mix[0]?.weight],
+    [6, 5_000, 10, 30_000, 3],
+  );
+});
+
 test("an answer the pass rule reads as an error fails its call, stops the run and still leaves every artifact", async () => {
   // The shapes read a frame that is not a JSON object, such as `data: null`, as an error event.
   const frames = streams["/v1/chat/completions"]!("OK");
