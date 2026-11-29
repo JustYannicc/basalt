@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -187,6 +187,45 @@ test("a Worker the plan built no bundle for says what its row names, or that the
       "Api: the plan built no bundle for it, so which changed files reach it is not known",
     ),
   );
+});
+
+test("a Worker that bundles a patched dependency names the changed patch and the modules it reaches", async (context) => {
+  // The credentials Worker built from an entry that imports one deploy library module.
+  const credentials = {
+    main: fileURLToPath(new URL("./test/plan-worker-dependency.ts", import.meta.url)),
+  };
+  const settled = await makePlan(context, {
+    rows: { ...productionRows(), ...calledRows() },
+    declared: { credentials },
+    settle: ["Api", "Catalog", "ArtifactsCredentials"],
+  });
+  const planned = await makePlan(context, {
+    rows: withHash(settled.rows, "ArtifactsCredentials", { bundle: "f".repeat(64) }),
+    declared: { credentials },
+  });
+  assert.equal(planned.plan.resources.ArtifactsCredentials?.action, "update");
+  const { version } = JSON.parse(
+    readFileSync(join(realpathSync(join(root, "node_modules/alchemy")), "package.json"), "utf8"),
+  ) as { version: string };
+  // A carry that patches the library changes this file of the prepared tree.
+  const patch = `.upstream/patches/alchemy@${version}.patch`;
+  const lines = await reasons(planned, changes(patch, "README.md"));
+  assert.ok(
+    lines.includes(
+      `ArtifactsCredentials: a changed dependency patch reaches this Worker: ${patch} (alchemy: Util/data)`,
+    ),
+    lines.join("\n"),
+  );
+  // Names only: no store path, version hash or absolute path reaches the line.
+  assert.ok(!lines.some((line) => /node_modules|\.bun|\+[0-9a-f]{8,}|^\//u.test(line)));
+  // A patch of a package the Worker does not bundle, or of another version, does not reach it.
+  for (const other of [".upstream/patches/kysely@0.28.0.patch", ".upstream/patches/alchemy@0.0.0.patch"]) {
+    const unrelated = await reasons(planned, changes(other));
+    assert.ok(
+      unrelated.includes("ArtifactsCredentials: no changed file reaches this Worker"),
+      unrelated.join("\n"),
+    );
+  }
 });
 
 test("a Worker the provider alone changes names the bundle hash that differs, both shortened", async (context) => {
