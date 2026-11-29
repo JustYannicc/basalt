@@ -57,18 +57,14 @@ export const workerVersionOf = (value: unknown): WorkerVersion | undefined => {
 };
 
 /**
- * Whether `caller` is a version this object hands over to. An unknown version on either side is
- * always one: two absent ids are never the same version. A known older one never is: while a
- * release rolls out, the old entrypoint and the new one both answer, and only moving forward keeps
- * the controller from draining back and forth between them. Upload time orders versions, then the
- * id, so the order is total and two versions never each look newer than the other.
+ * Whether `caller` is an upload other than this object's own. An unknown version on either side
+ * always is: two absent ids are never the same upload. Versions have no order here: a rollback
+ * deploys an older one, and it must drain like any other. What keeps two versions answering at
+ * once from draining the controller back and forth is the adoption read itself: only an
+ * entrypoint on the version the release signed passes it (`handleDeploymentReadiness`).
  */
-export function laterVersion(caller: WorkerVersion | undefined, own: WorkerVersion | undefined) {
-  if (!caller || !own) return true;
-  if (caller.id === own.id) return false;
-  const [at, ownAt] = [Date.parse(caller.timestamp), Date.parse(own.timestamp)];
-  return at > ownAt || (at === ownAt && caller.id > own.id);
-}
+export const otherUpload = (caller: WorkerVersion | undefined, own: WorkerVersion | undefined) =>
+  !caller || !own || caller.id !== own.id;
 
 interface HandoverTarget {
   code: ControllerCode;
@@ -172,9 +168,11 @@ interface Dependencies {
 
 /**
  * Hands the controller over to newly deployed code without cutting a model stream. The new
- * entrypoint's signed adoption read names its code and its version; when the code differs from
- * this object's own, or the version is later (`laterVersion`), the object stops admitting new model
- * calls, waits for those in flight within the bound, records the handover, and resets itself.
+ * entrypoint's signed adoption read names its code and its version; when either differs from this
+ * object's own (`otherUpload`), the object stops admitting new model calls, waits for those in
+ * flight within the bound, records the handover, and resets itself. A recent record of the same
+ * handover from this object's own code and upload means it already handed over: it waits for the
+ * platform to serve the new upload instead of draining again.
  * Without this the platform resets it unannounced minutes later and cuts whatever is in flight. The
  * version catches every upload the code can't show, such as a changed binding.
  */
@@ -204,7 +202,7 @@ export class CodeHandover {
   offer(caller: ControllerCode, version?: WorkerVersion) {
     const to = { code: caller, version };
     if (
-      (sameControllerCode(caller, this.deps.own) && !laterVersion(version, this.deps.version)) ||
+      (sameControllerCode(caller, this.deps.own) && !otherUpload(version, this.deps.version)) ||
       (this.waitingFor !== undefined && sameHandoverTarget(to, this.waitingFor)) ||
       this.starting ||
       this.draining

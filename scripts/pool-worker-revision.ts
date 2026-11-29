@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -29,14 +30,22 @@ const bundler = "alchemy";
  */
 const releaseModule = ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
 
+// Every relative import, whatever its clause: a static `from`, a side-effect import, a literal
+// dynamic import, or a type import.
 const specifiers =
-  /(?:import|export)\s[^"'`;]*?from\s*["'](\.{1,2}\/[^"']+)["']|import\s*\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)|import\s*["'](\.{1,2}\/[^"']+)["']/g;
+  /\bfrom\s*["'](\.{1,2}\/[^"']+)["']|\bimport\s*\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)|^\s*import\s*["'](\.{1,2}\/[^"']+)["']/gm;
 const packageSpecifiers =
   /\bfrom\s*["']([@a-z][\w.@/:-]*)["']|\bimport\s*\(\s*["']([@a-z][\w.@/:-]*)["']\s*\)|^\s*import\s*["']([@a-z][\w.@/:-]*)["']/gm;
+/**
+ * Imports the walk can't follow: a dynamic import of anything but a plain string, a subpath import
+ * (`#...`), and `require`. Each counts as unseen, so the revision never passes over one.
+ */
+const unfollowable =
+  /\bimport\s*\(\s*(?!["'][^"'`$]*["']\s*\))|\b(?:from|import)\s*\(?\s*["']#|\brequire\s*\(/g;
 // Provided by the runtime, which the compatibility date and flags pin.
 const platformModule = /^(?:node|cloudflare):/;
-// Export conditions the Worker's bundle resolves, most specific first.
-const conditions = ["workerd", "worker", "import", "module", "default"];
+// Sources the walk reads for imports: TypeScript and JavaScript alike.
+const walked = /\.(?:[cm]?[jt]sx?)$/;
 
 function resolveLocal(from: string, specifier: string): string | null {
   const base = resolve(dirname(from), specifier);
@@ -54,23 +63,27 @@ function packageName(specifier: string) {
   };
 }
 
-function exportTarget(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  for (const condition of conditions)
-    if (condition in value) {
-      const target = exportTarget((value as Record<string, unknown>)[condition]);
-      if (target) return target;
-    }
-  return undefined;
+/**
+ * Every file an export entry can name, declarations aside. Which condition the bundler takes
+ * depends on its settings and the keys' order, so all of them are inputs: a change to any of
+ * them moves the revision.
+ */
+function exportTargets(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(exportTargets);
+  if (typeof value !== "object" || value === null) return [];
+  return Object.entries(value).flatMap(([condition, target]) =>
+    condition === "types" ? [] : exportTargets(target),
+  );
 }
 
 type Resolved =
   | { kind: "registry"; name: string; lockfile: string }
-  | { kind: "source"; file: string };
+  | { kind: "source"; files: string[] };
 
 /** The nearest bun.lock at or above `directory` inside the tree, as a repository path. */
 function nearestLockfile(root: string, directory: string): string | undefined {
+  if (relative(root, directory).startsWith("..")) return undefined;
   for (let current = directory; ; current = dirname(current)) {
     if (existsSync(join(current, "bun.lock"))) return relative(root, join(current, "bun.lock"));
     if (current === root || dirname(current) === current) return undefined;
@@ -79,30 +92,28 @@ function nearestLockfile(root: string, directory: string): string | undefined {
 
 /**
  * Where a package import lands: an installed package by name and the lockfile that installed it,
- * or a workspace package's source file.
+ * or a workspace package's source files.
  */
 function resolvePackage(root: string, from: string, specifier: string): Resolved | undefined {
   const { name, subpath } = packageName(specifier);
   let directory = dirname(from);
   let found: string | undefined;
-  let installedIn: string | undefined;
+  let modules: string | undefined;
   for (;;) {
     const candidate = join(directory, "node_modules", name);
     if (existsSync(candidate)) {
       found = realpathSync(candidate);
-      installedIn = directory;
+      modules = realpathSync(join(directory, "node_modules"));
       break;
     }
     if (directory === root || dirname(directory) === directory) break;
     directory = dirname(directory);
   }
-  if (!found || !installedIn) return undefined;
-  // The prepared upstream's store, which its own lockfile describes.
-  if (found.includes(`${sep}node_modules${sep}.bun${sep}`))
-    return { kind: "registry", name, lockfile: poolWorkerLockfile };
-  // A package a nested install put in place, such as the telemetry module's own.
+  if (!found || !modules) return undefined;
+  // An installed package: the lockfile nearest the node_modules that holds it installed it, as
+  // the root's link to the cloud workspace's or the telemetry module's own.
   if (found.includes(`${sep}node_modules${sep}`)) {
-    const lockfile = nearestLockfile(root, installedIn);
+    const lockfile = nearestLockfile(root, dirname(modules));
     return lockfile ? { kind: "registry", name, lockfile } : undefined;
   }
   // A workspace package: its sources are followed as the Worker's own are.
@@ -121,16 +132,19 @@ function resolvePackage(root: string, from: string, specifier: string): Resolved
   const entry =
     map === undefined
       ? subpath === "."
-        ? (manifest.module ?? manifest.main ?? "./index.ts")
+        ? [manifest.module, manifest.main].filter((value) => value !== undefined)
         : subpath
       : subpaths
         ? (map as Record<string, unknown>)[subpath]
         : subpath === "."
           ? map
           : undefined;
-  const target = exportTarget(entry);
-  const file = target ? resolveLocal(join(found, "package.json"), target) : null;
-  return file ? { kind: "source", file } : undefined;
+  const targets = exportTargets(Array.isArray(entry) && entry.length === 0 ? "./index.ts" : entry);
+  const files = targets
+    .map((target) => resolveLocal(join(found, "package.json"), target))
+    .filter((file): file is string => file !== null);
+  // Only a target that exists can be bundled; none existing is a gap.
+  return files.length ? { kind: "source", files } : undefined;
 }
 
 export interface PoolWorkerInputs {
@@ -165,8 +179,10 @@ export function poolWorkerInputs(root: string): PoolWorkerInputs {
     seen.add(file);
     // Its path would name this machine's layout, which another machine doesn't share.
     if (path(file).startsWith("../")) unseen.add(`${path(file)} (outside the tree)`);
-    if (!/\.tsx?$/.test(file)) continue;
+    if (!walked.test(file)) continue;
     const source = readFileSync(file, "utf8");
+    for (const match of source.matchAll(unfollowable))
+      unseen.add(`${path(file)}: ${match[0].trim()}... (an import the walk can't follow)`);
     for (const match of source.matchAll(specifiers)) {
       const specifier = match[1] ?? match[2] ?? match[3]!;
       // The revision's own module holds only what this computes, written after it.
@@ -181,7 +197,7 @@ export function poolWorkerInputs(root: string): PoolWorkerInputs {
       const found = resolvePackage(real, file, specifier);
       if (!found) unseen.add(`${path(file)}: ${specifier}`);
       else if (found.kind === "registry") packages.add(`${found.lockfile}#${found.name}`);
-      else pending.push(found.file);
+      else pending.push(...found.files);
     }
   }
   return {
@@ -206,7 +222,10 @@ type LockEntry = [
 
 // bun.lock is JSON with trailing commas.
 const parseLock = (text: string) =>
-  JSON.parse(text.replace(/,(\s*[}\]])/g, "$1")) as { packages?: Record<string, LockEntry> };
+  JSON.parse(text.replace(/,(\s*[}\]])/g, "$1")) as {
+    packages?: Record<string, LockEntry>;
+    patchedDependencies?: Record<string, string>;
+  };
 
 /** A nested lockfile key's package names: `a/@s/b/c` is a, @s/b and c. */
 function keyNames(key: string) {
@@ -257,7 +276,9 @@ function lockClosure(
     unseen.add(lockfile);
     return [];
   }
-  const packages = parseLock(readFileSync(path, "utf8")).packages ?? {};
+  const lock = parseLock(readFileSync(path, "utf8"));
+  const packages = lock.packages ?? {};
+  const patches = lock.patchedDependencies ?? {};
   const seen = new Set<string>();
   const entries: string[] = [];
   const visit = (key: string, optional: boolean) => {
@@ -271,6 +292,16 @@ function lockClosure(
     // A workspace entry names no content of its own: the walk follows workspace sources instead.
     if (entry[0].includes("@workspace:")) unseen.add(`${lockfile}: ${key} (workspace)`);
     entries.push(`${lockfile}\0${key}\0${JSON.stringify(entry)}`);
+    // A patch changes what the bundle holds without moving the entry: its bytes are an input.
+    const patch = patches[entry[0]];
+    if (patch !== undefined) {
+      const file = join(dirname(path), patch);
+      if (existsSync(file))
+        entries.push(
+          `${lockfile}\0${key}\0patch\0${createHash("sha256").update(readFileSync(file)).digest("hex")}`,
+        );
+      else unseen.add(`${lockfile}: ${entry[0]} patch ${patch}`);
+    }
     const meta = entry[2] ?? {};
     const names = (field: string) =>
       Object.keys((meta[field] as Record<string, string> | undefined) ?? {});
@@ -305,7 +336,13 @@ export function poolWorkerIdentity(root: string) {
   const hash = createHash("sha256");
   const compatibility = existsSync(join(root, poolWorkerCompatibilityModule));
   if (!compatibility) unseen.add(poolWorkerCompatibilityModule);
-  for (const path of [...inputs.files, ...(compatibility ? [poolWorkerCompatibilityModule] : [])])
+  // The bundler may read the root's TypeScript settings, so they count as inputs either way.
+  const settings = readdirSync(root).filter((name) => /^tsconfig(?:\.[\w-]+)?\.json$/u.test(name));
+  for (const path of [
+    ...inputs.files,
+    ...(compatibility ? [poolWorkerCompatibilityModule] : []),
+    ...settings.sort(),
+  ])
     hash
       .update(path)
       .update("\0")

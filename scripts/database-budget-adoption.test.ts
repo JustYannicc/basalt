@@ -99,6 +99,7 @@ test("readiness waits while the controller object still runs the previous releas
       version: upload,
     });
     const result = await runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: (options) =>
@@ -140,7 +141,8 @@ test("readiness waits while the controller object still runs the previous releas
       candidateMatches: false,
     });
     const saved = JSON.parse(await readFile(path, "utf8"));
-    assert.deepEqual(saved.ready, runtime);
+    // The receipt names the upload it was ready on, and the entrypoint that answered on it.
+    assert.deepEqual(saved.ready, { ...runtime, entryVersion: upload });
     assert.equal(saved.refusals.count, 2, "the saved receipt keeps the wait on record");
   });
 });
@@ -151,6 +153,7 @@ test("readiness refused until its deadline fails with the last refusal", async (
     let calls = 0,
       closed = 0;
     const run = runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: async () => ({
@@ -198,6 +201,7 @@ test("readiness outlasts the longest adoption followed by the controller's own h
       destroyAndMembershipMs -
       5_000;
     const result = await runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: async () => ({
@@ -224,6 +228,7 @@ test("a deadline during the identity check keeps its last answer on the receipt"
     const time = scheduler();
     let probes = 0;
     const run = runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: async () => ({
@@ -265,6 +270,7 @@ for (const status of [401, 404])
       let calls = 0;
       await assert.rejects(
         runDatabaseBudgetCommand(source(path), ["--ready"], {
+          version: async () => upload,
           now: time.now,
           deadline: time.deadline,
           open: async () => ({
@@ -293,6 +299,7 @@ test("a long wait for readiness leaves verification its whole overall bound", as
     );
     let overallDeadline: number | undefined;
     const result = await runDatabaseBudgetCommand(source(path, prior), [], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: async () => ({ ready: async () => runtime, close: async () => {} }),
@@ -329,6 +336,7 @@ test("verification's own readiness call waits through a refusal", async () => {
     );
     let calls = 0;
     const run = runDatabaseBudgetCommand(source(path, prior), [], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: async () => ({
@@ -377,6 +385,7 @@ test("a readiness bridge that fails is opened again inside the deadline, and rea
     let opens = 0,
       closed = 0;
     const result = await runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: (options) => {
@@ -421,6 +430,7 @@ test("readiness opens no second bridge for an answer, a refusal it does not wait
       const time = scheduler();
       let opens = 0;
       const run = runDatabaseBudgetCommand(source(path), ["--ready"], {
+        version: async () => upload,
         now: time.now,
         deadline: time.deadline,
         open: (options) => {
@@ -436,6 +446,7 @@ test("readiness opens no second bridge for an answer, a refusal it does not wait
     const time = scheduler();
     let opens = 0;
     const run = runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: (options) => {
@@ -460,6 +471,7 @@ test("a readiness bridge that keeps failing is opened again only inside the dead
     let opens = 0,
       closed = 0;
     const run = runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: (options) => {
@@ -495,6 +507,7 @@ test("a fresh readiness bridge that fails to open is tried again inside the dead
     const time = scheduler();
     let opens = 0;
     const result = await runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: (options) => {
@@ -530,6 +543,7 @@ test("a deadline that ends while the failed bridge closes opens no fresh one", a
     const time = scheduler();
     let opens = 0;
     const run = runDatabaseBudgetCommand(source(path), ["--ready"], {
+      version: async () => upload,
       now: time.now,
       deadline: time.deadline,
       open: (options) => {

@@ -99,23 +99,23 @@ const withPackages = {
   ...worker,
   "src/pool/route.ts": `export { name } from "../shared/name.ts";\nimport { Effect } from "effect";\nimport { tool } from "apps/tools";\nexport const route = () => import("./lazy.ts");\nexport { Effect, tool };\n`,
   "node_modules/effect": "",
-  "node_modules/.bun/effect@4.0.0/node_modules/effect/package.json": `{"name":"effect"}`,
-  "node_modules/.bun/dep@1.0.0/node_modules/dep/package.json": `{"name":"dep"}`,
-  "packages/apps/package.json": `{"name":"apps","exports":{"./tools":{"types":"./src/tools.d.ts","import":"./src/tools.ts"}}}`,
-  "packages/apps/src/tools.ts": `export { helper as tool } from "./helper.ts";\n`,
-  "packages/apps/src/helper.ts": "export const helper = 1;\n",
+  ".upstream/node_modules/.bun/effect@4.0.0/node_modules/effect/package.json": `{"name":"effect"}`,
+  ".upstream/node_modules/.bun/dep@1.0.0/node_modules/dep/package.json": `{"name":"dep"}`,
+  ".upstream/packages/apps/package.json": `{"name":"apps","exports":{"./tools":{"types":"./src/tools.d.ts","import":"./src/tools.ts"}}}`,
+  ".upstream/packages/apps/src/tools.ts": `export { helper as tool } from "./helper.ts";\n`,
+  ".upstream/packages/apps/src/helper.ts": "export const helper = 1;\n",
   ".upstream/bun.lock": `{\n  "packages": {\n    "alchemy": ["alchemy@2.0.0", "", {}, "sha512-a"],\n    "effect": ["effect@4.0.0", "", { "dependencies": { "dep": "^1" } }, "sha512-e"],\n    "dep": ["dep@1.0.0", "", {}, "sha512-d"],\n    "unrelated": ["unrelated@1.0.0", "", {}, "sha512-u"],\n  },\n}\n`,
 };
 
 function linkedCheckout(files: Record<string, string>) {
   const { "node_modules/effect": _effect, ...rest } = files;
   const root = checkout(rest);
-  // Registry packages resolve into the store; workspace packages into the tree, as bun links them.
-  symlinkSync(
-    join(root, "node_modules/.bun/effect@4.0.0/node_modules/effect"),
-    join(root, "node_modules/effect"),
-  );
-  symlinkSync(join(root, "packages/apps"), join(root, "node_modules/apps"));
+  // As preparation lays it out: the root's node_modules links to the prepared upstream's, where
+  // registry packages resolve into the store and workspace packages into the tree.
+  const modules = join(root, ".upstream/node_modules");
+  symlinkSync(join(modules, ".bun/effect@4.0.0/node_modules/effect"), join(modules, "effect"));
+  symlinkSync(join(root, ".upstream/packages/apps"), join(modules, "apps"));
+  symlinkSync(modules, join(root, "node_modules"));
   return root;
 }
 
@@ -125,7 +125,7 @@ test("a package the Worker imports moves the revision through its lockfile closu
     const first = poolWorkerIdentity(root);
     assert.deepEqual(first.unseen, []);
     // A workspace package's own sources are inputs, followed through its exports.
-    assert.ok(poolWorkerSources(root).includes("packages/apps/src/helper.ts"));
+    assert.ok(poolWorkerSources(root).includes(".upstream/packages/apps/src/helper.ts"));
     const lock = join(root, ".upstream/bun.lock");
     const original = readFileSync(lock, "utf8");
     // A package no import reaches changes nothing.
@@ -144,7 +144,10 @@ test("a package the Worker imports moves the revision through its lockfile closu
     }
     writeFileSync(lock, original);
     // And a workspace package's source does.
-    writeFileSync(join(root, "packages/apps/src/helper.ts"), "export const helper = 2;\n");
+    writeFileSync(
+      join(root, ".upstream/packages/apps/src/helper.ts"),
+      "export const helper = 2;\n",
+    );
     assert.notEqual(poolWorkerRevision(root), first.revision);
   } finally {
     rmSync(root, { recursive: true, force: true });

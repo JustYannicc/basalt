@@ -28,6 +28,8 @@ export const RuntimeReady = Schema.Struct({
 export type RuntimeReady = typeof RuntimeReady.Type;
 const RequestTarget = Schema.Struct({
   ...targetFields,
+  /** The version the release deployed, read after its apply. */
+  version: Schema.optional(Schema.String),
   phase: Schema.optional(Schema.Literals(["adoption", "runtime"])),
   at: Schema.Number,
   expiresAt: Schema.Number,
@@ -62,10 +64,14 @@ export async function handleDeploymentReadiness(
       value.expiresAt > value.at + 60_000
     )
       return new Response(null, { status: 401 });
+    // An entrypoint on other code, or on any upload but the release's own, is the previous version
+    // still answering: refused, as its next request reaches the release. Only then can a read start
+    // a handover, so two versions answering at once never drain the controller back and forth.
     if (
       value.candidate !== target.candidate ||
       value.workerInput !== target.workerInput ||
-      value.imageHash !== target.imageHash
+      value.imageHash !== target.imageHash ||
+      !sameVersion(value.version, entryVersion)
     )
       return new Response(null, { status: 409 });
     const phase = value.phase ?? "runtime";

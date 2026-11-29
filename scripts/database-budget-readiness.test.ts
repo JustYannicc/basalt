@@ -14,6 +14,7 @@ test("the release command uses only the signed private service and strips extra 
     worker: "fixture-worker",
     accountId: "d".repeat(32),
     key,
+    version: async () => upload,
     target,
     connect: async () => ({
       env: {
@@ -72,6 +73,7 @@ for (const operation of ["ready", "adoption"] as const)
       worker: "fixture-worker",
       accountId: "d".repeat(32),
       key,
+      version: async () => upload,
       target,
       connect: async () => ({
         env: {
@@ -113,6 +115,7 @@ for (const status of [401, 409])
       worker: "fixture-worker",
       accountId: "d".repeat(32),
       key,
+      version: async () => upload,
       target,
       connect: async () => ({
         env: {
@@ -190,4 +193,93 @@ test("a wait is said to be skipped only when the first read finds the controller
     ready,
   ])
     assert.deepEqual(await run([answer]), []);
+});
+
+/**
+ * A controller behind entrypoints of two uploads, as during a rollout: `entries` is the order
+ * the versions answer in. Adoption reads that reach it are recorded with the entrypoint's version;
+ * the first moves it to that version on its next read, as a handover's reset does.
+ */
+function rollout(entries: readonly string[], controller: { version: string }) {
+  const offers: string[] = [];
+  let answered = 0;
+  let pending: string | undefined;
+  const service = {
+    async fetch(request: Request) {
+      const entry = entries[Math.min(answered++, entries.length - 1)]!;
+      if (pending) {
+        controller.version = pending;
+        pending = undefined;
+      }
+      return handleDeploymentReadiness(
+        request,
+        target,
+        key,
+        async (phase) => {
+          if (phase === "adoption" && controller.version !== entry) {
+            offers.push(entry);
+            pending = entry;
+          }
+          return {
+            ...target,
+            instanceId: "e".repeat(64),
+            version: controller.version,
+            desiredRevisionMatch: true,
+            bootId: "fixture-boot",
+            readyAt: 1,
+          };
+        },
+        Date.now,
+        entry,
+      );
+    },
+  };
+  return { service, offers };
+}
+
+const wait = async (service: { fetch(request: Request): Promise<Response> }, version: string) => {
+  const { readyAfterAdoption } = await import("./database-budget-readiness.ts");
+  const connection = await openDeploymentReadiness({
+    worker: "fixture-worker",
+    accountId: "d".repeat(32),
+    key,
+    target,
+    version: async () => version,
+    connect: async () => ({ env: { POOL_OPERATIONS: service }, async dispose() {} }),
+  });
+  const skipped: unknown[] = [];
+  try {
+    const ready = await readyAfterAdoption(connection, target, {
+      signal: new AbortController().signal,
+      pause: async () => {},
+      refused: () => {},
+      skipped: (value) => skipped.push(value),
+    });
+    return { ready, skipped };
+  } finally {
+    await connection.close();
+  }
+};
+
+test("case 1: old and new entrypoints interleaved: one handover, to the release's upload, never back", async () => {
+  const previous = "00000000-0000-4000-8000-000000000000";
+  const controller = { version: previous };
+  // A minute of rollout: the previous upload keeps answering every other request.
+  const answers = Array.from({ length: 24 }, (_, index) => (index % 2 ? upload : previous));
+  const { service, offers } = rollout(answers, controller);
+  const { ready, skipped } = await wait(service, upload);
+  assert.equal(ready.version, upload);
+  assert.equal(controller.version, upload);
+  // Only the release's own entrypoint started a handover, and only once.
+  assert.deepEqual(offers, [upload]);
+  assert.deepEqual(skipped, []);
+});
+
+test("case 2: a release that uploads nothing is ready at once on the unchanged upload, and says the wait was skipped", async () => {
+  const controller = { version: upload };
+  const { service, offers } = rollout([upload], controller);
+  const { ready, skipped } = await wait(service, upload);
+  assert.equal(ready.version, upload);
+  assert.deepEqual(offers, []);
+  assert.equal(skipped.length, 1);
 });
