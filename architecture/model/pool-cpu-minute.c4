@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "/ready carries, once a minute has closed, cpu_last_minute: that minute's CPU in whole milliseconds for Home, the node, the resume layer and the supervisor from each process's own user and system time, the rest of the cell's cgroup as other_ms, the cgroup's user and system time, the host's steal over the CPUs it was summed over, the bytes and packets the cell's non-loopback interfaces received and sent, the window's wall time, and a window counter that only grows. It is one flat object of at most 16 non-negative integer keys or absent, never partial: a window any source could not be read for starts again. A process first seen inside a window counts from the next, so a restarted child's part of that minute stays in other_ms. The supervisor's 2-second loop closes the window and reads nothing it does not already read for its stall detector besides each child's /proc stat and /proc/net/dev. The Worker logs the object on each cell's per-minute line, so a cell's CPU by part can be set against the platform's CPU for the same minute."
+    }
+  }
+}
