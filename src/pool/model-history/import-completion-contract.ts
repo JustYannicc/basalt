@@ -146,6 +146,57 @@ export function completionDifferences(raw: unknown): CompletionDifference[] {
     return { field, comparison, expected: item.expected, observed: item.observed };
   });
 }
+const stopCauses = ["timeout", "database", "decode", "other"] as const;
+const stopTimeouts = [
+  "total_deadline",
+  "statement_timeout",
+  "lock_timeout",
+  "query_timeout",
+  "connect_timeout",
+  "cancelled",
+] as const;
+const stopPhases = ["request", "reconcile", "plan", "apply", "readback", "verify"] as const;
+/** Where a call ended and why, in fixed words: what an unanswerable call and a refusal say. */
+export interface CompletionStop {
+  cause?: (typeof stopCauses)[number];
+  timeout?: (typeof stopTimeouts)[number];
+  sqlStateClass?: string;
+  phase?: (typeof stopPhases)[number];
+  elapsedMs?: number;
+}
+/** Only the fields this vocabulary knows, each in its own shape; anything else is dropped. */
+export function completionStop(raw: unknown): CompletionStop {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const value = raw as Record<string, unknown>;
+  const cause = stopCauses.find((word) => word === value.cause);
+  const timeout = stopTimeouts.find((word) => word === value.timeout);
+  const phase = stopPhases.find((word) => word === value.phase);
+  const elapsed = value.elapsedMs;
+  return {
+    ...(cause ? { cause } : {}),
+    ...(timeout ? { timeout } : {}),
+    ...(typeof value.sqlStateClass === "string" && /^[0-9A-Z]{2}$/.test(value.sqlStateClass)
+      ? { sqlStateClass: value.sqlStateClass }
+      : {}),
+    ...(phase ? { phase } : {}),
+    ...(typeof elapsed === "number" &&
+    Number.isSafeInteger(elapsed) &&
+    elapsed >= 0 &&
+    elapsed <= 3_600_000
+      ? { elapsedMs: elapsed }
+      : {}),
+  };
+}
+export const completionStopText = (stop: CompletionStop) =>
+  [
+    stop.cause && `cause ${stop.cause}`,
+    stop.timeout && `timeout ${stop.timeout}`,
+    stop.sqlStateClass && `SQL state class ${stop.sqlStateClass}`,
+    stop.phase && `in ${stop.phase}`,
+    stop.elapsedMs !== undefined && `after ${stop.elapsedMs} ms`,
+  ]
+    .filter(Boolean)
+    .join(", ");
 export const completionDifferenceText = (differences: readonly CompletionDifference[]) =>
   differences
     .map(
