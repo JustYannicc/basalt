@@ -416,3 +416,84 @@ test("an outdated vendor statement keeps its last value, read as expired, instea
   await changed.refresh();
   assert.equal((await promax(changed, clock)).known, false);
 });
+
+/** A dataset that always answers with `options`, dated `as_of`. */
+const dataset =
+  (options: () => unknown[], asOf: () => string = () => "2026-11-13"): typeof fetch =>
+  async (input) =>
+    String(input).includes("planyield")
+      ? Response.json({ as_of: asOf(), license: "CC BY 4.0", options: options() })
+      : new Response(null, { status: 503 });
+
+test("a row the dataset itself marks stale is kept as its last value, read as expired", async () => {
+  let clock = now,
+    stale = false;
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: dataset(
+      () => [stale ? { ...row(37), status_class: "stale" } : row(37)],
+      () => new Date(clock).toISOString().slice(0, 10),
+    ),
+  });
+  await registry.refresh();
+  clock = now + 2 * day;
+  stale = true;
+  await registry.refresh();
+  const value = await promax(registry, clock);
+  assert.equal(value.known, true);
+  assert.equal(value.multiplier, 37);
+  // Within its own 14 days, yet no longer vouched for: expired as of the dataset's date.
+  assert.ok(value.allowance!.expiresAt! <= clock);
+});
+
+test("a row first seen already past its age, or changed without a new date, is not kept", async () => {
+  // First seen 20 days after its check: never live here.
+  let clock = now + 20 * day;
+  const fresh = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: dataset(() => [row(37)]),
+  });
+  await fresh.refresh();
+  assert.equal((await promax(fresh, clock)).known, false, "first seen aged");
+  // Live at 37, later restated as 43 under the same old date.
+  clock = now;
+  let multiple = 37;
+  const changed = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: dataset(() => [row(multiple)]),
+  });
+  await changed.refresh();
+  clock = now + 20 * day;
+  multiple = 43;
+  await changed.refresh();
+  assert.equal((await promax(changed, clock)).known, false, "changed without a new date");
+});
+
+test("a kept, expired plan is named once more after its expiry, not every day for ever", async () => {
+  let clock = now;
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: dataset(() => [row(37)]),
+  });
+  const named: string[] = [];
+  const report = async (rows: readonly { plan: string; windowSeconds: number }[]) => {
+    named.push(
+      ...rows
+        .filter((entry) => entry.plan === "promax" && entry.windowSeconds === 604_800)
+        .map(() => new Date(clock).toISOString().slice(0, 10)),
+    );
+    return { delivered: true };
+  };
+  // The row is checked 2026-11-12 and expires 2026-11-26.
+  for (const date of ["2026-11-18", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"]) {
+    clock = Date.parse(`${date}T12:00:00Z`);
+    await registry.refresh();
+    await registry.reportExpiring(report);
+  }
+  assert.deepEqual(named, ["2026-11-25", "2026-11-26"]);
+  assert.equal((await promax(registry, clock)).multiplier, 37, "still kept after the last name");
+});

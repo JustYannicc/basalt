@@ -53,7 +53,7 @@ export function vendorAllowances(
     const statement = payload.tweet.text;
     const published =
       typeof payload.tweet.created_at === "string" ? Date.parse(payload.tweet.created_at) : NaN;
-    // An old statement is still the statement: its date sets the rows' expiry, which ends them.
+    // An old statement is still the statement: its date only sets when its rows read as expired.
     if (
       !Number.isFinite(published) ||
       published > now ||

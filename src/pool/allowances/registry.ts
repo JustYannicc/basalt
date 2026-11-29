@@ -217,14 +217,21 @@ export class PlanAllowances {
                 )}`,
             })),
           );
-          const keys = new Set(entries.map(allowanceKey));
+          // A row that arrives already expired is kept only as the value this source already held:
+          // seen for the first time, renamed or changed, it was never live here and decides nothing.
+          const held = (entry: PlanAllowance) =>
+            old.some((known) => known.verification !== "unknown" && sameValue(known, entry));
+          const stated = entries.filter(
+            (entry) => entry.expiresAt === null || entry.expiresAt > now || held(entry),
+          );
+          const keys = new Set(stated.map(allowanceKey));
           const removed = old.filter((entry) => !keys.has(allowanceKey(entry))).map(revoked);
           state.sources[id] = {
             at: now,
             nextAttemptAt: now + dayMs,
             hash,
             state: previous?.hash && previous.hash !== hash ? "changed" : "checked",
-            entries: [...entries, ...removed],
+            entries: [...stated, ...removed],
           };
         } catch {
           state.sources[id] = {
@@ -286,8 +293,10 @@ export class PlanAllowances {
       const known = latest.get(allowanceKey(entry));
       if (!known || entry.expiresAt > known.expiresAt!) latest.set(allowanceKey(entry), entry);
     }
+    // Named while it nears its expiry, and once more on the day after it, then no longer: a kept,
+    // expired value is not named every day for ever.
     const rows = [...latest.values()]
-      .filter((entry) => entry.expiresAt! - now <= lead)
+      .filter((entry) => entry.expiresAt! - now <= lead && now - entry.expiresAt! < dayMs)
       .map(({ vendor, plan, windowSeconds, expiresAt }) => ({
         vendor,
         plan,
