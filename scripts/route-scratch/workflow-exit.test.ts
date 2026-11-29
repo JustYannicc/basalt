@@ -12,7 +12,7 @@ import { Redacted } from "effect";
 import { maxLifetimeSeconds } from "./boat.ts";
 import { worstCaseMs } from "./checks.ts";
 import { exitSchedule } from "./exit-checks.ts";
-import { settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
+import { accountReadsMs, settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
 import { exitRunLimits } from "./settings.ts";
 import { simulatedStage } from "./test/simulated-stage.ts";
 
@@ -96,7 +96,8 @@ test("every limit is exitRunLimits: the run step holds its worst case, and Boat'
   assert.equal(maxLifetimeSeconds, exitRunLimits.lifetime * 60);
 
   // The run step: stage 2's deploy cut at its limit, every check at its deadline, the settle, the
-  // exit's removal. The worst case is the sum, never a timer of the run's own.
+  // exit's removal, and the reads no deadline holds. The worst case is the sum, never a timer of
+  // the run's own.
   const stage = simulatedStage();
   const setup = setupSchedule({
     machine: stage.machine,
@@ -110,14 +111,16 @@ test("every limit is exitRunLimits: the run step holds its worst case, and Boat'
     exitRunLimits.deploy * 60_000 +
     worstCaseMs([...setup, ...exitSchedule(stage.deps, [])]) +
     settleMs +
-    teardownMs;
+    teardownMs +
+    accountReadsMs;
   assert.ok(worst < exitRunLimits.runStep * 60_000, `${worst / 60_000} minutes`);
 
-  // The machine is created inside the run step; Boat stops it at the cap whatever the job does, so
-  // the run, the destroy and the final sweep all end before it.
-  assert.ok(
-    exitRunLimits.runStep + exitRunLimits.destroy + exitRunLimits.sweep < exitRunLimits.lifetime,
-  );
+  // The machine is created inside the run step and has to run only until that step ends; Boat
+  // stops it at the cap whatever the job does. The destroy and the sweep delete it running or
+  // stopped, so they may run past the cap.
+  assert.ok(exitRunLimits.runStep < exitRunLimits.lifetime);
+  // The most a Boat trial allows, so the run doesn't depend on the plan.
+  assert.ok(exitRunLimits.lifetime <= 120);
   // Every step's limit fits the job's; steps without one are the job's few seconds of setup.
   assert.ok(
     steps.reduce((sum, step) => sum + (step["timeout-minutes"] ?? 0), 0) <= exitRunLimits.job,

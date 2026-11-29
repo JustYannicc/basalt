@@ -19,13 +19,15 @@ import {
   type Schedule,
 } from "./checks.ts";
 import { exitSchedule, kindOf } from "./exit-checks.ts";
+import type { OperateDependencies } from "./operate.ts";
+import { StackCut } from "./stack-child.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
 import { MachineError } from "./machine/command.ts";
 import { agentFact } from "./machine/agent.ts";
 import { admitsOnly } from "./machine/firewall.ts";
 import { openPolicy } from "./probe.ts";
-import { echoPort, machineName, type Mode, type Stage } from "./settings.ts";
+import { echoPort, exitRunLimits, machineName, type Mode, type Stage } from "./settings.ts";
 import { stageClient } from "./stage-client.ts";
 
 /** Fixed per job, so the destroy step names the same context the deploy built. */
@@ -107,21 +109,52 @@ export interface SetUpInput {
   readonly capped: () => Promise<boolean>;
 }
 
+export interface CapRecord {
+  readonly ttlSeconds?: unknown;
+  readonly archiveAfter?: unknown;
+  readonly createdAt?: unknown;
+}
+
+/** Boat starts a stop within about 5 seconds of the time it records. */
+const capSlackMs = 10_000;
+const timeOf = (value: unknown) => (typeof value === "string" ? Date.parse(value) : Number.NaN);
+
 /**
- * Boat holds the cap set at creation: the full lifetime, and a stop time no later than that from
- * now. A cap a plan or fair-use limit shortened, or none at all, fails the setup.
+ * Boat holds the cap set at creation. Its record keeps the full lifetime, and the stop time is no
+ * earlier than a lifetime after the creation, so a plan or fair-use limit that shortened it fails.
+ * The stop time is also no later than a lifetime from now. Boat moves it forward only while its own
+ * agent works, and the run never prompts that agent; either way the machine stops at most a
+ * lifetime after the run last touched it.
  */
-export function lifetimeCapped(
-  machine: { readonly ttlSeconds?: unknown; readonly archiveAfter?: unknown } | undefined,
-  now: number,
-) {
-  const stops =
-    typeof machine?.archiveAfter === "string" ? Date.parse(machine.archiveAfter) : Number.NaN;
+export function lifetimeCapped(machine: CapRecord | undefined, now: number) {
+  const lifetimeMs = maxLifetimeSeconds * 1_000;
+  const stops = timeOf(machine?.archiveAfter);
   return (
     machine?.ttlSeconds === maxLifetimeSeconds &&
     stops > now &&
-    stops <= now + maxLifetimeSeconds * 1_000
+    stops >= timeOf(machine.createdAt) + lifetimeMs - capSlackMs &&
+    stops <= now + lifetimeMs + capSlackMs
   );
+}
+
+/**
+ * Stage 2's deploy is cut at its own limit, so the run step's worst case is that limit plus the
+ * summed check deadlines. A cut reads as the deploy's; stage 1 never passes through here.
+ */
+export function cutDeploy(
+  stack: OperateDependencies["stack"],
+  now: () => number = Date.now,
+): OperateDependencies["stack"] {
+  return async (action, stage, signingKey, endAt) => {
+    if (action !== "deploy" || endAt !== undefined) return stack(action, stage, signingKey, endAt);
+    try {
+      await stack(action, stage, signingKey, now() + exitRunLimits.deploy * 60_000);
+    } catch (error) {
+      if (error instanceof StackCut)
+        throw new Error("The scratch stack's deploy ran past its limit and was ended");
+      throw error;
+    }
+  };
 }
 
 /**
@@ -161,8 +194,10 @@ export function setupSchedule({
       throw new MachineError("machine_firewall_failed");
   };
   return [
+    // A provider that refused the requested lifetime, or shortened it, fails here before anything
+    // reaches the machine.
     step(setupChecks.capped, 30_000, async () => {
-      if (!(await capped())) throw new Error("route_scratch_lifetime_uncapped");
+      if (!(await capped())) throw new Error("route_scratch_lifetime_refused");
     }),
     // Read back before the control server starts and before the gateway first reaches the machine.
     // The machine's own wait for its setup script is five minutes.
@@ -226,10 +261,16 @@ async function agentRead(
 /** A machine command ignores a check's signal; the longest one ends 135 s after it started. */
 export const settleMs = 150_000;
 /**
- * The most the end of the run takes once the checks settled: the agent read (30 s), the exit's
- * removal and its read-back (60 s each), every command with Boat's 15 s on top.
+ * The most the end of the run takes once the checks settled: the agent read (30 s), then the exit's
+ * removal and its own read-back (60 s each), every command with Boat's 15 s on top: 195 s.
  */
 export const teardownMs = 200_000;
+/**
+ * The reads around the schedule that no check's deadline holds, each request capped at 30 s:
+ * operate's two inventories (about 90 s each), the stage's origin, and Boat's find, policy and two
+ * cap reads: 300 s.
+ */
+export const accountReadsMs = 300_000;
 
 /**
  * The setup rows, then the route's, on one schedule. Only the verdict's rows are returned; steps 6
@@ -279,9 +320,13 @@ export async function setUpThenCheck(
       await agentRead(machine, log, "after the checks");
     // A setup that stopped before the certificate was signed still leaves no CA key behind.
     await authority.remove().catch(() => undefined);
-    await machine.exit.remove().catch(() => undefined);
-    const gone = await machine.exit.gone().catch(() => false);
-    log(JSON.stringify({ exitNodeOnMachine: gone ? "gone" : "remains" }));
+    // The removal reads itself back: it fails while any of the container, its state or its network
+    // remains, and when the read fails.
+    const removed = await machine.exit.remove().then(
+      () => true,
+      () => false,
+    );
+    log(JSON.stringify({ exitNodeOnMachine: removed ? "gone" : "not read as gone" }));
   }
 }
 
@@ -297,22 +342,44 @@ export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: E
   // not applied yet shows as itself rather than as a failed setup or route.
   log(JSON.stringify(policyFact(await boat.networkPolicy(found.sandboxId).catch(() => undefined))));
   const client = stageClient(origin, key, { address: Redacted.value(address), port: echoPort });
-  const capped = async () => lifetimeCapped(await boat.read(found.sandboxId), Date.now());
-  return setUpThenCheck(
-    { machine, authority: stage.authority, address, echoPort, log, capped },
-    (needs) =>
-      exitSchedule(
-        {
-          client,
-          machine,
-          log,
-          sleep: (ms, signal) => pause(ms, undefined, { signal }),
-          now: Date.now,
-          ...(idleMs === undefined ? {} : { idleMs }),
-        },
-        needs,
-      ),
-  );
+  let firstStop: unknown;
+  const capped = async () => {
+    const record = await boat.read(found.sandboxId);
+    firstStop = record?.archiveAfter;
+    return lifetimeCapped(record, Date.now());
+  };
+  try {
+    return await setUpThenCheck(
+      { machine, authority: stage.authority, address, echoPort, log, capped },
+      (needs) =>
+        exitSchedule(
+          {
+            client,
+            machine,
+            log,
+            sleep: (ms, signal) => pause(ms, undefined, { signal }),
+            now: Date.now,
+            ...(idleMs === undefined ? {} : { idleMs }),
+          },
+          needs,
+        ),
+    );
+  } finally {
+    // Whether the run's own commands moved Boat's stop time: evidence for what renews the cap.
+    const last = await boat.read(found.sandboxId).then(
+      (record) => record?.archiveAfter,
+      () => undefined,
+    );
+    log(
+      JSON.stringify({
+        fact: "Boat's stop time for the machine, since setup",
+        moved:
+          typeof firstStop !== "string" || typeof last !== "string"
+            ? "unread"
+            : timeOf(last) > timeOf(firstStop) + capSlackMs,
+      }),
+    );
+  }
 }
 
 /** The machine's network policy as a log fact: Boat's own enum values only, nothing else. */

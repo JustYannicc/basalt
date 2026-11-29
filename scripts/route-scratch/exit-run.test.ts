@@ -4,12 +4,14 @@ import { Redacted } from "effect";
 import type { Check } from "./checks.ts";
 import { maxLifetimeSeconds } from "./boat.ts";
 import {
+  cutDeploy,
   lifetimeCapped,
   policyFact,
   setupChecks,
   setUpThenCheck,
   type SetUpMachine,
 } from "./exit-run.ts";
+import { StackCut } from "./stack-child.ts";
 import { MachineError } from "./machine/command.ts";
 import type { FirewallView } from "./machine/firewall.ts";
 
@@ -241,7 +243,7 @@ test("a check past its deadline reads timed out, and the exit is removed only on
   assert.ok(ended >= 0 && ended < slow.calls.lastIndexOf("remove"), slow.calls.join(", "));
 });
 
-test("a machine Boat doesn't hold to the run's lifetime is refused before anything reaches it", async () => {
+test("a machine Boat doesn't hold to the run's lifetime fails the setup before any check reaches it", async () => {
   const uncapped = run(undefined, undefined, async () => false);
   const results = await uncapped.done;
   assert.equal(results[setupChecks.capped], "failed");
@@ -251,21 +253,58 @@ test("a machine Boat doesn't hold to the run's lifetime is refused before anythi
   assert.ok(uncapped.calls.includes("remove"), "the exit's removal still runs");
   assert.ok(
     uncapped.lines.includes(
-      JSON.stringify({ check: setupChecks.capped, reason: "route_scratch_lifetime_uncapped" }),
+      JSON.stringify({ check: setupChecks.capped, reason: "route_scratch_lifetime_refused" }),
     ),
   );
 });
 
-test("the cap holds only as Boat's own record of the full lifetime, ending no later than that from now", () => {
+test("the cap holds only as Boat's record of the full lifetime from creation, ending no later than that from now", () => {
   const now = Date.parse("2026-11-29T09:00:00Z");
   const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
   const full = maxLifetimeSeconds;
-  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(140) }, now), true);
-  // Shortened by a plan or fair-use limit, disabled, past, beyond the cap, or missing.
-  assert.equal(lifetimeCapped({ ttlSeconds: 7_200, archiveAfter: at(110) }, now), false);
-  assert.equal(lifetimeCapped({ ttlSeconds: null, archiveAfter: null }, now), false);
-  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(-1) }, now), false);
-  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(151) }, now), false);
-  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: "soon" }, now), false);
+  const lifetime = full / 60;
+  // Created 26 minutes ago, stopping a lifetime after that.
+  const created = at(-26);
+  const record = (archiveAfter: unknown, ttlSeconds: unknown = full) => ({
+    ttlSeconds,
+    createdAt: created,
+    archiveAfter,
+  });
+  assert.equal(lifetimeCapped(record(at(lifetime - 26)), now), true);
+  // Moved forward by Boat's own agent working: still at most a lifetime from now.
+  assert.equal(lifetimeCapped(record(at(lifetime - 5)), now), true);
+  // A fair-use cut that kept the requested ttlSeconds, a shorter ttlSeconds, auto-stop off,
+  // already past, beyond a lifetime from now, unreadable times, or no record.
+  assert.equal(lifetimeCapped(record(at(34)), now), false);
+  assert.equal(lifetimeCapped(record(at(lifetime - 26), full - 600), now), false);
+  assert.equal(lifetimeCapped(record(null, null), now), false);
+  assert.equal(lifetimeCapped(record(at(-1)), now), false);
+  assert.equal(lifetimeCapped(record(at(lifetime + 1)), now), false);
+  assert.equal(lifetimeCapped(record("soon"), now), false);
+  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(lifetime - 26) }, now), false);
   assert.equal(lifetimeCapped(undefined, now), false);
+});
+
+test("stage 2's deploy is cut at its own limit and reads as the deploy's; a destroy passes through", async () => {
+  const calls: Array<{ action: string; endAt?: number }> = [];
+  const stack = cutDeploy(
+    async (action, _stage, _key, endAt) => {
+      calls.push({ action, ...(endAt === undefined ? {} : { endAt }) });
+      if (action === "deploy") throw new StackCut();
+    },
+    () => 1_000,
+  );
+  await assert.rejects(
+    stack("deploy", "test-route-scratch-2", "key"),
+    (error: Error) =>
+      !(error instanceof StackCut) &&
+      error.message === "The scratch stack's deploy ran past its limit and was ended",
+  );
+  await stack("destroy", "test-route-scratch-2", "key", 5_000);
+  await stack("destroy", "test-route-scratch-2", "key");
+  assert.deepEqual(calls, [
+    { action: "deploy", endAt: 1_000 + 30 * 60_000 },
+    { action: "destroy", endAt: 5_000 },
+    { action: "destroy" },
+  ]);
 });

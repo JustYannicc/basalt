@@ -116,10 +116,14 @@ test("without a direct path the relay report reads not run, and the pass table s
   assert.equal(reported[reports.relay], "not run");
 });
 
-test("a failed move prints its own line, and the row behind it reads not run, not failed", async () => {
-  const { results, lines } = await runStage({ thawFails: true });
+test("a failed move prints its own line, and every row behind it reads not run, not failed", async () => {
+  const { results, steps, lines } = await runStage({ thawFails: true });
   assert.ok(lines.includes(JSON.stringify({ step: moves.thawFrozen, result: "failed" })));
   assert.equal(results[passTable.stopped], "not run");
+  // Each move needs the one before it, so the chain behind the failed thaw reads not run too.
+  assert.equal(steps[moves.restartStopped], "not run");
+  assert.equal(results[passTable.revoked], "not run");
+  assert.equal(results[passTable.back], "not run");
   assert.ok(
     lines.includes(JSON.stringify({ check: passTable.stopped, result: "not run" })),
     "the verdict row says why it is red",
@@ -135,7 +139,7 @@ test("checks that take turns in one step start in order, and a turn past its dea
   const order: string[] = [];
   const results = await runSchedule(
     [
-      inTurn(Promise.resolve(), [
+      inTurn(Promise.resolve(), 0, [
         {
           name: "first",
           deadlineMs: 30,

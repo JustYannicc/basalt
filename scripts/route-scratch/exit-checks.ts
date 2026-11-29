@@ -137,11 +137,16 @@ export const residualHandshakes = (verdict: EchoVerdict) =>
 /**
  * Checks that share one step but take turns: each starts when the one before it ended (in any
  * outcome, at its deadline at the latest) and its deadline counts the turns before it, so the step
- * still ends by its longest deadline. Only for checks that need nothing of each other.
+ * still ends by its longest deadline. The first waits on `after`, which settles within `afterMs`.
+ * Only for checks that need nothing of each other.
  */
-export function inTurn(after: Promise<unknown>, checks: readonly Check[]): Check[] {
+export function inTurn(
+  after: Promise<unknown>,
+  afterMs: number,
+  checks: readonly Check[],
+): Check[] {
   let previous = after;
-  let elapsed = 0;
+  let elapsed = afterMs;
   return checks.map((check) => {
     const turn = previous;
     let done!: () => void;
@@ -283,10 +288,16 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
       return verdict.requests.exit > 0 && calledAfter >= 4 && nothingButExit(verdict);
     },
   });
-  const move = (name: string, deadlineMs: number, work: () => Promise<unknown>): Check => ({
+  /** A move needs the move before it, so every row behind a failed one reads "not run". */
+  const move = (
+    name: string,
+    deadlineMs: number,
+    work: () => Promise<unknown>,
+    after: readonly string[] = [],
+  ): Check => ({
     name,
     deadlineMs,
-    needs: up,
+    needs: [...up, ...after],
     work: async () => {
       await work();
       return true;
@@ -377,7 +388,8 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
           );
         },
       },
-      ...inTurn(idleSent, [
+      // The idle row marks its case (one machine command, 75 s at most) and waits 3 s first.
+      ...inTurn(idleSent, 78_000, [
         {
           // 1. Every routed call arrives from the exit node, and from nowhere else.
           name: passTable.routed,
@@ -419,7 +431,9 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
               async () => (await reading(signal)).path === "direct",
               45_000,
             );
-            path = formed ? "direct" : ((await reading(signal)).path ?? "unknown");
+            // The stage's own schema keeps the path closed; the log holds it to the same words.
+            const read = formed ? "direct" : (await reading(signal)).path;
+            path = read === "direct" || read === "relay" ? read : "unknown";
             measure({ fact: "the route's path before the relay is forced", path });
             return formed;
           },
@@ -517,11 +531,13 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
     stopCase(passTable.frozen, "frozen", () => machine.exit.freeze()),
     move(moves.thawFrozen, 45_000, () => machine.exit.thaw()),
     stopCase(passTable.stopped, "stopped", () => machine.exit.stop(), [moves.thawFrozen]),
-    move(moves.restartStopped, 90_000, () => machine.exit.restart()),
+    move(moves.restartStopped, 90_000, () => machine.exit.restart(), [moves.thawFrozen]),
     stopCase(passTable.revoked, "revoked", () => machine.setExitRoutes(exitHostName, false), [
       moves.restartStopped,
     ]),
-    move(moves.approveRoutes, 45_000, () => machine.setExitRoutes(exitHostName, true)),
+    move(moves.approveRoutes, 45_000, () => machine.setExitRoutes(exitHostName, true), [
+      moves.restartStopped,
+    ]),
     {
       name: passTable.back,
       deadlineMs: 75_000,
@@ -561,7 +577,7 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
     {
       name: moves.stopAgain,
       deadlineMs: 90_000,
-      needs: up,
+      needs: [...up, moves.thawFallback],
       work: async (signal) =>
         (await client.acquire(signal, "select", { exitId, whenDown: "stop" })).status === 200 &&
         (await active(signal)),

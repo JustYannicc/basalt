@@ -23,14 +23,14 @@ export const applicationNames = (stage: Stage) =>
 /**
  * Every limit of the exit-node run, in minutes, and the workflow's own step limits are these.
  * `lifetime` is a cap Boat holds from the machine's creation (`ttlSeconds`): at it Boat stops the
- * machine whatever the job does, so a job that dies mid-step can't keep it running past it. The
- * deploy's limit applies on stage 2's path only. `workflow-exit.test.ts` holds the arithmetic:
- * deploy, the summed check deadlines and the settle fit the run step, and the run step, the
- * destroy and the sweep fit the lifetime.
+ * machine whatever the job does, so a job that dies mid-step can't keep it running past it. 120 is
+ * the most a Boat trial allows, so the run works on a trial and a paid plan alike. The machine has
+ * to run only until the run step ends; the destroy and the sweep delete it running or stopped. The
+ * deploy's limit applies on stage 2's path only. `workflow-exit.test.ts` holds the arithmetic.
  */
 export const exitRunLimits = {
-  lifetime: 150,
-  runStep: 100,
+  lifetime: 120,
+  runStep: 105,
   deploy: 30,
   destroy: 12,
   sweep: 5,

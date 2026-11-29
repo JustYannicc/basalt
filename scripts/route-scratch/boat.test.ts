@@ -282,7 +282,7 @@ test("a deletion that stays blocked fails rather than reporting the machine gone
   assert.equal(error.code, "boat_delete_incomplete");
 });
 
-test("a lifetime above 90 minutes, a foreign name or an empty setup is refused before any request", async () => {
+test("a lifetime above the run's cap, a foreign name or an empty setup is refused before any request", async () => {
   const fake = fakeBoat();
   const boat = client(fake);
   for (const input of [

@@ -335,8 +335,8 @@ export function boatClient(deps: BoatDependencies) {
       return { exitCode: exitCode as number | null, stdout: body.stdout, stderr: body.stderr };
     },
     /**
-     * The machine as Boat holds it now, or undefined once it is gone. `ttlSeconds` and
-     * `archiveAfter` are Boat's own record of when it stops the machine by itself.
+     * The machine as Boat holds it now, or undefined once it is gone. `ttlSeconds`, `createdAt`
+     * and `archiveAfter` are Boat's own record of when it stops the machine by itself.
      */
     read: async (id: string) => {
       const sandbox = await get(id);
@@ -347,6 +347,7 @@ export function boatClient(deps: BoatDependencies) {
         state: sandbox.state,
         ttlSeconds: sandbox.ttlSeconds,
         archiveAfter: sandbox.archiveAfter,
+        createdAt: sandbox.createdAt,
       };
     },
     /** The machine's network policy as Boat enforces it (`network` of `GET …/network`). */

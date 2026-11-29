@@ -105,9 +105,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ROUTE_SCRATCH_MODE: destroy
 
-  # The exit-node run (s1380): the token reaches only the sweeps, the run and the destroy. The
-  # Boat machine lives at most 90 minutes on Boat's own clock, and the run step's timeout leaves the
-  # destroy and the final sweep well inside it.
+  # The exit-node run (s1380): the token reaches only the sweeps, the probe, the run and the
+  # destroy. Boat stops the machine at its lifetime cap whatever the job does; the cap and the
+  # limits here are exitRunLimits, and workflow-exit.test.ts holds their arithmetic.
   stage-2:
     needs: gate
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-2'
@@ -153,7 +153,7 @@ jobs:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
       - name: Deploy, then run the checks or read back the deployment
         if: needs.gate.outputs.mode != 'destroy'
-        timeout-minutes: 100
+        timeout-minutes: 105
         run: node scripts/route-scratch/run.ts
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
