@@ -187,6 +187,7 @@ test("the actual build downloader and pool wrapper require a release service", (
       "policy_diagnostic.py",
       "healthcheck.py",
       "policy_monitor.py",
+      "cpu_minute.py",
       "policy_check.py",
       "recovery.py",
       "recovery_deadline.py",
