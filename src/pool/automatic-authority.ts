@@ -56,8 +56,7 @@ export function automaticRecoveryAuthority(
         // An attempt is recorded before its started receipt, and `begin` returns, letting the stop
         // run, only once that receipt's write succeeds: a lost write throws inside `begin`, and a
         // reset between the two ends the call before the stop. So an attempt with no receipt
-        // stopped nothing, and past the same bound nothing of it can still run. It used to hold
-        // automatic recovery for ever; it now ends on purpose, as its own outcome.
+        // stopped nothing, and past the same bound nothing of it can still run.
         else if (receipt === undefined && now() - attempt.at > legacyRestartReplyMs) {
           state = finishAutomaticAttempt(state, attempt.operationId, "expired-without-receipt");
           unrecorded.push(attempt.operationId);

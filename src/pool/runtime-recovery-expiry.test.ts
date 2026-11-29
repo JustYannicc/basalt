@@ -11,6 +11,7 @@ const minute = 60_000;
 const day = 24 * 60 * minute;
 const expiredLine = "POOL_RECOVERY_RECEIPT_EXPIRED";
 const attemptExpiredLine = "POOL_RECOVERY_ATTEMPT_EXPIRED";
+const lostOutcomeLine = "POOL_RECOVERY_OUTCOME_AFTER_EXPIRY";
 
 function fixture(t: TestContext) {
   const start = Date.UTC(2026, 10, 29, 2, 0, 0);
@@ -130,6 +131,7 @@ function fixture(t: TestContext) {
           | undefined
       )?.attempts.find((attempt) => attempt.operationId === id)?.status,
     expiries: () => lines.filter((line) => line[0] === expiredLine),
+    lostOutcomes: () => lines.filter((line) => line[0] === lostOutcomeLine),
     attemptExpiries: () => lines.filter((line) => line[0] === attemptExpiredLine),
   };
 }
@@ -168,7 +170,12 @@ for (const outcome of ["ready", "failed"] as const) {
     assert.equal(await f.attempt(after, f.approval()), "ready");
     assert.equal(f.attemptStatus(first.operationId), "expired");
     late.release(outcome);
+    // The run answers with the stored receipt, and says in the log how its restart really ended.
+    assert.deepEqual(await late.run, f.stored(first.operationId));
     assert.equal((await late.run).status, "expired");
+    assert.deepEqual(f.lostOutcomes(), [
+      [lostOutcomeLine, { operationId: first.operationId, outcome }],
+    ]);
     // The authority's own close, arriving late, keeps the attempt as it expired.
     await after.authority.finish(first.operationId, outcome);
     assert.equal(f.stored(first.operationId)?.status, "expired");
@@ -184,7 +191,12 @@ for (const outcome of ["ready", "failed"] as const) {
     f.advance(legacyRestartReplyMs + 1);
     assert.equal((await owner.recovery.inspect(first.operationId)).receipt?.status, "expired");
     late.release(outcome);
+    // The run answers with the stored receipt, and says in the log how its restart really ended.
+    assert.deepEqual(await late.run, f.stored(first.operationId));
     assert.equal((await late.run).status, "expired");
+    assert.deepEqual(f.lostOutcomes(), [
+      [lostOutcomeLine, { operationId: first.operationId, outcome }],
+    ]);
     assert.equal(f.stored(first.operationId)?.status, "expired");
     assert.equal(f.attemptStatus(first.operationId), "expired");
     assert.equal(f.expiries().length, 1);

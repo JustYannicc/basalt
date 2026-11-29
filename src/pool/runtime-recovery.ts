@@ -254,8 +254,14 @@ export class RuntimeRecovery {
       // Durable Object storage the input gate holds every other event off while the read runs,
       // and the write lands in the object's cache as it is called, so nothing expires it between.
       const stored = await this.storage.get<RecoveryReceipt>(key);
-      if (stored?.status === "expired") receipt = { ...stored, status: "expired" };
-      else await this.storage.put(key, receipt);
+      if (stored?.status === "expired") {
+        // Closed, so a log read shows the restart did end and how, though its receipt says expired.
+        console.warn("POOL_RECOVERY_OUTCOME_AFTER_EXPIRY", {
+          operationId: approval.operationId,
+          outcome: receipt.status,
+        });
+        receipt = { ...stored, status: "expired" };
+      } else await this.storage.put(key, receipt);
       if (approval.action === "restart-automatic")
         await this.automatic!.finish(approval.operationId, receipt.status);
       return receipt;
