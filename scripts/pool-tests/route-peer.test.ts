@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -26,12 +25,12 @@ import {
   routeProxyUrl,
   unassignedRoute,
   type RouteResolution,
-  type RouteStorage,
 } from "../../src/pool/route-assignments.ts";
 import { homeReferences } from "../../src/pool/home-references.ts";
 import { routeDownAnswer, routePeerAddress } from "../../src/pool/route-refusal.ts";
 import { signEnvelope } from "../../src/pool/token.ts";
 import { managedMigrationUrl } from "./managed-postgres.ts";
+import { docker, memory, rows, throwawayVendorCertificates, until } from "./route-rig.ts";
 
 const adminUrl = process.env.POOL_TEST_ADMIN_URL;
 if (!adminUrl || !["localhost", "127.0.0.1"].includes(new URL(adminUrl).hostname)) {
@@ -53,126 +52,21 @@ const reference = (n: number) => `12345678-abcd-4000-8000-${String(n).padStart(1
 const [routed, unrouted, refusedRef, downRef, oauthRouted, oauthDirect, teammate, gated, early] = [
   1, 2, 3, 4, 5, 6, 7, 8, 9,
 ].map(reference);
+const typesafeRoute = "rt_" + "t".repeat(26);
+const typesafeRef = reference(20);
+const customEndpoint = reference(21);
 
-function docker(args: string[], timeout = 60_000): string {
-  const result = spawnSync("docker", args, { encoding: "utf8", timeout });
-  assert.equal(result.status, 0, result.stderr);
-  return result.stdout.trim();
-}
-async function until<T>(probe: () => Promise<T | undefined>, timeout = 90_000): Promise<T> {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    try {
-      const value = await probe();
-      if (value !== undefined) return value;
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw new Error("The route rig did not reach the expected state within the test budget");
-}
-/**
- * A CA made for this run only, and a certificate it signs for the vendor's token host. Only the
- * pool container trusts it, as its system root bundle, so a sign-in can finish against the stand-in.
- */
-function throwawayVendorCertificates(): string {
-  const directory = mkdtempSync(join(tmpdir(), "basalt-route-vendor-"));
-  try {
-    return signVendorCertificates(directory);
-  } catch (error) {
-    rmSync(directory, { recursive: true, force: true });
-    throw error;
-  }
-}
-function signVendorCertificates(directory: string): string {
-  const ssl = (...args: string[]) => {
-    const result = spawnSync("openssl", args, { cwd: directory, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr);
-  };
-  writeFileSync(
-    join(directory, "ca.ext"),
-    // It can only ever vouch for the one host the stand-in plays.
-    "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n" +
-      "nameConstraints=critical,permitted;DNS:api.anthropic.com\n",
-  );
-  writeFileSync(
-    join(directory, "vendor.ext"),
-    "subjectAltName=DNS:api.anthropic.com\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n",
-  );
-  ssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "ca-key.pem");
-  ssl("req", "-new", "-key", "ca-key.pem", "-subj", "/CN=route rig throwaway CA", "-out", "ca.csr");
-  ssl(
-    "x509",
-    "-req",
-    "-in",
-    "ca.csr",
-    "-signkey",
-    "ca-key.pem",
-    "-sha256",
-    "-days",
-    "1",
-    "-extfile",
-    "ca.ext",
-    "-out",
-    "ca.pem",
-  );
-  ssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "vendor-key.pem");
-  ssl(
-    "req",
-    "-new",
-    "-key",
-    "vendor-key.pem",
-    "-subj",
-    "/CN=api.anthropic.com",
-    "-out",
-    "vendor.csr",
-  );
-  ssl(
-    "x509",
-    "-req",
-    "-in",
-    "vendor.csr",
-    "-CA",
-    "ca.pem",
-    "-CAkey",
-    "ca-key.pem",
-    "-sha256",
-    "-set_serial",
-    "2",
-    "-days",
-    "1",
-    "-extfile",
-    "vendor.ext",
-    "-out",
-    "vendor.pem",
-  );
-  // Nothing can sign with this CA again once the run has its certificate.
-  rmSync(join(directory, "ca-key.pem"));
-  // The pool's own user reads the CA through a bind mount; only the stand-in (root) reads the key.
-  chmodSync(directory, 0o755);
-  for (const file of ["ca.pem", "vendor.pem"]) chmodSync(join(directory, file), 0o644);
-  chmodSync(join(directory, "vendor-key.pem"), 0o600);
-  return directory;
-}
-function rows(value: unknown): Record<string, unknown>[] {
-  return Array.isArray(value)
-    ? value.filter((row): row is Record<string, unknown> => !!row && typeof row === "object")
-    : [];
-}
-function memory(): RouteStorage {
-  const map = new Map<string, unknown>();
-  return {
-    get: async (key) => structuredClone(map.get(key)),
-    put: async (key, value) => void map.set(key, structuredClone(value)),
-    delete: async (key) => map.delete(key),
-    list: async ({ prefix }) => new Map([...map].filter(([key]) => key.startsWith(prefix))),
-  };
-}
 interface Records {
   tunnels: string[];
   connects: { route: string; host: string; port: number; refused: boolean }[];
   dns: string[];
   provider: { from: string; path: string; key: string }[];
-  vendor: { grant: string | null; presented: string | null; issued: number | null }[];
+  vendor: {
+    grant: string | null;
+    presented: string | null;
+    issued: number | null;
+    path?: string;
+  }[];
 }
 
 test("routed credentials and sign-ins leave only through their route, refused routes send nothing, and the node's global proxy is never set", async () => {
@@ -417,6 +311,41 @@ test("routed credentials and sign-ins leave only through their route, refused ro
     // No rules anywhere: a new credential's first token refresh and first model call go exactly
     // as on main. Nothing waits, nothing names a route, no tunnel opens.
     await reset();
+    // A custom endpoint account exactly as the host writes it (patches/0778): no `thinking`. The
+    // pinned Home's read-back adds per-model fields of its own; pinning it here turns a pin that
+    // changes it red in this rig, not in production (28-11: every such link answered 503).
+    const customGroup = {
+      name: `basalt-custom-${customEndpoint}`,
+      "base-url": "http://models.example.test:9000/v1",
+      models: [{ name: "custom-model", alias: "custom-model" }],
+    };
+    const customStarted = Date.now();
+    const customMirrored = await mirror(customEndpoint, "upsert", {
+      type: "config",
+      family: "openai-compatibility",
+      token: "custom-model-key",
+      group: customGroup,
+    }).catch((error: unknown) => error);
+    console.log("ROUTE_RIG_CUSTOM_ENDPOINT_MIRROR_MS", Date.now() - customStarted);
+    // HomeClient.data takes objects only; a family is a list.
+    const compatible = (await (
+      await home.response("/config/api-keys/openai-compatibility")
+    ).json()) as { name: string }[];
+    const customHeld = compatible.find((group) => group.name === customGroup.name);
+    console.log("ROUTE_RIG_CUSTOM_ENDPOINT_READBACK", JSON.stringify(customHeld));
+    if (customMirrored) throw customMirrored;
+    assert.deepEqual(customHeld, {
+      ...customGroup,
+      models: [
+        {
+          name: "custom-model",
+          alias: "custom-model",
+          thinking: { levels: ["low", "medium", "high"] },
+        },
+      ],
+      keys: [{ id: customEndpoint, "api-key": "custom-model-key" }],
+    });
+    await mirror(customEndpoint, "remove", { type: "config", family: "openai-compatibility" });
     await mirror(unrouted, "upsert", apiKey("direct-model", "direct-model-key"));
     await mirror(early, "upsert", { ...expired, type: "codex" });
     await membership([unrouted, early]);
@@ -732,6 +661,7 @@ test("routed credentials and sign-ins leave only through their route, refused ro
             if (references.length) savedByHome = await proxiesOf(references);
             return routes.settleSignIn(session, references);
           },
+          settleRuleless: (references) => routes.settleRuleless(references),
           // One Home and no slot selection: one image, the one the start proves.
           servingImage: async () => "rig-image",
         },
@@ -855,6 +785,52 @@ test("routed credentials and sign-ins leave only through their route, refused ro
       };
     }
 
+    // TypeSafe on its route: the node's native executor makes the model call, the plugin only
+    // discovers models. Every TypeSafe byte reaches the vendor as a CONNECT on the route, none
+    // from the container's own address, and a routed credential's discovery never dials. The
+    // credential is written to Home directly: this case proves the path the pool still refuses.
+    await reset();
+    assert.equal(
+      (
+        await home.data("/credentials", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            type: "typesafe",
+            token: "fixture-typesafe-token",
+            uuid: typesafeRef,
+            proxy_url: routeProxyUrl(typesafeRoute),
+          }),
+        })
+      ).name,
+      `${typesafeRef}.json`,
+    );
+    await new HomeMembership(home).reconcile(scope.pool, [routed, typesafeRef]);
+    await listed(poolKey, ["jev-latest"]);
+    // The pool container was restarted above: read its published port again.
+    const systemOne = await fetch(`${origin(8317)}/v1/systemone`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${poolKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "jev-latest", input: "fixture" }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const systemOneBody = await systemOne.text();
+    assert.equal(systemOne.status, 200, systemOneBody);
+    assert.ok(systemOneBody.includes("fixture-systemone"), systemOneBody);
+    const typesafeSeen = await records();
+    const typesafeHops = typesafeSeen.connects.filter((item) => item.host === "api.typesafe.ai");
+    assert.ok(typesafeHops.length > 0, JSON.stringify(typesafeSeen));
+    for (const item of typesafeHops)
+      assert.deepEqual([item.route, item.port, item.refused], [typesafeRoute, 443, false]);
+    assert.ok(!typesafeSeen.dns.includes("api.typesafe.ai"), "TypeSafe's host was looked up");
+    const typesafePaths = typesafeSeen.vendor.flatMap((item) => (item.path ? [item.path] : []));
+    assert.ok(typesafePaths.includes("POST /v1/systemone"), JSON.stringify(typesafePaths));
+    // In this flow the node never runs the plugin's live discovery, with or without the fix (an
+    // image with the old plugin passes here too), so this only guards against it starting to;
+    // the plugin's own tests prove that a routed credential's discovery never dials.
+    assert.ok(!typesafePaths.some((path) => path.startsWith("GET /v1/models")));
+    const typesafe = { connects: typesafeHops.length, vendor: typesafePaths };
+
     console.log(
       "ROUTE_PROOF",
       JSON.stringify({
@@ -865,6 +841,7 @@ test("routed credentials and sign-ins leave only through their route, refused ro
         bootDirect,
         backgroundDirect,
         signIn,
+        typesafe,
       }),
     );
   } finally {

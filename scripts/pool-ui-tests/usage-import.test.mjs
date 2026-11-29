@@ -124,7 +124,14 @@ test(
             route.request().url().startsWith(fixture.origin) ? route.continue() : route.abort(),
           );
           await page.goto(fixture.origin);
-          await page.getByRole("button", { name: "Import usage", exact: true }).click();
+          // The App tab keeps the approved mock's top: no import line while none runs.
+          await page
+            .getByRole("heading", { name: "How much are we using?", exact: true })
+            .waitFor();
+          assert.equal(await page.getByRole("region", { name: "Import usage" }).count(), 0);
+          await page.evaluate(() => {
+            location.hash = "usage-import";
+          });
           if (artifacts)
             await page.screenshot({ path: join(artifacts, `choose-${width}.png`), fullPage: true });
           const file = metadataFile(width * 10_000);
