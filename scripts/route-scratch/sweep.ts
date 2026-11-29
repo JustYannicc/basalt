@@ -5,8 +5,9 @@
  * daily schedule. It prints counts and fixed words only, never an id, and exits non-zero unless
  * nothing is left.
  */
-import { BoatError, boatClient } from "./boat.ts";
+import { BoatError, boatClient, boatTimings, deleteRoomMs } from "./boat.ts";
 import { recordedMachines } from "./machine-ids.ts";
+import { exitRunLimits, stepStartAllowanceMs } from "./settings.ts";
 
 /** What the read-back looked for, as its two fixed lines say: by id only when it has ids. */
 export const sweepLookedFor = (byId: boolean) =>
@@ -16,7 +17,7 @@ export const sweepLookedFor = (byId: boolean) =>
 
 /** What the sweep needs of Boat. */
 export interface SweepBoat {
-  sweep(): Promise<number>;
+  sweep(options?: { readonly deleteBy?: number }): Promise<number>;
   remaining(): Promise<number>;
   ownMachine(id: string): Promise<unknown>;
   remove(id: string): Promise<void>;
@@ -34,8 +35,15 @@ export async function sweepAndReadBack(
   boat: SweepBoat,
   ids: readonly string[],
   log: (line: string) => void,
+  budget?: { readonly now: () => number; readonly endAt: number },
 ) {
   const lookedFor = sweepLookedFor(ids.length > 0);
+  // The read-back at the end has a list and a read per id; a delete starts only with room for it
+  // and the read-back after it. One it can't start leaves the sweep red, for the next one to finish.
+  const deleteBy =
+    budget === undefined ? undefined : budget.endAt - (1 + ids.length) * boatTimings.requestMs;
+  const room = (extra: number) =>
+    budget === undefined || deleteBy === undefined || budget.now() + extra <= deleteBy;
   let failed = false;
   const attempt = async <A>(work: () => Promise<A>, otherwise: A) => {
     try {
@@ -46,10 +54,12 @@ export async function sweepAndReadBack(
       return otherwise;
     }
   };
-  let deleted = await attempt(() => boat.sweep(), 0);
+  let deleted = await attempt(() => boat.sweep(deleteBy === undefined ? {} : { deleteBy }), 0);
   for (const id of ids)
     deleted += await attempt(async () => {
+      if (!room(boatTimings.requestMs + deleteRoomMs)) throw new BoatError("boat_sweep_incomplete");
       if ((await boat.ownMachine(id)) === undefined) return 0;
+      if (!room(deleteRoomMs)) throw new BoatError("boat_sweep_incomplete");
       await boat.remove(id);
       return 1;
     }, 0);
@@ -68,14 +78,36 @@ export async function sweepAndReadBack(
 }
 
 /** The sweep's Boat client: it lists, reads and deletes only, whatever state its machines are in. */
-export const sweepBoat = (token: string, fetch: typeof globalThis.fetch = globalThis.fetch) =>
+export const sweepBoat = (
+  token: string,
+  fetch: typeof globalThis.fetch = globalThis.fetch,
+  clock: { readonly now: () => number; readonly sleep: (ms: number) => Promise<void> } = {
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  },
+) =>
   boatClient({
     fetch,
     token: () => token,
-    now: Date.now,
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: clock.now,
+    sleep: clock.sleep,
     destroyOnly: true,
   });
+
+/**
+ * The sweep step as the workflow runs it: every machine this job recorded, by id, and the label
+ * list, inside the step's own limit less its start.
+ */
+export async function sweepStep(
+  boat: SweepBoat,
+  runnerTemp: string | undefined,
+  log: (line: string) => void,
+  now: () => number = Date.now,
+) {
+  const endAt = now() + exitRunLimits.sweep * 60_000 - stepStartAllowanceMs;
+  const ids = (await recordedMachines(runnerTemp)).map((machine) => machine.id);
+  return sweepAndReadBack(boat, ids, log, { now, endAt });
+}
 
 if (import.meta.main) {
   const key = process.env.BOAT_API_TOKEN;
@@ -88,12 +120,9 @@ if (import.meta.main) {
     console.error(JSON.stringify({ boatSweep: "refused", reason: "BOAT_API_TOKEN is not set" }));
     process.exit(1);
   }
-  const boat = sweepBoat(key);
   try {
-    const clean = await sweepAndReadBack(
-      boat,
-      (await recordedMachines(process.env.RUNNER_TEMP)).map((machine) => machine.id),
-      (line) => console.log(line),
+    const clean = await sweepStep(sweepBoat(key), process.env.RUNNER_TEMP, (line) =>
+      console.log(line),
     );
     if (!clean) process.exitCode = 1;
   } catch (error) {

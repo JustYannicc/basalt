@@ -113,7 +113,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-2'
     runs-on: ubuntu-latest
     # This limit and the run, destroy and sweep steps' are exitRunLimits (route-scratch settings.ts).
-    timeout-minutes: 175
+    timeout-minutes: 190
     environment:
       name: route-scratch
       deployment: false
@@ -141,7 +141,7 @@ jobs:
         timeout-minutes: 5
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android
       - name: Delete any machine of this test that Boat still holds
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: node scripts/route-scratch/sweep.ts
         env:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
@@ -171,7 +171,7 @@ jobs:
       # Exits non-zero unless Boat returns no machine of this test, which fails the job.
       - name: Sweep and read back that Boat holds no machine of this test
         if: always() && needs.gate.result == 'success'
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: node scripts/route-scratch/sweep.ts
         env:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
@@ -180,7 +180,7 @@ jobs:
   boat-sweep:
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     environment:
       name: route-scratch
       deployment: false
@@ -194,7 +194,7 @@ jobs:
         with:
           node-version: 24.18.0
       - name: Sweep and read back that Boat holds no machine of this test
-        timeout-minutes: 5
+        timeout-minutes: 13
         run: node scripts/route-scratch/sweep.ts
         env:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}

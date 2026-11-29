@@ -21,21 +21,25 @@ export const applicationNames = (stage: Stage) =>
   stage === "test-route-scratch-2" ? [gatewayName(stage), cellName(stage)] : [gatewayName(stage)];
 
 /**
- * Every limit of the exit-node run, in minutes, and the workflow's own step limits are these.
+ * Every limit of the exit-node run, in minutes; the workflow's own step limits are these.
  * `lifetime` is a cap Boat holds from the machine's creation (`ttlSeconds`): at it Boat stops the
- * machine whatever the job does, so a job that dies mid-step can't keep it running past it. 120 is
- * the most a Boat trial allows, so the run works on a trial and a paid plan alike. The machine has
- * to run only until the run step ends; the destroy and the sweep delete it running or stopped. The
- * deploy's limit applies on stage 2's path only. `workflow-exit.test.ts` holds the arithmetic.
+ * machine whatever the job does. 120 is the most a Boat trial allows. The machine has to run only
+ * until the run step ends; the destroy and the sweeps delete it running or stopped. The deploy's
+ * limit applies on stage 2's path only. Whether each step's code fits its limit is measured, not
+ * summed: see `worst-case.test.ts` and `workflow-exit.test.ts`.
  */
 export const exitRunLimits = {
   lifetime: 120,
   runStep: 105,
   deploy: 30,
   destroy: 18,
-  sweep: 5,
-  job: 175,
+  sweep: 13,
+  job: 190,
+  dailyJob: 20,
 } as const;
+
+/** A step's time outside the code it runs and the waits measured there: node's start and the lines. */
+export const stepStartAllowanceMs = 60_000;
 
 /** The echo stand-in's TCP port on the Boat machine, above the usual ephemeral ranges. */
 export const echoPort = 61443;

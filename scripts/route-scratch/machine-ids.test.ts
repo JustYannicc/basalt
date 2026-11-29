@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { recordedMachines, recordMachine } from "./machine-ids.ts";
+import { BoatError } from "./boat.ts";
 import { sweepAndReadBack } from "./sweep.ts";
 
 test("each created machine's id is kept on the runner once, and nothing else is read back as one", async () => {
@@ -109,4 +110,34 @@ test("one id that fails doesn't stop the others, and every failure prints its co
   assert.equal(held.size, 0, "the id after the refused one was still deleted");
   assert.ok(lines.includes(JSON.stringify({ boatSweep: "failed", reason: "unexpected_error" })));
   assert.equal(JSON.parse(lines.at(-1)!).left, "one or more");
+});
+
+test("a Boat failure prints its own code, and a failed count still reads every id back", async () => {
+  const lines: string[] = [];
+  const held = new Map<string, "running" | "archived">([["bx_run00001", "archived"]]);
+  const reads: string[] = [];
+  const boat = {
+    ...boatThatHides(held),
+    remaining: async () => {
+      throw new BoatError("boat_request_failed", 503, "unavailable");
+    },
+    ownMachine: async (id: string) => {
+      reads.push(id);
+      return held.has(id) ? { state: held.get(id) } : undefined;
+    },
+    remove: async (id: string) => {
+      held.delete(id);
+    },
+  };
+  assert.equal(await sweepAndReadBack(boat, ["bx_run00001"], (line) => lines.push(line)), false);
+  assert.ok(
+    lines.includes(
+      JSON.stringify({ boatSweep: "failed", reason: "boat_request_failed 503 unavailable" }),
+    ),
+  );
+  assert.deepEqual(
+    reads,
+    ["bx_run00001", "bx_run00001"],
+    "the id is read back after the failed count",
+  );
 });

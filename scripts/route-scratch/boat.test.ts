@@ -7,7 +7,7 @@ import { providerBoat } from "./boat-machine.ts";
 import { exitStage } from "./exit-run.ts";
 import { recordedMachines, recordMachine } from "./machine-ids.ts";
 import { probeBoat } from "./probe.ts";
-import { sweepBoat } from "./sweep.ts";
+import { sweepBoat, sweepStep } from "./sweep.ts";
 import {
   boatClient,
   BoatError,
@@ -698,10 +698,11 @@ test("the destroy finds a stopped machine the label list hides, by its recorded 
     const fake = fakeBoat({ listHidesStopped: true });
     const name = "basalt-route-scratch-77-1";
     fake.sandboxes.set("bx_hidden001", ours(name, "bx_hidden001", { state: "archived" }));
-    await recordMachine(runnerTemp, "bx_hidden001", name);
+    // A real run's order: the probe step records its machine before the run step records its own.
     // The probe's machine is the final sweep's, never the destroy's, even when Boat still holds it.
     fake.sandboxes.set("bx_probe0002", ours(`${name}-probe`, "bx_probe0002"));
     await recordMachine(runnerTemp, "bx_probe0002", `${name}-probe`);
+    await recordMachine(runnerTemp, "bx_hidden001", name);
     const exit = await exitStage(
       "test-route-scratch-2",
       "destroy",
@@ -731,6 +732,27 @@ test("the destroy finds a stopped machine the label list hides, by its recorded 
       "the destroy left the probe's machine alone",
     );
     assert.ok(fake.seen.every(({ method }) => method === "GET" || method === "DELETE"));
+  } finally {
+    await rm(runnerTemp, { recursive: true, force: true });
+  }
+});
+
+test("the sweep step deletes a probe machine the label list hides, by the id the job recorded", async () => {
+  const runnerTemp = await mkdtemp(join(tmpdir(), "route-scratch-sweep-step-"));
+  try {
+    const fake = fakeBoat({ listHidesStopped: true });
+    fake.sandboxes.set(
+      "bx_probe0003",
+      ours("basalt-route-scratch-78-1-probe", "bx_probe0003", { state: "archived" }),
+    );
+    await recordMachine(runnerTemp, "bx_probe0003", "basalt-route-scratch-78-1-probe");
+    const lines: string[] = [];
+    assert.equal(
+      await sweepStep(sweepBoat(token, fake.fetch), runnerTemp, (line) => lines.push(line)),
+      true,
+    );
+    assert.equal(fake.sandboxes.has("bx_probe0003"), false);
+    assert.equal(JSON.parse(lines.at(-1)!).left, "none");
   } finally {
     await rm(runnerTemp, { recursive: true, force: true });
   }

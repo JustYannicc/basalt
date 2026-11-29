@@ -261,10 +261,7 @@ async function agentRead(
 
 /** A machine command ignores a check's signal; the longest one ends 135 s after it started. */
 export const settleMs = 150_000;
-/**
- * The most the end of the run takes once the checks settled: the agent read (30 s), then the exit's
- * removal and its own read-back (60 s each), every command with Boat's 15 s on top: 195 s.
- */
+/** What the run step's sum allows the end of the run (`endOfRun`); measured in `worst-case.test.ts`. */
 export const teardownMs = 200_000;
 /**
  * The reads around the schedule that no check's deadline holds, each request capped at 30 s:
@@ -318,18 +315,41 @@ export async function setUpThenCheck(
     ]);
     waited.abort();
     if (!settled) log(JSON.stringify({ step: "every check's work ended", result: "timed out" }));
-    if (results[setupChecks.firewall] === "passed")
-      await agentRead(machine, log, "after the checks");
-    // A setup that stopped before the certificate was signed still leaves no CA key behind.
-    await authority.remove().catch(() => undefined);
-    // The removal reads itself back: it fails while any of the container, its state or its network
-    // remains, and when the read fails.
-    const removed = await machine.exit.remove().then(
-      () => true,
-      () => false,
-    );
-    log(JSON.stringify({ exitNodeOnMachine: removed ? "gone" : "not read as gone" }));
+    await endOfRun({
+      machine,
+      authority,
+      log,
+      agentWasRead: results[setupChecks.firewall] === "passed",
+    });
   }
+}
+
+/**
+ * The end of the run, once every check's work settled: the agent's paths read again, the CA's key
+ * gone, and the exit node removed from the machine. `teardownMs` is what the run step's sum allows
+ * it; `worst-case.test.ts` measures it against that.
+ */
+export async function endOfRun({
+  machine,
+  authority,
+  log,
+  agentWasRead,
+}: {
+  readonly machine: Pick<SetUpMachine, "agentPaths" | "exit">;
+  readonly authority: Pick<ScratchAuthority, "remove">;
+  readonly log: (line: string) => void;
+  readonly agentWasRead: boolean;
+}) {
+  if (agentWasRead) await agentRead(machine, log, "after the checks");
+  // A setup that stopped before the certificate was signed still leaves no CA key behind.
+  await authority.remove().catch(() => undefined);
+  // The removal reads itself back: it fails while any of the container, its state or its network
+  // remains, and when the read fails.
+  const removed = await machine.exit.remove().then(
+    () => true,
+    () => false,
+  );
+  log(JSON.stringify({ exitNodeOnMachine: removed ? "gone" : "not read as gone" }));
 }
 
 /** Whether every check passed; a machine Boat doesn't hold throws with a code only. */
@@ -422,6 +442,10 @@ export async function exitStage(
   mode: Mode,
   env: NodeJS.ProcessEnv,
   fetch: typeof globalThis.fetch = globalThis.fetch,
+  clock: { readonly now: () => number; readonly sleep: (ms: number) => Promise<void> } = {
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  },
 ) {
   if (stage !== "test-route-scratch-2") return undefined;
   const token = env.BOAT_API_TOKEN;
@@ -432,8 +456,8 @@ export async function exitStage(
   const boat = boatClient({
     fetch,
     token: () => token,
-    now: Date.now,
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: clock.now,
+    sleep: clock.sleep,
     destroyOnly: mode === "destroy",
   });
   const prepared = mode === "destroy" ? undefined : await prepareExitStage(base);
@@ -467,7 +491,7 @@ export async function exitStage(
     },
     // This run's own machine, by name through the label list and by its recorded id: a list that
     // skipped a stopped machine can't read it as gone. The probe's machine is the final sweep's.
-    // Every wait is the client's own limit; workflow-exit.test.ts sums them against the step.
+    // Every wait is the client's own limit; worst-case.test.ts measures them against the step.
     outside: {
       remains: async () => {
         if (!(await machineGone(boat, name))) return true;

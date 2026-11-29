@@ -45,12 +45,14 @@ const requestTimeoutMs = 30_000;
 const readyTimeoutMs = 5 * 60_000;
 const deleteTimeoutMs = 3 * 60_000;
 const pollMs = 2_000;
-/**
- * The client's own limits, from which a caller sizes its worst case: each request ends by
- * `requestMs`; a delete gives up `deleteMs` after it started, with at most one request and one poll
- * in flight then.
- */
+/** The client's own limits: the knobs the worst-case tests' slow Boat turns. */
 export const boatTimings = { requestMs: requestTimeoutMs, deleteMs: deleteTimeoutMs, pollMs };
+/**
+ * What a sweep keeps free for one more delete before it starts one: the delete's own wait, the
+ * request that starts it, the poll and the requests that can run past the wait.
+ * `worst-case.test.ts` measures a delete at its slowest against it.
+ */
+export const deleteRoomMs = deleteTimeoutMs + 3 * requestTimeoutMs + pollMs;
 const maxPages = 50;
 /** Boat's sandbox id ("bx_" and up to 32 letters and digits), the only shape a recorded id may take. */
 export const machineIdShape = /^bx_[A-Za-z0-9]{1,32}$/u;
@@ -319,11 +321,19 @@ export function boatClient(deps: BoatDependencies) {
      * deletion failed, or when Boat returned a machine under this label that isn't recognisably
      * this test's: that one is left alone and reported, never silently dropped.
      */
-    sweep: async (): Promise<number> => {
+    /**
+     * Deletes every machine of this test the label list returns. Given `deleteBy`, it starts no
+     * delete without `deleteRoomMs` left before it; one it couldn't reach makes the sweep incomplete.
+     */
+    sweep: async (options: { readonly deleteBy?: number } = {}): Promise<number> => {
       const items = await list();
       let failed = items.some((item) => !ours(item));
       let deleted = 0;
       for (const item of items.filter(ours)) {
+        if (options.deleteBy !== undefined && deps.now() + deleteRoomMs > options.deleteBy) {
+          failed = true;
+          continue;
+        }
         try {
           await remove(item.id);
           deleted += 1;
