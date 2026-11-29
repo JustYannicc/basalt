@@ -7,8 +7,10 @@ import { test } from "node:test";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { parseShard } from "./catalog-compat/shard.ts";
+import { importGraph } from "./ci/import-graph.ts";
 import {
   imageChain,
+  loads,
   partsByTime,
   poolTestFiles,
   poolTestShards,
@@ -71,10 +73,12 @@ test("the pool-runtime shards run every pool test file exactly once", () => {
 test("a file that reaches the pool image runs in the image shard, the rest in the Postgres-only parts", () => {
   const image = poolTestFiles(root, "contracts-image");
   const postgres = poolTestFiles(root, "contracts-postgres");
-  for (const file of image) assert.ok(imageChain(root, file), file);
-  for (const file of postgres) assert.equal(imageChain(root, file), undefined, file);
+  // The graph CI's shard choice reads, built once: each build parses every tracked file.
+  const edges = loads(importGraph(root));
+  for (const file of image) assert.ok(imageChain(root, file, edges), file);
+  for (const file of postgres) assert.equal(imageChain(root, file, edges), undefined, file);
   // Files reach the image through the shared fixtures that start it, not only by naming it.
-  assert.ok(image.some((file) => (imageChain(root, file)?.length ?? 0) > 1));
+  assert.ok(image.some((file) => (imageChain(root, file, edges)?.length ?? 0) > 1));
   // Anchors in the real tree: these start the image or a container; this one needs PostgreSQL only.
   for (const file of [
     "scripts/pool-tests/container.test.ts",
