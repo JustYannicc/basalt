@@ -56,9 +56,9 @@ export function ImportBoundary({
         accessReaders.current.add(current.request);
         const observed: ChangeWatch = {
           ...current,
-          async read(work, publish) {
+          async read(work, publish, options) {
             try {
-              return await current.read(work, publish);
+              return await current.read(work, publish, options);
             } catch (error) {
               if (error instanceof ChangeReadRetry && error.reason !== "hidden")
                 setAccessError("Pool access could not be checked. Try again.");

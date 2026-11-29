@@ -4,6 +4,30 @@ import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 
 export const topics = ["accounts", "apps", "membership", "session", "pool-usage", "pool-prices"];
 export const capacityTopics = [...topics, "pool-readings", "pool-samples"];
+/**
+ * Usage and capacity move with every request the pool serves and every reading it collects, so
+ * both accept a read whose heads moved and catch up once they settle (see `viewReads`).
+ */
+export const summaryReads = { topics, settle: ["pool-usage"] } as const;
+export const capacityReads = {
+  topics: capacityTopics,
+  settle: ["pool-usage", "pool-readings", "pool-samples"],
+} as const;
+/** A part's version without the heads that move on their own: what it saw of members and accounts. */
+export const authorityOf = (version: string) =>
+  version
+    .split("\n")
+    .filter((line) => !summaryReads.settle.some((topic) => line.startsWith(`${topic}:`)))
+    .join("\n");
+/**
+ * How parts read at different versions catch up: at once when they saw different members or
+ * accounts, once usage settles when only usage moved between them, not at all when they agree.
+ */
+export const catchUp = (versions: Iterable<string>): "now" | "settle" | undefined => {
+  const distinct = [...new Set(versions)];
+  if (distinct.length < 2) return undefined;
+  return new Set(distinct.map(authorityOf)).size > 1 ? "now" : "settle";
+};
 export const versionOf = (receipt: ChangeReceipt) =>
   receipt.revisions
     .filter((hint) => topics.includes(hint.topic))

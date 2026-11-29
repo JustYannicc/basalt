@@ -632,6 +632,28 @@ export class PoolHome {
           source: "live" as const,
           revalidationFailed: false,
         };
+    return this.present(isOwner, result, now);
+  }
+  /** The saved view as the page paints it before its live read; Home is not read. */
+  async savedView(
+    isOwner: boolean,
+    views: PoolViewSnapshots | undefined,
+    now = () => new Date(),
+  ): Promise<PoolView | undefined> {
+    const data = await views?.retained(this.pool);
+    return (
+      data && this.present(isOwner, { data, source: "snapshot", revalidationFailed: false }, now)
+    );
+  }
+  private present(
+    isOwner: boolean,
+    result: {
+      readonly data: HomeViewData;
+      readonly source: "snapshot" | "live";
+      readonly revalidationFailed: boolean;
+    },
+    now: () => Date,
+  ): PoolView {
     const accounts = result.data.accounts.map((account) =>
       result.source === "snapshot" ? retainedAccount(account, now().getTime()) : account,
     );
@@ -816,6 +838,16 @@ const routes: Record<string, Route> = {
     const identities = async () =>
       (await deps.nativeIdentities?.(pool).catch(() => undefined)) ??
       (await deps.nativeMembership?.(pool, organization).catch(() => undefined));
+    // The page's first read paints only a saved view, and never reads Home for it.
+    if (url.searchParams.get("saved") === "only") {
+      const [saved, membership] = await Promise.all([
+        home.savedView(isOwner, deps.views, deps.now),
+        identities(),
+      ]);
+      if (saved === undefined)
+        return json({ error: "no_saved_view", message: "This pool has no saved view yet." }, 404);
+      return json(deps.nativeMembership ? nativeAccountView(saved, membership) : saved);
+    }
     const [view, membership] = await Promise.all([
       home.view(isOwner, deps.views, url.searchParams.get("fresh") === "true", deps.now),
       identities(),

@@ -1,5 +1,12 @@
 import { ChangeReadRetry, type ChangeWatch, type ChangeReceipt } from "apps/client";
-import { topics, capacityTopics, versionOf, withRequests } from "./summary-snapshot.ts";
+import {
+  authorityOf,
+  capacityReads,
+  catchUp,
+  summaryReads,
+  versionOf,
+  withRequests,
+} from "./summary-snapshot.ts";
 import { unconfirmed } from "./pool-view.ts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PoolCapacityHistory } from "../capacity-contract.ts";
@@ -95,15 +102,30 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
       const finish = () => {
         if (--remaining !== 0) return;
         setReading((value) => (value === marker ? undefined : value));
-        if (id === pending.id && new Set(versions.values()).size > 1) current.request();
+        if (id !== pending.id) return;
+        // Parts read at different heads catch up: at once across a member or account change,
+        // once usage settles when only usage moved between them.
+        const due = catchUp(versions.values());
+        if (due === "now") current.request();
+        else if (due === "settle") current.request({ settle: true });
       };
       const publish = (next: typeof pieces, version: string) => {
         if (id !== pending.id) return;
         pieces = { ...pieces, ...next };
         for (const part of Object.keys(next) as (keyof typeof pieces)[])
           versions.set(part, version);
-        const { summary, capacity } = pieces;
+        const { summary } = pieces;
         if (summary === undefined) return;
+        // Capacity read under other members or accounts than the summary is never combined with
+        // it; it shows again once both are read under the same ones.
+        const summaryVersion = versions.get("summary");
+        const capacityVersion = versions.get("capacity");
+        const capacity =
+          summaryVersion !== undefined &&
+          capacityVersion !== undefined &&
+          authorityOf(summaryVersion) !== authorityOf(capacityVersion)
+            ? undefined
+            : pieces.capacity;
         const answered =
           summary.ok && summary.value.from === bounds.from && summary.value.to === bounds.to;
         setFailed(undefined);
@@ -194,7 +216,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
     let initial = true;
     let capacityPrimed = false;
     const capacity = api.changes().watch({
-      topics: capacityTopics,
+      ...capacityReads,
       confirmed: () => {
         // A data-free head check cannot settle a capacity read parked by hiding or failure.
         if (capacityNeedsRead.current) capacity.request();
@@ -207,6 +229,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
           (_value, _version, accepted) => {
             receipt = accepted;
           },
+          { dataFree: true },
         );
         if (!capacityPrimed) {
           capacityPrimed = true;
@@ -282,7 +305,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
     });
     capacityWatch.current = capacity;
     const current = api.changes().watch({
-      topics,
+      ...summaryReads,
       refresh: () => {
         const fresh = !initial;
         initial = false;
