@@ -88,7 +88,12 @@ if not receipt.exists():
     if args.verify_only:
         raise SystemExit('No export checkpoint to verify')
     # The watermark is read once, before any page, and every later invocation reuses it.
-    upper = int(remote(['--watermark'])['upper']) if args.upper == 'now' else int(args.upper)
+    if args.upper == 'now':
+        upper = int(remote(['--watermark'])['upper'])
+        # Paced like every other read: the first page waits its interval after the watermark.
+        time.sleep(args.interval)
+    else:
+        upper = int(args.upper)
     if upper > 9223372036854775807:
         raise SystemExit('Invalid source watermark')
     if upper < args.after:

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 const source = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const noSshCall = /ENOENT/;
 
 /**
  * A store like the old system's, a stand-in `ssh` that runs the reader here with every SQL
@@ -24,7 +25,7 @@ function fixture() {
 c=sqlite3.connect(sys.argv[1])
 c.execute('CREATE TABLE usage_events(id INTEGER PRIMARY KEY,event_hash TEXT,timestamp TEXT,provider TEXT,model TEXT,endpoint TEXT,service_tier TEXT,request_id TEXT,auth_index TEXT,api_key_hash TEXT,input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,cache_creation_tokens INTEGER,reasoning_tokens INTEGER,total_tokens INTEGER,latency_ms INTEGER,failed INTEGER,fail_status_code INTEGER,generate INTEGER,raw_json TEXT)')
 for n in range(1,202):
- c.execute('INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(n,format(n,'064x'),'2026-11-11T09:41:38.845934026Z','fixture','fixture','/v1/responses',None,'private-request','private-account','private-key',100,10,None,0,3,110,200,0,0,1,'private-payload'))
+ c.execute('INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(n,format(n,'064x'),'2026-01-01T00:00:00.000000001Z','fixture','fixture','/v1/responses',None,'private-request','private-account','private-key',100,10,None,0,3,110,200,0,0,1,'private-payload'))
 c.commit()
 c.close()
 `);
@@ -52,6 +53,7 @@ exec(compile(code, 'reader', 'exec'), {'__name__': '__main__'})
     `#!/usr/bin/env python3
 import os, shlex, sys
 command = shlex.split(sys.argv[-1])
+print('call', file=open(os.environ['STATEMENT_TRACE'] + '.ssh', 'a'))
 assert command[:6] == ['sudo', '-n', 'python3', '-I', '-B', '-'], command
 assert sys.argv[-3] == '--', sys.argv
 os.execvp('python3', ['python3', os.environ['READER_BOOTSTRAP']] + command[6:])
@@ -201,17 +203,24 @@ test("an export from the start keeps the first export's receipt shape", () => {
 test("a watermark that is not a whole number or 'now', or one below the start, is refused", () => {
   const f = fixture();
   try {
-    for (const [output, extra] of [
-      ["word", ["--upper", "latest"]],
-      ["negative", ["--upper", "-1"]],
-      ["unicode", ["--upper", "２０１"]],
-      ["below", ["--after", "300", "--upper", "now"]],
-      ["huge", ["--upper", "9223372036854775808"]],
-      ["before", ["--after", "-1", "--upper", "201"]],
+    // Refused on the operator's side, before anything reaches the host.
+    for (const [output, extra, message] of [
+      ["word", ["--upper", "latest"], "The watermark is a whole number or 'now'"],
+      ["negative", ["--upper", "-1"], "The watermark is a whole number or 'now'"],
+      ["unicode", ["--upper", "２０１"], "The watermark is a whole number or 'now'"],
+      ["huge", ["--upper", "9223372036854775808"], "The watermark is a whole number or 'now'"],
+      ["before", ["--after", "-1", "--upper", "201"], "Invalid bounded export parameters"],
     ] as const) {
       const result = f.run(output, [...extra]);
       assert.notEqual(result.status, 0, output);
+      assert.match(result.stderr, new RegExp(message), output);
     }
+    assert.throws(() => readFileSync(`${f.trace}.ssh`), noSshCall);
+    // One below the start needs the pinned watermark first: one read, then the refusal.
+    const below = f.run("below", ["--after", "300", "--upper", "now"]);
+    assert.notEqual(below.status, 0);
+    assert.match(below.stderr, /The watermark is below the start/);
+    assert.equal(readFileSync(`${f.trace}.ssh`, "utf8"), "call\n");
   } finally {
     rmSync(f.dir, { recursive: true, force: true });
   }
