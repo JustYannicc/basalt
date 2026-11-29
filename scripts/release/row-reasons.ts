@@ -251,18 +251,22 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
         ? `; dependencies or build configuration changed: ${listed(inputs)}`
         : "";
       const vite = Boolean(("props" in node ? (node.props as WorkerProps) : {}).vite);
+      const named = row.changedProps.length > 0 || row.bindings.length > 0;
       lines.push(
-        !bundle
-          ? `${row.fqn}: ${vite ? "a vite Worker is not built at plan time" : "the plan built no bundle for it"}, so which changed files reach it is not known`
-          : !sources.length
-            ? `${row.fqn}: its bundle's source map names no file in this checkout, so which changed files reach it is not known`
-            : reached.length
-              ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}`
-              : stamped
-                ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
-                : inputs.length
-                  ? `${row.fqn}: no changed source file reaches this Worker${configured}`
-                  : `${row.fqn}: no changed file reaches this Worker`,
+        !bundle && !vite && named
+          ? // Its row already says what changed; the plan bundles only a Worker it must diff by code.
+            `${row.fqn}: plans on the props and bindings its row names; the plan built no bundle for it`
+          : !bundle
+            ? `${row.fqn}: ${vite ? "a vite Worker is not built at plan time" : "the plan built no bundle for it"}, so which changed files reach it is not known`
+            : !sources.length
+              ? `${row.fqn}: its bundle's source map names no file in this checkout, so which changed files reach it is not known`
+              : reached.length
+                ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}`
+                : stamped
+                  ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
+                  : inputs.length
+                    ? `${row.fqn}: no changed source file reaches this Worker${configured}`
+                    : `${row.fqn}: no changed file reaches this Worker`,
       );
     }
     if (row.action === "update" && !row.changedProps.length && !row.bindings.length)
@@ -272,7 +276,7 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
 
   const lines = [
     changed
-      ? `Changed files since the deployed commit ${changed.deployed.slice(0, 12)}: ${changed.files.size}` +
+      ? `Changed files since the deployed commit ${changed.deployed.slice(0, 12)}: ${changed.files.size} (${changeCounts(changed.counts)})` +
         (changed.upstreamPin
           ? "; the upstream pin moved too, so prepared files no changed carry names can differ as well"
           : "")
@@ -293,6 +297,14 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
   }
   return lines;
 }
+
+/** The changed-file count by origin: "9 by commit, 3 per-release stamps", carries when any. */
+const changeCounts = (counts: ChangedFiles["counts"]) =>
+  [
+    `${counts.byCommit} by commit`,
+    ...(counts.fromCarries ? [`${counts.fromCarries} from changed carries`] : []),
+    `${counts.stamps} per-release ${counts.stamps === 1 ? "stamp" : "stamps"}`,
+  ].join(", ");
 
 /**
  * Which hash a Worker the provider alone changes differs in, State's value and the plan's, in the
