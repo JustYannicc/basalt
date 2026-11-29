@@ -31,6 +31,7 @@ export async function installRoutePeer(
   const peer: unknown =
     exports && typeof exports === "object" ? Reflect.get(exports, "PoolRoutePeer") : undefined;
   if (typeof peer !== "function" || !ctx.container) return;
+  const started = Date.now();
   let installed: Promise<boolean>;
   try {
     // Settled here, so an answer after the bound, success or failure, is never an unhandled rejection.
@@ -48,7 +49,14 @@ export async function installRoutePeer(
     timer = setTimeout(() => resolve(false), boundMs);
   });
   // Never fails the home-peer install beside it: without the intercept, tunnels are refused.
-  if (!(await Promise.race([installed, bound]))) console.error("POOL_ROUTE_PEER_INTERCEPT_PENDING");
+  if (await Promise.race([installed, bound]))
+    // One line per install that answered within the bound, so an install that ran shows up and
+    // one that never ran doesn't pass for a success. Its time only; nothing names a pool or route.
+    console.log(
+      "POOL_ROUTE_PEER_INTERCEPT_INSTALLED",
+      JSON.stringify({ ms: Date.now() - started }),
+    );
+  else console.error("POOL_ROUTE_PEER_INTERCEPT_PENDING");
   clearTimeout(timer);
 }
 
