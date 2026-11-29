@@ -162,8 +162,20 @@ function ForecastRow({
       </div>
       {forecast?.status === "available" ? (
         <>
-          <Week label="This week" lines={projectionLines(forecast.thisWeek, metric, coverage)} />
-          <Week label="Next week" lines={projectionLines(forecast.nextWeek, metric, coverage)} />
+          <Week
+            label="This week"
+            lines={projectionLines(forecast.thisWeek, metric, {
+              ...coverage,
+              asOf: forecast.calculatedAt,
+            })}
+          />
+          <Week
+            label="Next week"
+            lines={projectionLines(forecast.nextWeek, metric, {
+              ...coverage,
+              asOf: forecast.calculatedAt,
+            })}
+          />
           <div className="max-[720px]:hidden">
             <WeekBars forecast={forecast} color={color} />
           </div>
@@ -211,6 +223,7 @@ export function SummaryForecasts({
   const coverage = {
     gapDays: summary.historyCoverage.gapDays,
     today: zurichDay(summary.to),
+    to: summary.to,
   };
   // The 8-in-10 claim is the producer's interval, so it is made only where a range is shown.
   const ranged = shown.some(
@@ -269,7 +282,13 @@ export function SummaryForecasts({
           </ul>
           {method?.status === "available" && (
             <p className="border-t px-4 pt-2.5 pb-3 text-xs text-muted-foreground text-pretty">
-              {methodNote(method, metric, formatMoment(method.calculatedAt, readerFormat))}
+              {methodNote(
+                method,
+                metric,
+                Date.parse(method.calculatedAt) < Date.parse(summary.to) - 60_000
+                  ? `from records through ${formatDayMonth(zurichDay(Date.parse(method.calculatedAt) - 1))}; today is projected`
+                  : formatMoment(method.calculatedAt, readerFormat),
+              )}
             </p>
           )}
         </div>

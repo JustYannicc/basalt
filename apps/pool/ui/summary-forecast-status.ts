@@ -121,6 +121,17 @@ const noValue: Record<Metric, string> = {
 export interface ProjectionCoverage {
   readonly gapDays: readonly string[];
   readonly today: string;
+  /** When the forecast was made; earlier than the read's end, "so far" stops at that point. */
+  readonly asOf?: string;
+  readonly to?: string;
+}
+
+/** The last whole day a "so far" figure covers, when the forecast was made before the read's end. */
+function soFarThrough(coverage?: ProjectionCoverage) {
+  if (coverage?.asOf === undefined || coverage.to === undefined) return null;
+  const asOf = Date.parse(coverage.asOf);
+  // The producer forecasts as of today's start while today is still being captured.
+  return asOf < Date.parse(coverage.to) - 60_000 ? zurichDay(asOf - 1) : null;
 }
 
 /**
@@ -131,8 +142,14 @@ export interface ProjectionCoverage {
 function withheld(projection: UsageProjection, metric: Metric, coverage?: ProjectionCoverage) {
   const from = projection.from.slice(0, 10);
   const through = projection.through.slice(0, 10);
+  // A forecast made as of today's start never waits on today, so today can't be the reason.
+  const startOfToday = soFarThrough(coverage) !== null;
   const gaps = (coverage?.gapDays ?? []).filter(
-    (day) => day >= from && day < through && day <= (coverage?.today ?? day),
+    (day) =>
+      day >= from &&
+      day < through &&
+      day <= (coverage?.today ?? day) &&
+      !(startOfToday && day === coverage?.today),
   );
   if (coverage !== undefined && gaps.includes(coverage.today))
     return "shows once today is fully recorded";
@@ -153,9 +170,10 @@ export function projectionLines(
     projection.low !== null && projection.high !== null
       ? `${formatShort(metric, projection.low)} – ${formatShort(metric, projection.high)}`
       : null;
+  const through = soFarThrough(coverage);
   const soFar =
     projection.actual !== null && projection.actual > 0
-      ? `${formatShort(metric, projection.actual)} so far`
+      ? `${formatShort(metric, projection.actual)} so far${through === null ? "" : `, to ${formatDayMonth(through)}`}`
       : null;
   return {
     value: `~${formatShort(metric, projection.median)}`,

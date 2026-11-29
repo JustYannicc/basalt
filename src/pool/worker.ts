@@ -25,6 +25,10 @@ import { readPoolHistorySnapshot } from "./model-history/change-revisions.ts";
 import { creditRoutingPaths, handleCreditRouting } from "./credit-routing-http.ts";
 export { PoolRuntime, PoolRuntimeBlue, PoolRuntimeGreen } from "./runtime-do.worker.ts";
 export { PoolHomePeer } from "./home-peer.worker.ts";
+export { RouteGateway } from "../route/gateway.worker.ts";
+import { routeAcquisition, type RouteGateway } from "../route/gateway.worker.ts";
+import { routeAcquisitionPath } from "../route/acquisition-contract.ts";
+export { PoolRoutePeer } from "../route/pool-peer.worker.ts";
 import type { PoolRuntime } from "./runtime-do.worker.ts";
 import { RuntimeHomePeerTransport } from "./home-peer.worker.ts";
 import { handleHomePeerUpgrade, homePeerPath } from "./home-peer-transport.ts";
@@ -142,6 +146,8 @@ import { captureAllowanceExpiry, captureError } from "../telemetry/sentry.ts";
 import { brand } from "../../brand.ts";
 import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
 import { importRemovalPath } from "./import-removal/contract.ts";
+import { importCompletionOpsPath } from "./model-history/import-completion-ops-paths.ts";
+import { handleImportCompletionOps } from "./model-history/import-completion-ops.ts";
 import { ImportRemoval } from "./import-removal/operation.ts";
 import { handleImportRemoval } from "./import-removal/http.ts";
 import { removalSnapshot } from "./import-removal/snapshot.ts";
@@ -180,6 +186,8 @@ export interface PoolEnvironment extends TelemetryEnv, SentryEnv, HandoffEnviron
   PoolRuntime?: DurableObjectNamespace<PoolRuntime>;
   PoolRuntimeBlue?: DurableObjectNamespace<PoolRuntime>;
   PoolRuntimeGreen?: DurableObjectNamespace<PoolRuntime>;
+  /** The per-route gateway; absent until its class is declared (src/route/deployment.ts). */
+  RouteGateway?: DurableObjectNamespace<RouteGateway>;
   POOL_BLUE_APPLICATION_ID?: string;
   POOL_BLUE_IMAGE_HASH?: string;
   POOL_GREEN_APPLICATION_ID?: string;
@@ -200,8 +208,6 @@ export interface PoolEnvironment extends TelemetryEnv, SentryEnv, HandoffEnviron
   POOL_AVAILABILITY_TARGET?: string;
   POOL_AUTOMATIC_RECOVERY_TARGET?: string;
   TOOLS_SERVICE: Fetcher;
-  /** P2's per-route gateway; absent until that class is bound. */
-  RouteGateway?: DurableObjectNamespace;
 }
 
 let controllerConstructions = 0;
@@ -1497,6 +1503,14 @@ export async function handlePoolWorkerRequest(
     callController(forwarded, env, receivedAt, defer, readmit);
   request = followsCaller(stripModelLifetimeRequest(request));
   const pathname = new URL(request.url).pathname;
+  // The production-ops lane's signed certificate operation; it needs only the history database.
+  if (pathname === importCompletionOpsPath)
+    return handleImportCompletionOps(
+      request,
+      env.POOL_AUTH_DATABASE?.connectionString,
+      env.POOL_APP_SIGNING_KEY,
+      `https://${brand.host}`,
+    );
   if (pathname === bulkImportPath)
     return routeBulkImport(request, {
       signingKey: env.POOL_APP_SIGNING_KEY,
@@ -1520,6 +1534,7 @@ export async function handlePoolWorkerRequest(
         return resumed;
       },
     );
+  if (pathname === routeAcquisitionPath) return routeAcquisition(request, env);
   // Answered here, without waking the container.
   if (pathname === poolReleasePath)
     return poolRelease(request, env, undefined, () => singleton(env).imageReleaseReady());

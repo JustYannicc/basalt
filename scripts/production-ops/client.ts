@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { signEnvelope } from "../../src/pool/token.ts";
 import { canonical, hash } from "./artifact.ts";
+import { importCompletionOperation } from "./import-completion.ts";
+import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
 import { failure, failureReceipt, OperationFailure } from "./failure.ts";
 import {
   importRecoveryName,
@@ -37,6 +39,8 @@ export async function productionOperation(
     !/^[a-z0-9][a-z0-9-]{0,127}$/.test(input.selection)
   )
     throw new OperationFailure(failure("config", "config"));
+  // Its request holds no organization and nothing it answers is encrypted.
+  if (input.selection === importCompletionOpsName) return importCompletionOperation(input, fetcher);
   const recovery = input.selection === importRecoveryName;
   const removal = recovery || input.selection === importRemovalName;
   const action =

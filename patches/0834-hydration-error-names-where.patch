@@ -1,0 +1,63 @@
+diff --git a/apps/hosted/self-host/web/src/client.tsx b/apps/hosted/self-host/web/src/client.tsx
+--- a/apps/hosted/self-host/web/src/client.tsx
++++ b/apps/hosted/self-host/web/src/client.tsx
+@@ -5,6 +5,7 @@ import { BrowserTelemetry } from "@executor-js/telemetry/browser";
+ import { RouterProvider } from "@tanstack/react-router";
+ import { hydrateStart } from "@tanstack/react-start/client";
+ import { hydrateRoot } from "react-dom/client";
++import { recoverableErrorHandler } from "./implementation/hydration-report.ts";
+ 
+ // Start page-owned listeners independently of component query lifetimes.
+ void PageTelemetry.runPromise(
+@@ -29,4 +30,6 @@ if (import.meta.hot)
+   import.meta.hot.dispose(() => {
+     void PageTelemetry.dispose().catch((error) => console.error(error));
+   });
+-hydrateRoot(document, <RouterProvider router={router} />);
++hydrateRoot(document, <RouterProvider router={router} />, {
++  onRecoverableError: recoverableErrorHandler(reportError),
++});
+diff --git a/apps/hosted/self-host/web/src/implementation/hydration-report.ts b/apps/hosted/self-host/web/src/implementation/hydration-report.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/self-host/web/src/implementation/hydration-report.ts
+@@ -0,0 +1,39 @@
++/**
++ * A recoverable React error, such as a hydration mismatch, reported as a page error that names
++ * only React's code, the mismatch's kind and the component stack's element and component names.
++ * A development build's message can quote the server's and the client's text, so the message is
++ * cut to those three; the page's text and attribute values never leave in it. The original error
++ * stays as the report's cause, and an error React did not code is reported unchanged.
++ */
++export const recoverableErrorReport = (
++  error: unknown,
++  componentStack: string | null | undefined,
++): unknown => {
++  const message = error instanceof Error ? error.message : String(error);
++  const code =
++    /^Minified React error #(\d+)/u.exec(message)?.[1] ??
++    /react\.dev\/errors\/(\d+)/u.exec(message)?.[1] ??
++    (message.startsWith("Hydration failed because") ? "418" : undefined);
++  if (code === undefined) return error;
++  const kind =
++    /args\[\]=(HTML|text)/u.exec(message)?.[1] ??
++    /^Hydration failed because the server rendered (HTML|text)/u.exec(message)?.[1] ??
++    "unknown";
++  const names: string[] = [];
++  for (const line of (componentStack ?? "").split("\n")) {
++    // A V8 frame names its element or component before " (" or at the line's end; an anonymous
++    // frame starts with its location instead, and names nothing.
++    const name = /^\s*at (?:async )?([\w$.-]+)(?: \(|$)/u.exec(line)?.[1];
++    if (name !== undefined && names.at(-1) !== name) names.push(name);
++  }
++  return new Error(
++    `Minified React error #${code} (${kind}) at ${names.slice(0, 40).join(" < ") || "an unknown component"}`,
++    { cause: error },
++  );
++};
++
++/** React's own reporting, kept: the page still records each error, now with where it happened. */
++export const recoverableErrorHandler =
++  (report: (error: unknown) => void) =>
++  (error: unknown, info: { readonly componentStack?: string | null | undefined }) =>
++    report(recoverableErrorReport(error, info.componentStack));

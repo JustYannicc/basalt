@@ -5,6 +5,11 @@ import {
   removalDiagnostic,
   type RemovalDiagnostic,
 } from "../../src/pool/import-removal/diagnostic.ts";
+import {
+  completionDifferences,
+  type CompletionDifference,
+} from "../../src/pool/model-history/import-completion-contract.ts";
+import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 
 const categories = [
   "config",
@@ -162,6 +167,52 @@ const retainedReadDiagnostic = (value: unknown): RetainedReadDiagnostic | undefi
   };
 };
 
+const completionReasons = [
+  "request_invalid",
+  "previous_mismatch",
+  "unauthenticated",
+  "go_mismatch",
+  "live_source",
+  "differences",
+  "reconciling",
+  "source_changed",
+  "readback",
+  "unreachable",
+  "unavailable",
+] as const;
+export type CompletionReason = (typeof completionReasons)[number];
+/** Import completion's refusal: a fixed reason, and the route's own differences when it named them. */
+interface CompletionDiagnostic {
+  readonly reason: CompletionReason;
+  readonly differences?: readonly CompletionDifference[];
+  readonly ranges?: number;
+}
+const completionDiagnostic = (value: unknown): CompletionDiagnostic | undefined => {
+  if (typeof value !== "object" || value === null) return;
+  const row = value as Record<string, unknown>;
+  const reason = completionReasons.find((entry) => entry === row.reason);
+  if (!reason) return;
+  let differences: CompletionDifference[] | undefined;
+  try {
+    differences =
+      row.differences === undefined ? undefined : completionDifferences(row.differences);
+  } catch {
+    differences = undefined;
+  }
+  const ranges =
+    typeof row.ranges === "number" &&
+    Number.isSafeInteger(row.ranges) &&
+    row.ranges >= 0 &&
+    row.ranges <= reconcileRanges
+      ? row.ranges
+      : undefined;
+  return {
+    reason,
+    ...(differences === undefined ? {} : { differences }),
+    ...(ranges === undefined ? {} : { ranges }),
+  };
+};
+
 export interface FailureReceipt {
   readonly format: "basalt-production-ops-failure-v1";
   readonly category: (typeof categories)[number];
@@ -178,6 +229,7 @@ export interface FailureReceipt {
   readonly homeCode?: RemovalDiagnostic["homeCode"];
   readonly source?: SourceRefusal;
   readonly retainedRead?: RetainedReadDiagnostic;
+  readonly completion?: CompletionDiagnostic;
   readonly reasonCode?:
     | (typeof retainedReasonCodes)[number]
     | (typeof poolAssociationRepairReasons)[number]
@@ -218,6 +270,7 @@ export function failureReceipt(value: unknown): FailureReceipt | undefined {
   const source = category === "refused" ? sourceRefusal(row.source) : undefined;
   const retainedRead =
     category === "refused" ? retainedReadDiagnostic(row.retainedRead) : undefined;
+  const completion = completionDiagnostic(row.completion);
   return {
     format: "basalt-production-ops-failure-v1",
     category,
@@ -229,6 +282,7 @@ export function failureReceipt(value: unknown): FailureReceipt | undefined {
     ...removal,
     ...(source === undefined ? {} : { source }),
     ...(retainedRead === undefined ? {} : { retainedRead }),
+    ...(completion === undefined ? {} : { completion }),
   };
 }
 
