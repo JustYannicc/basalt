@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import ast
+import base64
+import hashlib
 import json
 import os
+import pathlib
 import socket
 import struct
 import threading
 import unittest
 from unittest.mock import patch
 
-from .home_peer import peer_port, pipe_peer
-from .home_peer_wire import CHUNK, WINDOW, PeerRefused, PeerWire
+from .home_peer import HomePeers, peer_port, pipe_peer
+from .home_peer_wire import CHUNK, PEER_HOST, WINDOW, PeerRefused, PeerWire
 from .home_identity import HomeIdentity
 from .pool_contract import cluster_yaml
 
@@ -154,6 +158,96 @@ class HomePeerTests(unittest.TestCase):
         send_frame(server, 2, b"home-bytes")
         self.assertEqual(wire.receive(), (2, b"home-bytes"))
         self.assertEqual(receive_client(server), (10, b"heartbeat"))
+
+
+RELAYS = ("home_peer.py", "home_peer_wire.py", "route_peer.py")
+
+
+def nodelay(connection: socket.socket) -> bool:
+    return connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+
+
+def called(node: ast.AST, name: str) -> bool:
+    return isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Attribute) and node.func.attr == name)
+        or (isinstance(node.func, ast.Name) and node.func.id == name)
+    )
+
+
+class ForwardingSocketTests(unittest.TestCase):
+    def test_the_relay_to_its_own_home_sends_each_write_at_once(self):
+        home = socket.create_server(("127.0.0.1", 0))
+        listener = socket.create_server(("127.0.0.1", 0))
+        for server in (home, listener):
+            self.addCleanup(server.close)
+        node = socket.create_connection(listener.getsockname(), timeout=10)
+        local, _ = listener.accept()
+        dial = socket.create_connection
+        opened: list[socket.socket] = []
+
+        def to_home(address, timeout=None):
+            if address != ("127.0.0.1", 8329):
+                return dial(address, timeout=timeout)
+            opened.append(dial(home.getsockname(), timeout=timeout))
+            return opened[-1]
+
+        with patch("socket.create_connection", to_home):
+            relay = threading.Thread(target=HomePeers(1).serve, args=(local, 1), daemon=True)
+            relay.start()
+            served, _ = home.accept()
+        with served:
+            node.sendall(b"*1\r\n$4\r\nPING\r\n")
+            self.assertEqual(exact(served, 14), b"*1\r\n$4\r\nPING\r\n")
+            self.assertEqual(len(opened), 1)
+            self.assertEqual((nodelay(local), nodelay(opened[0])), (True, True))
+        node.close()
+        relay.join(5)
+
+    def test_the_wire_to_another_cell_sends_each_write_at_once(self):
+        gateway = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(gateway.close)
+
+        def upgrade() -> None:
+            connection, _ = gateway.accept()
+            with connection:
+                request = connection.makefile("rb")
+                key = next(line.split(b":", 1)[1].strip() for line in iter(request.readline, b"\r\n")
+                           if line.lower().startswith(b"sec-websocket-key:"))
+                accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+                connection.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                                   b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+                connection.recv(1)
+
+        threading.Thread(target=upgrade, daemon=True).start()
+        dial = socket.create_connection
+
+        def to_gateway(address, timeout=None):
+            return dial(gateway.getsockname() if address == (PEER_HOST, 80) else address, timeout=timeout)
+
+        with patch("socket.create_connection", to_gateway):
+            wire = PeerWire.connect(2)
+        self.addCleanup(wire.close)
+        self.assertTrue(nodelay(wire.connection))
+
+    def test_every_socket_a_relay_opens_or_accepts_goes_through_forwarding(self):
+        # A connect or accept added to a relay later must send each write at once too.
+        here = pathlib.Path(__file__).parent
+        for name in RELAYS:
+            tree = ast.parse((here / name).read_text())
+            nodes = list(ast.walk(tree))
+            wrapped = [call.args[0] for call in nodes if called(call, "forwarding") and call.args]
+            for node in nodes:
+                if called(node, "create_connection"):
+                    self.assertTrue(any(node is argument for argument in wrapped),
+                                    f"{name}:{node.lineno} connects without forwarding()")
+                if isinstance(node, ast.FunctionDef) and node.name == "serve":
+                    accepted = node.args.args[1].arg
+                    inside = [call.args[0] for call in ast.walk(node) if called(call, "forwarding") and call.args]
+                    self.assertTrue(any(isinstance(argument, ast.Name) and argument.id == accepted for argument in inside),
+                                    f"{name}:{node.lineno} serves {accepted} without forwarding()")
+            accepts = sum(called(node, "accept") for node in nodes)
+            serves = sum(isinstance(node, ast.FunctionDef) and node.name == "serve" for node in nodes)
+            self.assertEqual(accepts, serves, f"{name}: an accepted socket that no serve() takes")
 
 
 if __name__ == "__main__":
