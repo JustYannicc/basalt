@@ -62,6 +62,9 @@ export type RangeChoice =
   | { readonly kind: "days"; readonly days: RangeDays }
   | { readonly kind: "since"; readonly first: string };
 
+/** The approved mock opens on 90 days, where the forecast and a usual week both show. */
+export const defaultRange: RangeChoice = { kind: "days", days: 90 };
+
 export const rangeKey = (choice: RangeChoice) =>
   choice.kind === "days" ? String(choice.days) : `since ${choice.first}`;
 
@@ -210,7 +213,33 @@ export function cacheShare(groups: readonly UsageSummaryGroup[]) {
       cache += Number(tokens.cacheRead.sum);
       all += Number(tokens.total.sum);
     }
-  return { share: all > 0 ? cache / all : null, partial };
+  // Fresh tokens are the same counted buckets' tokens not read from cache.
+  return { share: all > 0 ? cache / all : null, fresh: all - cache, partial };
+}
+
+const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/**
+ * The weekday with the highest average over the days that have a value, or null without any.
+ * A tie goes to the earlier day of the week, Monday first.
+ */
+export function busiestWeekday(days: readonly Day[]): string | null {
+  const sums = new Map<number, { total: number; days: number }>();
+  for (const day of days) {
+    const value = dayTotal(day);
+    if (value === null) continue;
+    const weekday = new Date(`${day.day}T12:00:00Z`).getUTCDay();
+    const entry = sums.get(weekday) ?? { total: 0, days: 0 };
+    sums.set(weekday, { total: entry.total + value, days: entry.days + 1 });
+  }
+  let best: { weekday: number; average: number } | null = null;
+  for (const weekday of [1, 2, 3, 4, 5, 6, 0]) {
+    const entry = sums.get(weekday);
+    if (!entry) continue;
+    const average = entry.total / entry.days;
+    if (best === null || average > best.average) best = { weekday, average };
+  }
+  return best === null || best.average <= 0 ? null : weekdays[best.weekday]!;
 }
 
 /** Runs of consecutive known values; an unknown day breaks the line instead of reading as zero. */
@@ -422,8 +451,14 @@ export function heatHours(summary: PoolUsageSummaryResult["heatmap"]) {
  * Failures worth an alert now: real failures in the last hour. A 499 is a client that hung up,
  * never the pool failing, so it is dropped even if a producer reports it.
  */
-export function incident(incidents: PoolUsageSummaryResult["incidents"]) {
+/** An incident read older than this no longer describes "right now"; the line hides until a new one. */
+export const incidentFreshMs = 5 * 60_000;
+
+export function incident(incidents: PoolUsageSummaryResult["incidents"], now?: number) {
   if (incidents.status === "unavailable") return { state: "unknown" as const };
+  // Failures only reach the page through a re-read; without one the hour moves on.
+  if (now !== undefined && now - Date.parse(incidents.to) > incidentFreshMs)
+    return { state: "unknown" as const };
   const failures = incidents.failures
     .filter((failure) => failure.status !== 499)
     .sort((a, b) => b.count - a.count);

@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-pool-ownership-population",
+  "file": "0811-pool-ownership-population.patch",
+  "content_sha256": "c62ff72b637c8a0a74ed117c20c46eab4ed82ce5d2aa899bf993872678192492",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}

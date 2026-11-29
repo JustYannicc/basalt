@@ -31,6 +31,17 @@ export const fleetEnvironment = (declared: boolean): Record<string, string | und
     ? { POOL_FLEET_BUILD: "true", POOL_FLEET_CLASSES: undefined }
     : { POOL_FLEET_BUILD: undefined, POOL_FLEET_CLASSES: "absent" };
 
+/**
+ * The route gateway's class is declared only by its own release policy. Once PoolWorker hosts it,
+ * every deploy keeps it declared, or the plan would drop the class and refuse; until then it is
+ * absent, whatever the stack's own default is, as the fleet's classes are.
+ */
+export const routeGatewayEnvironment = (
+  hosted: readonly string[],
+): Record<string, string | undefined> => ({
+  ROUTE_GATEWAY_CLASS: hosted.includes("RouteGateway") ? "declared" : "absent",
+});
+
 type Wire = { type?: unknown; className?: unknown; scriptName?: unknown };
 type Binding = { sid?: string; action?: string; data?: unknown };
 type State = {
@@ -326,6 +337,7 @@ async function main() {
   );
   const declared = classesDeclared(values["fleet-classes"] === true, hosted);
   assignEnvironment(process.env, fleetEnvironment(declared));
+  assignEnvironment(process.env, routeGatewayEnvironment(hosted));
 
   // Second session plans and applies: the snapshot holds this session's providers.
   const { serving, applied, creating, rebind } = await run(
@@ -403,6 +415,19 @@ async function main() {
         forward: forward.map(({ fqn }) => fqn),
       };
       yield* print(`Plan digest: ${planDigest(reading)}`);
+      // Why the rows plan, past their names: read after the digest from what the plan holds, and
+      // only printed, so nothing above or the deploy's comparison depends on it.
+      const { planReasonLines } = yield* Effect.promise(() => import("./release/row-reasons.ts"));
+      for (const line of yield* Effect.promise(() =>
+        planReasonLines({
+          snapshot: snapshot as never,
+          rows: changed as never,
+          // The checkout: `root` here is the root container's row.
+          root: fileURLToPath(new URL("../", import.meta.url)),
+          candidate,
+        }),
+      ))
+        yield* print(`- why: ${line}`);
       const serving: { fqn: string; script: string; version: string }[] = [];
       if (mode === "plan") return { serving, applied: false, creating: created.length > 0, rebind };
       // Nothing has been written yet: the backup, the re-points and the apply all come after this.

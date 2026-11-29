@@ -37,9 +37,9 @@ globals.document ??= {
   addEventListener() {},
   removeEventListener() {},
 };
-const { Atom, AtomRegistry, AsyncResult } = await effectModule("./reactivity");
-const { Cause } = await effectModule(".");
-const { changeProtected } = await import(pathToFileURL(signalPath).href);
+const { Atom, AtomRegistry, AsyncResult, Hydration } = await effectModule("./reactivity");
+const { Cause, Schema } = await effectModule(".");
+const { changeProtected, finishDocumentHydration } = await import(pathToFileURL(signalPath).href);
 
 const ORGANIZATION = "org-a";
 const STREAM = `/api/organizations/${ORGANIZATION}/changes`;
@@ -76,7 +76,14 @@ function backend() {
     ["accounts", "1"],
     ["session", "1"],
   ]);
-  const state = { identity: "viewer-a", streamOpens: 0, currentReads: 0, urls: [] as string[] };
+  const state = {
+    identity: "viewer-a",
+    streamOpens: 0,
+    currentReads: 0,
+    urls: [] as string[],
+    /** Runs on every head read before it answers, as another writer committing would. */
+    beforeCurrent: undefined as (() => void) | undefined,
+  };
   const streams: Array<{
     controller: ReadableStreamDefaultController<Uint8Array>;
     closed: boolean;
@@ -114,6 +121,7 @@ function backend() {
     const sent = revisions();
     await hold;
     await gate;
+    state.beforeCurrent?.();
     return new Response(
       JSON.stringify({ revisions: hold ? sent : revisions(), identity: state.identity }),
       {
@@ -133,6 +141,8 @@ function backend() {
     fetch,
     streamOpen: (index = -1) => streams.at(index)?.closed === false,
     send,
+    /** The server's keep-alive comment on the open stream. */
+    heartbeat: (index = -1) => streams.at(index)?.controller.enqueue(encoder.encode(": ping\n\n")),
     handshake: (index = -1) =>
       send(index, "current", {
         kind: "current",
@@ -354,6 +364,54 @@ test("two registries on one atom each refresh only themselves", async (t) => {
   assert.equal(b.current().waiting, false);
   a.stop();
   b.stop();
+});
+
+test("the browser never writes the server's give-up line, for a failed read or one in flight", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const warnings = t.mock.method(console, "warn");
+  const gaveUp = () =>
+    warnings.mock.calls.filter(
+      ({ arguments: [message] }) => message === "Dashboard committed read gave up",
+    );
+  const src = source();
+  const atom = changeProtected(ORGANIZATION, ["accounts"])(src.atom);
+  const registry = AtomRegistry.make();
+  const view = mount(registry, atom);
+  await flush();
+  server.handshake();
+  await flush();
+  src.loads.at(-1)!.resolve("fresh-1");
+  await flush();
+  for (let revision = 2; revision <= 4; revision++) {
+    server.commit("accounts", String(revision));
+    await flush();
+    server.heads.set("accounts", String(revision + 10));
+    src.loads.at(-1)!.resolve(`moving-${revision}`);
+    await flush();
+  }
+  assert.ok(
+    view.values.some(
+      (value) => value._tag === "Failure" && errorTag(value) === "ChangeRefreshFailed",
+    ),
+    "the browser's read gave up",
+  );
+  // Heads that answer without an identity cannot be used either.
+  Reflect.deleteProperty(server.state, "identity");
+  const failures = view.values.length;
+  server.commit("accounts", "5");
+  await flush();
+  src.loads.at(-1)!.resolve("unreadable");
+  await flush();
+  assert.ok(
+    view.values.slice(failures).some((value) => value._tag === "Failure"),
+    "the read without an identity gave up",
+  );
+  server.state.identity = "viewer-a";
+  server.commit("accounts", "20");
+  await flush();
+  // The registry ends while that read waits for its body.
+  registry.dispose();
+  assert.deepEqual(gaveUp(), []);
 });
 
 test("a write while a read is in flight never publishes its body", async (t) => {
@@ -710,5 +768,226 @@ test("pool-scoped protected reads ignore unrelated and duplicate revisions and c
   server.commit("pool-usage", "3");
   await flush();
   assert.equal(src.loads.length, 3);
+  view.stop();
+});
+
+/**
+ * A read whose value came with the server's document: the registry holds the server's accepted
+ * body and receipt for it, as hydration leaves them, at the backend's current heads unless the
+ * server read it at an older `accounts` head.
+ */
+function hydratedRead(registry: RegistryType.AtomRegistry, body: string, accounts = "1") {
+  const key = `fixture-document-read:${body}`;
+  const src = source();
+  const read = src.atom.pipe(
+    Atom.serializable({ key, schema: AsyncResult.Schema({ success: Schema.String }) }),
+  );
+  Hydration.hydrate(registry, [
+    {
+      "~effect/reactivity/Hydration/DehydratedAtom": true,
+      key: `hosted:accepted:${key}`,
+      value: {
+        body: { _tag: "Success", value: body, waiting: false, timestamp: 1_000_000 },
+        receipt: {
+          revisions: [
+            { topic: "accounts", resource: ORGANIZATION, revision: accounts },
+            { topic: "session", resource: ORGANIZATION, revision: "1" },
+          ],
+          identity: "viewer-a",
+        },
+      },
+      dehydratedAt: 1_000_000,
+    },
+  ]);
+  return { atom: changeProtected(ORGANIZATION, ["accounts"])(read), loads: src.loads };
+}
+
+test("until the document has hydrated, a server-rendered read shows the server's value every time it is evaluated", async (t) => {
+  const { flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body");
+  const first = mount(registry, read.atom);
+  assert.equal(bodies(first.values)[0], "server body");
+  first.stop();
+  await flush();
+  // Dropped and evaluated again before the change feed has said anything.
+  const again = mount(registry, read.atom);
+  assert.equal(again.values[0]?._tag, "Success", "no loading state");
+  assert.equal(bodies(again.values)[0], "server body");
+  again.stop();
+});
+
+test("while the document hydrates, a read evaluated again after a newer head still shows the server's value", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body");
+  const first = mount(registry, read.atom);
+  await flush();
+  server.handshake();
+  await flush();
+  // A newer head makes the mounted read refresh; the page then evaluates it again.
+  server.commit("accounts", "2");
+  await flush();
+  first.stop();
+  await flush();
+  const again = mount(registry, read.atom);
+  assert.equal(
+    bodies(again.values)[0],
+    "server body",
+    "the server's value stays until its refresh is accepted",
+  );
+  again.stop();
+});
+
+test("once the document has hydrated, a read unmounted before the handshake waits for confirmation", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body");
+  const first = mount(registry, read.atom);
+  await flush();
+  first.stop();
+  await flush();
+  finishDocumentHydration(registry);
+  const again = mount(registry, read.atom);
+  await flush();
+  assert.deepEqual(bodies(again.values), [], "nothing shows before the feed confirms it");
+  server.handshake();
+  await flush();
+  assert.equal(again.current().value, "server body", "confirmed, the held value shows again");
+  again.stop();
+});
+
+test("once the document has hydrated, a read whose feed closed before its handshake waits for confirmation", async (t) => {
+  const { flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body");
+  const first = mount(registry, read.atom);
+  await flush();
+  first.stop();
+  await flush();
+  // Nothing watches the feed any more, so it closes without ever having been live.
+  t.mock.timers.tick(1_000);
+  await flush();
+  finishDocumentHydration(registry);
+  const again = mount(registry, read.atom);
+  assert.deepEqual(bodies(again.values), [], "nothing shows before the feed confirms it");
+  again.stop();
+});
+
+test("while the document hydrates, a read whose refresh was accepted keeps showing it when evaluated again", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body");
+  const first = mount(registry, read.atom);
+  await flush();
+  server.handshake();
+  await flush();
+  // A newer head: the mounted read refreshes, and its new body is accepted before hydration ends.
+  server.commit("accounts", "2");
+  await flush();
+  read.loads.at(-1)!.resolve("refreshed body");
+  await flush();
+  assert.equal(first.current().value, "refreshed body");
+  first.stop();
+  await flush();
+  // Another head moves while it is unmounted, so the next reader is not confirmed at once.
+  server.commit("accounts", "3");
+  await flush();
+  const again = mount(registry, read.atom);
+  assert.equal(again.values[0]?._tag, "Success", "no loading state");
+  assert.equal(bodies(again.values)[0], "refreshed body");
+  again.stop();
+});
+
+test("a document that never finishes hydrating stops counting as hydrating after ten seconds", async (t) => {
+  const { flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body");
+  const first = mount(registry, read.atom);
+  await flush();
+  first.stop();
+  await flush();
+  // Its load never comes; past the ceiling, a remounted read waits for confirmation again.
+  t.mock.timers.tick(10_001);
+  await flush();
+  const again = mount(registry, read.atom);
+  assert.deepEqual(bodies(again.values), [], "nothing shows before the feed confirms it");
+  again.stop();
+});
+
+test("a read the server rendered behind moving heads shows the server's value, then reads again once, quietly", async (t) => {
+  const { server, flush, mount } = setup(t);
+  // The server read its body after the accounts head at 1, and the head moved on to 4.
+  server.heads.set("accounts", "4");
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body", "1");
+  const view = mount(registry, read.atom);
+  await flush();
+  finishDocumentHydration(registry);
+  server.handshake();
+  await flush();
+  assert.equal(read.loads.length, 1, "the feed marked the read behind and read it again");
+  read.loads[0]!.resolve("current body");
+  await flush();
+  assert.equal(view.current().value, "current body");
+  assert.equal(view.current().waiting, false);
+  assert.equal(bodies(view.values)[0], "server body", "the page opens with the server's value");
+  assert.ok(
+    view.values.every((value) => value._tag === "Success"),
+    "the page never drops to loading or shows a failure while it reads again",
+  );
+  // Nothing moves any more: no further read, whatever time passes.
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(read.loads.length, 1);
+  view.stop();
+});
+
+test("a read the server rendered behind, whose heads keep moving, reads again once and then only on the feed's bounded reconfirmations", async (t) => {
+  const { server, flush, mount } = setup(t);
+  server.heads.set("accounts", "4");
+  const registry = AtomRegistry.make();
+  const read = hydratedRead(registry, "server body", "1");
+  const view = mount(registry, read.atom);
+  await flush();
+  finishDocumentHydration(registry);
+  // From now on another writer commits with every head read, and no hint reaches the page.
+  let head = 4;
+  server.state.beforeCurrent = () => server.heads.set("accounts", String(++head));
+  const reads = server.state.currentReads;
+  server.handshake();
+  await flush();
+  for (const load of read.loads) load.resolve("moving body");
+  await flush();
+  for (let index = 0; index < 5; index++) {
+    for (const load of read.loads) load.resolve("moving body");
+    await flush();
+  }
+  const once = { loads: read.loads.length, heads: server.state.currentReads - reads };
+  assert.equal(once.heads, 6, "one refresh: three attempts, each reading the heads twice");
+  assert.equal(once.loads, 3, "each attempt read the body once");
+  assert.ok(
+    view.values.every((value) => bodies([value]).length > 0),
+    "the server's value stays on the page, under a failure that says it is not confirmed",
+  );
+  assert.equal(errorTag(view.current()), "ChangeRefreshFailed");
+  assert.deepEqual(bodies([view.current()]), ["server body"]);
+  // The feed's bounded reconfirmations (after 1, 3 and 9 seconds) are all a moving read gets. The
+  // stream stays open, with the server's keep-alive every few seconds.
+  const wait = async (seconds: number) => {
+    for (let second = 1; second <= seconds; second++) {
+      t.mock.timers.tick(1_000);
+      if (second % 5 === 0) server.heartbeat();
+      await flush();
+      for (const load of read.loads) load.resolve("moving body");
+      await flush();
+    }
+  };
+  await wait(60);
+  assert.equal(server.state.streamOpens, 1, "the page kept its one stream");
+  const total = read.loads.length;
+  await wait(600);
+  assert.equal(read.loads.length, total, "no read follows the last reconfirmation");
+  assert.equal(total, 12, "the refresh and three reconfirmations, three attempts each");
   view.stop();
 });

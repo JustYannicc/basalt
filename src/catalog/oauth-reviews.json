@@ -1896,6 +1896,16 @@
       }
     },
     {
+      "entry": "gitcafe",
+      "package": "@executor.sh/gitcafe",
+      "methods": {
+        "oauth": {
+          "kind": "deferred",
+          "message": "Signalbox has not verified one-click sign-in for GitCafe yet. You can connect with your own OAuth app."
+        }
+      }
+    },
+    {
       "entry": "github",
       "package": "@executor.sh/github",
       "sourceSha256": "132a85d95417b06dfe57ffa62cdab1f6f56bb670a03538de99d67faddb9f4f7f",
@@ -4853,7 +4863,7 @@
           "kind": "automatic",
           "protocol": "cimd",
           "metadata": "https://vercel.com/.well-known/oauth-authorization-server",
-          "metadataSha256": "930d42443e3c1075b7fb53f9983e117d83c46e751365373fd7638c324cc4d4b6"
+          "metadataSha256": "f0f4dbdac6196a5bfc65f1e2a44013b606bafa4dddc4eda0530560423cbde68c"
         }
       }
     },

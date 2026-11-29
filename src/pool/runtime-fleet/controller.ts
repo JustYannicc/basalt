@@ -27,9 +27,11 @@ import {
   quarantineReportMs,
   startingBoundMs,
   upkeepCadenceMs,
+  type FirstStart,
   type PhaseBound,
 } from "./phase-bounds.ts";
 import { FleetDispatches } from "./dispatches.ts";
+import { UnprovableStart } from "./admission.ts";
 import { GrowthRefusals } from "./growth-refusals.ts";
 import {
   resumeGone,
@@ -92,11 +94,15 @@ export interface CellCount {
   known: boolean;
   stillMs?: number;
 }
-/** The endpoint refused a start for identity, at its admission or its request boundary. */
+/**
+ * The endpoint refused a start for identity or for its controller code, at its admission or its
+ * request boundary. An endpoint on older code says identity for both.
+ */
 const deploymentRefused = (error: unknown) => {
   const diagnostic = runtimeRouteDiagnostic(error);
   return (
-    diagnostic?.runtimeReason === "slot_identity" &&
+    (diagnostic?.runtimeReason === "slot_identity" ||
+      diagnostic?.runtimeReason === "slot_controller_code") &&
     (diagnostic.runtimeStep === "endpoint_route" || diagnostic.runtimeStep === "endpoint_admission")
   );
 };
@@ -124,6 +130,11 @@ export interface FleetCell {
   ): Promise<Response>;
   install(policy: NativeMembershipPolicy): Promise<void>;
   abortPool(pool: string): void;
+  /**
+   * The pool of each call this controller holds in flight on the cell, "" where it has none, from
+   * the moment its forward begins until its body closes. Without it the set can't be read.
+   */
+  inFlight?(identity: SlotIdentity): readonly string[];
   drain(identity: SlotIdentity): Promise<{ active: number; known: boolean }>;
   /** The cell's own stream count, read without draining it; without it a ready count stays as is. */
   activity?(identity: SlotIdentity): Promise<CellCount>;
@@ -159,9 +170,13 @@ export interface FleetCell {
   lastEnd?(identity: SlotIdentity): RuntimeEnd | undefined;
   /**
    * True only once no instance can run for a start that never served: nothing was ever sent, or the
-   * provider proves the instance absent. Without it, such a row holds its place.
+   * provider proves the instance absent. Without it, such a row holds its place. With `stop`, a
+   * container that a start which never activated left running is stopped once, so its absence can
+   * be proven at all.
    */
-  abandon?(target: SlotTarget): Promise<boolean>;
+  abandon?(target: SlotTarget, stop?: boolean): Promise<boolean>;
+  /** How far the cell's first start got, by reads that never fence, stop, start or renew it. */
+  firstStart?(target: SlotTarget): Promise<FirstStart>;
 }
 interface Dependencies {
   state: RuntimeFleetState;
@@ -323,9 +338,11 @@ export class RuntimeFleet {
       (await this.deps.legacyActive()) + rows.reduce((sum, row) => sum + row.active, 0),
     );
     const minimum = this.deps.now() < ((await this.deps.recentDemandUntil?.()) ?? 0) ? 1 : 0;
+    // Rounded up: ready cells take every call and the root only what none can (fleetRouting), so
+    // the cells alone must cover the demand, and a partial share is a cell to ask for.
     return Math.min(
       this.deps.maximum,
-      Math.max(minimum, Math.floor(active / this.deps.targetActive)),
+      Math.max(minimum, Math.ceil(active / this.deps.targetActive)),
     );
   }
   private async start(target: SlotTarget) {
@@ -345,15 +362,15 @@ export class RuntimeFleet {
     }
   }
   /**
-   * A fresh slot's start the endpoint refused for identity before its first-start intent was
-   * written. For a fresh slot that refusal is about the endpoint's own deployment or the signed
-   * start itself (its application binding, controller code, runtime configuration, signing key or
-   * the start's freshness), never about the slot, so another fresh slot fares no better until both
-   * run one release, as while this controller still runs an upload a rollback re-pointed away from:
-   * the release never told it, and objects created since run the re-pointed one. The slot leaves as
-   * never started once its cell proves nothing ran, its recent end saying why, with no quarantine,
-   * and growth waits at least until the next pass instead of drawing again at once. A cell that
-   * can't prove it keeps today's quarantine.
+   * A fresh slot's start the endpoint refused for identity or its controller code before its
+   * first-start intent was written. For a fresh slot that refusal is about the endpoint's own
+   * deployment or the signed start itself (its application binding, controller code, runtime
+   * configuration, signing key or the start's freshness), never about the slot, so another fresh
+   * slot fares no better until both run one release, as while this controller still runs an upload
+   * a rollback re-pointed away from: the release never told it, and objects created since run the
+   * re-pointed one. The slot leaves as never started once its cell proves nothing ran, its recent
+   * end saying why, with no quarantine, and growth waits at least until the next pass instead of
+   * drawing again at once. A cell that can't prove it keeps today's quarantine.
    */
   private async deferStart(cell: FleetCell, target: SlotTarget, error: unknown, began: number) {
     const read = failureRead(
@@ -417,8 +434,8 @@ export class RuntimeFleet {
   }
   /**
    * A start the endpoint refused before anything was sent leaves at once with the refusal, rather
-   * than holding growth for the whole start bound. The remote step and reason win over the
-   * admission step.
+   * than holding growth for the whole start bound, as does a sent one its own witness proved can
+   * never attest. The remote step and reason win over the admission step.
    */
   private startRefused(target: SlotTarget, error: unknown, began: number) {
     const read = failureRead(
@@ -439,7 +456,8 @@ export class RuntimeFleet {
     const row = (await this.deps.state.inspect()).find(
       (value) => value.target.slotId === identity.slotId,
     );
-    // Growth and upkeep can both observe one start; only the first admits it.
+    // Growth and upkeep can both observe one start; only the first admits it. A start its bound
+    // quarantined is never admitted, however late it activates.
     if (
       !row ||
       !["warming", "uncertain"].includes(row.phase) ||
@@ -607,6 +625,18 @@ export class RuntimeFleet {
       leases: checked?.leases ?? null,
       connections: checked?.connections ?? null,
     };
+  }
+  /**
+   * For the fleet inspect, how far a quarantined start without an identity got: undefined for any
+   * other row, and null when its cell can't say, as from an endpoint on older code.
+   */
+  async firstStart(row: FleetRow): Promise<FirstStart | null | undefined> {
+    if (row.phase !== "quarantined" || row.identity) return undefined;
+    try {
+      return (await this.cell(row.target).firstStart?.(row.target)) ?? null;
+    } catch {
+      return null;
+    }
   }
   async recoverPrimary() {
     const failure = this.primaryFailure;
@@ -903,6 +933,17 @@ export class RuntimeFleet {
   abortPool(pool: string) {
     for (const { cell } of this.cells.values()) cell.abortPool(pool);
   }
+  /**
+   * The pools of the calls in flight on one cell, or undefined when they can't be read. A cell with
+   * no object here was sent nothing through this isolate; a caller compares the ledger's count for
+   * what this read can't see.
+   */
+  inFlight(identity: SlotIdentity) {
+    const retained = this.cells.get(identity.slotId);
+    if (!retained) return [];
+    if (!sameTarget(retained.target, identity)) return undefined;
+    return retained.cell.inFlight?.(identity);
+  }
   async drain(identity: SlotIdentity) {
     const trace = new PoolUpkeepTrace("fleet");
     await trace.run(
@@ -1018,7 +1059,11 @@ export class RuntimeFleet {
       } catch (error) {
         // The observation retries an unsent start, which can be refused just as growth's was.
         if (!row.identity) this.refusals.startRefused(row.target.slotId, error);
-        if (!row.identity && (await this.refusedUnsent(cell, row.target, error))) {
+        // A witness proving it can never attest quarantines it now. Growth's own start that met one
+        // was left uncertain, so its next observation here decides it.
+        if (!row.identity && error instanceof UnprovableStart)
+          await this.startRefused(row.target, error, began);
+        else if (!row.identity && (await this.refusedUnsent(cell, row.target, error))) {
           if (deploymentRefused(error)) await this.deferStart(cell, row.target, error, began);
           else await this.startRefused(row.target, error, began);
         }
@@ -1062,9 +1107,11 @@ export class RuntimeFleet {
       this.reported.set(row.target.slotId, reports);
       logQuarantine("held", row, age);
     }
+    // Only a start that never activated has its container stopped; one with an identity activated
+    // and keeps the failure path.
     const absent = row.identity
       ? await cell.failed(row.identity, row.active)
-      : ((await cell.abandon?.(row.target)) ?? false);
+      : ((await cell.abandon?.(row.target, true)) ?? false);
     if (!absent) return;
     if (row.identity)
       await this.deps.state.reclaimQuarantined(row.identity, cell.lastEnd?.(row.identity));

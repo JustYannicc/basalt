@@ -20,6 +20,7 @@ import { RuntimeEndpoint, type EndpointEnvironment, type EndpointOptions } from 
 import {
   SlotRefused,
   awaitsProof,
+  executionKey,
   type ControllerCode,
   type SlotIdentity,
   type SlotTarget,
@@ -366,6 +367,10 @@ export class RuntimeHandoff {
     await this.options.selectedChanged?.();
     return receipt;
   }
+  /** A fleet first start's witness, read with this controller's code for its endpoint to adopt. */
+  startWitness(target: SlotTarget) {
+    return this.driver.witness(target, this.controllerCode);
+  }
   async witness(target: SlotTarget, expected?: UnattestedActive) {
     const value = await this.driver.witness(target);
     const { kind } = Schema.decodeUnknownSync(Schema.Struct({ kind: Schema.String }))(value);
@@ -494,6 +499,10 @@ export class RuntimeHandoff {
   }
   abortPool(pool: string) {
     this.streams.abortPool(pool);
+  }
+  /** The pool of each call in flight through this handoff to `identity`, "" where it has none. */
+  inFlight(identity: SlotIdentity) {
+    return this.streams.pools(executionKey(identity));
   }
   /** Probe traffic shares selection and transport but never repairs or starts a runtime. */
   async probeNative(

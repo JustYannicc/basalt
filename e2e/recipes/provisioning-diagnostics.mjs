@@ -38,18 +38,63 @@ const observedAt = (jobs) =>
     ? new Date(jobs[0].observed_at).getTime()
     : Date.now();
 
-/** The organization's rollouts still open: they run before a proof starts, never inside it. */
-export const openRollouts = (jobs) => jobs.filter((job) => open(job) && rolloutJob(job));
+/** A release's catalog sweep builds each catalog copy's repository. */
+export const catalogSweep = ({ id }) => id.startsWith("basalt-catalog-apps:");
+/**
+ * The organization's rollouts still open: they run before a proof starts, never inside it. A stack
+ * without a repository service can never finish a catalog sweep, so there the sweeps are neither
+ * brought forward nor waited for; every other stack runs and waits for all of them.
+ */
+export const openRollouts = (jobs, { repositoryService = true } = {}) =>
+  jobs.filter((job) => open(job) && rolloutJob(job) && (repositoryService || !catalogSweep(job)));
+/** Catalog sweeps still open, which a stack without a repository service leaves unproved. */
+export const openCatalogSweeps = (jobs) => jobs.filter((job) => open(job) && catalogSweep(job));
 
-/** Run the organization's waiting rollouts now: each is queued once per release, delayed. */
-export const bringRolloutsForward = (database, organization) =>
+/**
+ * Run the organization's waiting rollouts now: each is queued once per release, delayed. Without a
+ * repository service the catalog sweeps keep their delay, so they stay deferred past the proof.
+ */
+export const bringRolloutsForward = (database, organization, { repositoryService = true } = {}) =>
   database.run({
     sql: `update hosted_provisioning set available_at = now()
       where organization_id = $1 and status = 'queued' and available_at > now()
-        and (id like 'basalt-pool-bundle:%' or id like 'basalt-pool-token:%'
-          or id like 'basalt-catalog-apps:%')`,
+        and (id like 'basalt-pool-bundle:%' or id like 'basalt-pool-token:%'${
+          repositoryService
+            ? `
+          or id like 'basalt-catalog-apps:%'`
+            : ""
+        })`,
     params: [organization],
   });
+
+/**
+ * How a proof runs the organization's rollouts on a stack. A stack that declares no repository
+ * service can never finish a catalog sweep (#2122): its sweeps keep their release delay, are not
+ * waited for, and are reported as not proved. Every other stack runs and waits for all of them.
+ */
+export const stackRollouts = (services) => {
+  const repositoryService = services?.repository !== false;
+  return {
+    bringForward: (database, organization) =>
+      bringRolloutsForward(database, organization, { repositoryService }),
+    open: (jobs) => openRollouts(jobs, { repositoryService }),
+    /** Sweeps that will run within the proof, which a stack without repositories can't leave out. */
+    unavoidable: (jobs) =>
+      repositoryService
+        ? []
+        : openCatalogSweeps(jobs).filter((job) => !deferred(job, observedAt(jobs))),
+    notProved: (jobs) =>
+      repositoryService
+        ? undefined
+        : {
+            proof: "The organization's rollouts finished",
+            notWaitedFor: "catalog sweeps, left at their release delay",
+            open: openCatalogSweeps(jobs).length,
+            reason: "no repository service in the local stack",
+            issue: "#2122",
+          },
+  };
+};
 
 /** Changes committed for the organization and not yet delivered to its live subscribers. */
 export const changeOutboxEmpty = (database, organization) =>
@@ -222,4 +267,97 @@ export const provisioningHistory = (jobs, log) => {
     logged.get(job).push({ message, ...(reason === undefined ? {} : { reason }) });
   });
   return jobs.map((job) => ({ ...job, logged: logged.get(job.id) }));
+};
+
+// The repository steps that log their own failure before it becomes a `git` source failure
+// (carry 0809), and the Git adapter's own failure line. Both run where the failing call runs,
+// sometimes in another Worker, so they are read run-wide rather than per job.
+const repositoryMessages = ["Repository step failed", "Managed Git operation failed"];
+const repositorySteps = new Set([
+  "credentials",
+  "decrypt",
+  "history",
+  "resolve",
+  "tree",
+  "blobs",
+  "file",
+  "initialize",
+  "coordinator-open",
+  "coordinator-token",
+  "coordinator-mint",
+  "coordinator-history",
+  "coordinator-resolve",
+  "coordinator-tree",
+  "coordinator-blobs",
+  "coordinator-file",
+  "coordinator-create",
+  "coordinator-initialize",
+]);
+// The Git adapter's own fixed list (`cloudflare-git.ts`).
+const gitCategories = [
+  "redirect",
+  "signal",
+  "header",
+  "body",
+  "url",
+  "certificate",
+  "request",
+  "fetch",
+  "i/o",
+];
+// The provider failure code's own words (`provider-failure.ts`); its `instance.*` form is read from
+// message text, so it is never published.
+const failureWords = new Set([
+  "non_error",
+  "internal",
+  "overloaded",
+  "memory_limit",
+  "cpu_limit",
+  "reset",
+  "disconnected",
+  "timeout",
+  "unclassified",
+]);
+// An error class: a tag or constructor name, or one of those words.
+const errorClass = (value) => /^[A-Z][A-Za-z0-9]{0,39}$/.test(value) || failureWords.has(value);
+// A provider's own code (`NOT_FOUND`), one of those words, or a storage status.
+const failureCode = (value) =>
+  /^[A-Z][A-Z_]{0,39}$/.test(value) || failureWords.has(value) || /^r2\.\d{4,5}$/.test(value);
+
+/**
+ * Each distinct repository failure the Cloud log recorded, with how often: its step or the Git
+ * adapter's line, the error class, the source failure's reason, an HTTP status and the adapter's
+ * categories, each only from a closed list or shape, never a message, URL or stack frame.
+ */
+export const repositoryFailures = (log) => {
+  const lines = log.split("\n");
+  const seen = new Map();
+  lines.forEach((line, index) => {
+    const message = repositoryMessages.find((name) => line.includes(name));
+    if (message === undefined) return;
+    const record = blockAt(lines, index);
+    const at = record.lastIndexOf("annotations");
+    const fields = at < 0 ? record : record.slice(0, at);
+    const step = field(fields, "step");
+    const error = field(fields, "error") ?? field(fields, "type");
+    const reason = field(fields, "reason");
+    const code = field(fields, "code");
+    const status = Number(/["']?\bstatus\b["']?\s*[:=]\s*(\d{3})\b/.exec(fields)?.[1]);
+    const list = /["']?\bcategories\b["']?\s*[:=]\s*\[([^\]]*)\]/.exec(fields)?.[1] ?? "";
+    const categories = gitCategories.filter(
+      (word) => list.includes(`'${word}'`) || list.includes(`"${word}"`),
+    );
+    const entry = {
+      message,
+      ...(step !== undefined && repositorySteps.has(step) ? { step } : {}),
+      ...(error !== undefined && errorClass(error) ? { error } : {}),
+      ...(code !== undefined && failureCode(code) ? { code } : {}),
+      ...(reason !== undefined && sourceReasons.has(reason) ? { reason } : {}),
+      ...(status >= 100 && status <= 599 ? { status } : {}),
+      ...(categories.length > 0 ? { categories } : {}),
+    };
+    const key = JSON.stringify(entry);
+    seen.set(key, { ...entry, count: (seen.get(key)?.count ?? 0) + 1 });
+  });
+  return [...seen.values()].slice(0, 20);
 };

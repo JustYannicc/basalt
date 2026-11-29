@@ -23,7 +23,8 @@
     "21_change_journal_prepare",
     "22_change_journal_activate",
     "23_account_traffic_changes",
-    "24_app_session_inserts"
+    "24_app_session_inserts",
+    "25_route_policies"
   ],
   "private_cloud_migrations": [
     "1_baseline",
@@ -36,6 +37,7 @@
     "8_production_ops_receipts",
     "9_production_ops_database_identity",
     "10_tool_policies",
+    "11_route_policies",
     "14_v1_session_handoffs",
     "15_v1_import_allowed",
     "16_setup_skip_assignments",

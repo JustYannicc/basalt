@@ -1,8 +1,8 @@
 diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/src/contracts/change-signal.ts
-index 8a2c42e..a472f58 100644
+index dd0024fb5..3ad4aa792 100644
 --- a/apps/hosted/web/src/contracts/change-signal.ts
 +++ b/apps/hosted/web/src/contracts/change-signal.ts
-@@ -123,6 +123,35 @@ const currentHeads = (
+@@ -198,6 +198,35 @@ const currentHeads = (
    return pending;
  };
  
@@ -38,8 +38,8 @@ index 8a2c42e..a472f58 100644
  /** One accepted body owns its fence through server rendering, hydration and warm navigation. */
  const changeRetained =
    (
-@@ -181,6 +210,19 @@ const changeRetained =
-         let ended = false;
+@@ -271,6 +300,19 @@ const changeRetained =
+         let inFlight = 0;
          let subscribed = false;
          let resolveBody: ((value: AsyncResult.AsyncResult<A, E>) => void) | undefined;
 +        let reading = false;
@@ -58,9 +58,9 @@ index 8a2c42e..a472f58 100644
          const publish = (value: Value) => {
            shown = value;
            get.setSelf(value);
-@@ -222,11 +264,20 @@ const changeRetained =
-               : result;
-           held = { result: retained, receipt };
+@@ -316,12 +358,21 @@ const changeRetained =
+             ? { result: retained, receipt, hydrated: true }
+             : { result: retained, receipt };
            get.set(cache, held);
 +          unaccepted = false;
            publish(retained);
@@ -75,11 +75,12 @@ index 8a2c42e..a472f58 100644
          const fenced = async () => {
            if (ended) return;
            publish(AsyncResult.waiting(shown));
+           inFlight++;
 +          reading = true;
            try {
              if (watch !== undefined) {
                await watch.read(body, (result, _version, receipt) => accept(result, receipt));
-@@ -263,6 +314,12 @@ const changeRetained =
+@@ -373,8 +424,13 @@ const changeRetained =
                  previousSuccess: AsyncResult.isSuccess(shown) ? Option.some(shown) : Option.none(),
                }),
              );
@@ -87,12 +88,13 @@ index 8a2c42e..a472f58 100644
 +            // Heads moved under this read, so settled siblings sharing these topics may be stale.
 +            if (error instanceof ChangeReadRetry && error.reason === "moving")
 +              for (const other of others()) if (other.settled() !== undefined) other.request();
-+          } finally {
+           } finally {
+             inFlight--;
 +            reading = false;
            }
          };
          const watch =
-@@ -272,13 +329,26 @@ const changeRetained =
+@@ -384,16 +440,29 @@ const changeRetained =
                  topics: watched,
                  ...(held === undefined ? {} : { accepted: held.receipt }),
                  confirmed: () => {
@@ -116,6 +118,9 @@ index 8a2c42e..a472f58 100644
 +        }
          get.subscribe(requests, () => (watch === undefined ? void fenced() : watch.request()));
          get.addFinalizer(() => {
+           // The request ended while its read still waited for an answer.
+           if (watch === undefined && !ended && inFlight > 0)
+             documentReadGaveUp(watched, { reason: "ended" });
 +          siblingViews?.delete(sibling);
            ended = true;
            watch?.stop();

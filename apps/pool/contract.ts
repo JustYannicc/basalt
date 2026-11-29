@@ -140,6 +140,22 @@ export interface PoolView {
   readonly accounts: readonly Account[];
   /** Backend-classified subscription members. Optional for older server replies. */
   readonly subscriptionAccountIds?: readonly string[];
+  /**
+   * How the caller's own credentials in this pool leave: the first routed one by account label,
+   * read from its route gateway. Null when none is routed; absent from servers without routes.
+   */
+  readonly route?: PoolRouteReading | null;
+}
+
+/** A route's reading as the pool shows it. Names appear only in the owner's own view. */
+export interface PoolRouteReading {
+  readonly state: "active" | "down" | "direct_fallback" | "off" | "needs_login";
+  readonly reason: string | null;
+  readonly exitName: string | null;
+  readonly path: "direct" | "relay" | "unknown";
+  readonly relayRegion: string | null;
+  /** Milliseconds since the epoch when the state last changed. */
+  readonly since: number;
 }
 
 /** One request recorded by Home. No client-key secrets or request contents are exposed. */
@@ -346,7 +362,8 @@ export type ControlErrorCode =
   | "history_timeout"
   | "history_too_large"
   | "bulk_import_not_provisioned"
-  | "busy";
+  | "busy"
+  | "route_unsupported";
 
 export interface ControlError {
   readonly error: ControlErrorCode;

@@ -15,7 +15,11 @@ import { cloudLocks } from "../../.upstream/e2e/support/cloud-locks.ts";
 import { redactLogText } from "../../src/feedback/logs.ts";
 import { startPoolFixture } from "./pool-fixture.mjs";
 import { poolFixtureSigningKey } from "../../.upstream/e2e/support/cloud-pool-gateway.ts";
-import { provisioningHistory, provisioningJobs } from "./provisioning-diagnostics.mjs";
+import {
+  provisioningHistory,
+  provisioningJobs,
+  repositoryFailures,
+} from "./provisioning-diagnostics.mjs";
 
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -162,6 +166,7 @@ export const poolCloudHarness = (
             readFile(join(target.directory, "cloud.log"), "utf8").catch(() => undefined),
           );
           if (log === undefined) diagnostics.cloudLogUnavailable = true;
+          else diagnostics.repositoryFailures = repositoryFailures(log);
           yield* Effect.scoped(
             Effect.gen(function* () {
               const database = yield* cloudLocks.pipe(Effect.provideService(Target, target));
@@ -287,6 +292,12 @@ export const poolCloudHarness = (
       connect: (...args) => connectAs("owner", ...args),
       fixture: setup.fixture,
       runtimeDirectory: target.directory,
+      /**
+       * What this local stack provides. It has no repository service: the local runtime serves
+       * the Artifacts binding as a remote binding, and test stacks have no credentials for it, so
+       * every repository call fails (#2122). Remove this once the local stand-in (#2142) exists.
+       */
+      services: { repository: false },
       /**
        * Make an account's next usage refresh due now, standing in for the server's refresh
        * interval passing, so the account row's own Refresh reads usage again at once.

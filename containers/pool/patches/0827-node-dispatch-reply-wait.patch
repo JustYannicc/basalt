@@ -1,0 +1,367 @@
+diff --git a/internal/home/basalt_dispatch_reply_wait_test.go b/internal/home/basalt_dispatch_reply_wait_test.go
+new file mode 100644
+index 0000000..833b130
+--- /dev/null
++++ b/internal/home/basalt_dispatch_reply_wait_test.go
+@@ -0,0 +1,127 @@
++package home
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++	"time"
++)
++
++// slowRPopTestClient answers every PING at once and every RPOP only after delay, as a busy Home
++// does. The harness gives every Home call homeRedisTestOperationTimeout, standing in for the 3 s
++// operation timeout, so a delay past it is an answer that comes late, not one that never comes.
++func slowRPopTestClient(t *testing.T, delay time.Duration, onPing func()) (*Client, *redisCommandLog) {
++	t.Helper()
++	client, commands := newRedisCommandTestClient(t, func(args []string) string {
++		switch strings.ToUpper(args[0]) {
++		case "PING":
++			if onPing != nil {
++				onPing()
++			}
++			return "+PONG\r\n"
++		case "RPOP":
++			time.Sleep(delay)
++			return "$2\r\n{}\r\n"
++		default:
++			return balanceTestRedisReply(args)
++		}
++	})
++	client.heartbeatOK.Store(true)
++	return client, commands
++}
++
++// A dispatch Home answers after the operation timeout is read, not abandoned: an abandoned one is
++// ambiguous, the conductor aborts the lifetime, and every execution on the node is drained with it.
++func TestBasaltDispatchReplyLateAnswerIsRead(t *testing.T) {
++	client, _ := slowRPopTestClient(t, 6*homeRedisTestOperationTimeout, nil)
++
++	raw, errDispatch := client.RPopAuth(context.Background(), "test-model", "", nil, 1)
++	if errDispatch != nil {
++		t.Fatalf("a late answer was lost: %v (ambiguous=%v)", errDispatch, IsAmbiguousDispatchError(errDispatch))
++	}
++	if string(raw) != "{}" {
++		t.Fatalf("dispatch answer = %q, want Home's answer", raw)
++	}
++	if client.dispatchFenced.Load() || !client.HeartbeatOK() || client.AmbiguousDispatch() {
++		t.Fatal("a late answer fenced dispatch, dropped the heartbeat or made the lifetime ambiguous")
++	}
++}
++
++// The caller's own deadline ends its wait for a credential, not the node's: Home may already have
++// admitted the dispatch, so its answer is still read and the call fails on its own afterwards.
++func TestBasaltDispatchReplyOutlivesTheCallerDeadline(t *testing.T) {
++	client, _ := slowRPopTestClient(t, 6*homeRedisTestOperationTimeout, nil)
++	ctx, cancel := context.WithTimeout(context.Background(), 3*homeRedisTestOperationTimeout)
++	defer cancel()
++
++	raw, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1)
++	if errDispatch != nil || string(raw) != "{}" {
++		t.Fatalf("an answer that outlived the caller's deadline = %q, %v (ambiguous=%v)", raw, errDispatch, IsAmbiguousDispatchError(errDispatch))
++	}
++}
++
++// A caller gone before the dispatch is sent leaves nothing for Home to admit: no RPOP is sent, and
++// the refusal is deterministic, not ambiguous.
++func TestBasaltDispatchReplyCancelBeforeSendStaysDeterministic(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	client, commands := slowRPopTestClient(t, 0, cancel)
++
++	_, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1)
++	if !errors.Is(errDispatch, context.Canceled) || IsAmbiguousDispatchError(errDispatch) {
++		t.Fatalf("cancelled before the send = %v, want a deterministic context.Canceled", errDispatch)
++	}
++	if count := commands.CountCommandKey("RPOP", ""); count != 0 {
++		t.Fatalf("RPOP sent %d times after the caller left", count)
++	}
++}
++
++// The probe before a dispatch is not part of it: it keeps the operation timeout, so a Home that does
++// not answer the probe refuses the call at once, deterministically, and no RPOP is sent.
++func TestBasaltDispatchReplyProbeKeepsTheOperationTimeout(t *testing.T) {
++	slow := 6 * homeRedisTestOperationTimeout
++	client, commands := newRedisCommandTestClient(t, func(args []string) string {
++		switch strings.ToUpper(args[0]) {
++		case "PING":
++			time.Sleep(slow)
++			return "+PONG\r\n"
++		case "RPOP":
++			return "$2\r\n{}\r\n"
++		default:
++			return balanceTestRedisReply(args)
++		}
++	})
++
++	started := time.Now()
++	_, errDispatch := client.RPopAuth(context.Background(), "test-model", "", nil, 1)
++	if errDispatch == nil || IsAmbiguousDispatchError(errDispatch) {
++		t.Fatalf("an unanswered probe = %v, want a deterministic failure", errDispatch)
++	}
++	if elapsed := time.Since(started); elapsed >= slow {
++		t.Fatalf("the probe waited %s, past the operation timeout", elapsed)
++	}
++	if count := commands.CountCommandKey("RPOP", ""); count != 0 {
++		t.Fatalf("RPOP sent %d times after a failed probe", count)
++	}
++}
++
++// A Home that stays silent past homeDispatchReplyTimeout is stuck, not slow: that dispatch stays
++// ambiguous, so the lifetime still ends rather than waiting forever.
++func TestBasaltDispatchReplySilentPastTheBoundIsAmbiguous(t *testing.T) {
++	bound := 4 * homeRedisTestOperationTimeout
++	previous := homeDispatchReplyTimeout
++	homeDispatchReplyTimeout = bound
++	t.Cleanup(func() { homeDispatchReplyTimeout = previous })
++	client, _ := slowRPopTestClient(t, 10*bound, nil)
++
++	started := time.Now()
++	_, errDispatch := client.RPopAuth(context.Background(), "test-model", "", nil, 1)
++	elapsed := time.Since(started)
++	if !IsAmbiguousDispatchError(errDispatch) {
++		t.Fatalf("a Home silent past the bound = %v, want an ambiguous dispatch", errDispatch)
++	}
++	if elapsed < bound || elapsed > 5*bound {
++		t.Fatalf("gave up after %s, want about the %s bound", elapsed, bound)
++	}
++}
+diff --git a/internal/home/client.go b/internal/home/client.go
+index 951c06e..b7519b0 100644
+--- a/internal/home/client.go
++++ b/internal/home/client.go
+@@ -51,6 +51,16 @@ const (
+ 	redisChannelCluster                       = "cluster"
+ )
+ 
++// homeDispatchReplyTimeout bounds the wait for Home's answer to an auth dispatch already sent. A
++// busy Home has answered later than homeRedisOperationTimeout; one silent this long is stuck.
++var homeDispatchReplyTimeout = 10 * time.Second
++
++// DispatchSettleBound is the longest an issued auth dispatch can take to settle, its probe and its
++// answer together. A lifetime that waits for its pending dispatches must allow at least this long.
++func DispatchSettleBound() time.Duration {
++	return homeRedisOperationTimeout + homeDispatchReplyTimeout
++}
++
+ const pluginSyncUnsupportedErrorType = "plugin_sync_unsupported"
+ 
+ // DispatchError classifies whether Home may have processed an auth dispatch request.
+@@ -1436,14 +1446,17 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID
+ 	if c.dispatchFenced.Load() {
+ 		return nil, ErrDispatchFenced
+ 	}
+-	conn := cmd.Conn()
++	conn := cmd.WithTimeout(homeDispatchReplyTimeout).Conn()
+ 	defer func() {
+ 		if errClose := conn.Close(); errClose != nil {
+ 			log.Debugf("Home auth dispatch connection close failed: %v", errClose)
+ 		}
+ 	}()
++	// The probe precedes the dispatch, so it keeps the ordinary operation timeout.
++	probeCtx, cancelProbe := context.WithTimeout(ctx, homeDispatchProbeTimeout(cmd))
+ 	pingStarted := time.Now()
+-	errProbe := conn.Ping(ctx).Err()
++	errProbe := conn.Ping(probeCtx).Err()
++	cancelProbe()
+ 	dispatchtiming.Observe(ctx, dispatchtiming.Ping, pingStarted, errProbe)
+ 	if errProbe != nil {
+ 		return nil, errProbe
+@@ -1451,17 +1464,25 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID
+ 	if c.dispatchFenced.Load() {
+ 		return nil, ErrDispatchFenced
+ 	}
++	if errContext := ctx.Err(); errContext != nil {
++		return nil, errContext
++	}
++	// Once sent, Home may admit the dispatch, and an answer the node never reads makes the whole
++	// lifetime ambiguous: every execution on this node is drained. So the answer is awaited past the
++	// caller's own deadline and the operation timeout, up to homeDispatchReplyTimeout; a slow Home
++	// costs this call its latency, and only a broken connection or a silent Home is ambiguous.
++	issued := context.WithoutCancel(ctx)
+ 	rpopStarted := time.Now()
+ 	var raw []byte
+ 	var errRPop error
+ 	if req.DispatchTiming {
+-		command := redis.NewCmd(ctx, "RPOP", string(keyBytes))
+-		errRPop = conn.Process(ctx, command)
++		command := redis.NewCmd(issued, "RPOP", string(keyBytes))
++		errRPop = conn.Process(issued, command)
+ 		if errRPop == nil {
+-			raw, errRPop = dispatchtiming.DecodeReply(ctx, command.Val())
++			raw, errRPop = dispatchtiming.DecodeReply(issued, command.Val())
+ 		}
+ 	} else {
+-		raw, errRPop = conn.RPop(ctx, string(keyBytes)).Bytes()
++		raw, errRPop = conn.RPop(issued, string(keyBytes)).Bytes()
+ 	}
+ 	dispatchtiming.Observe(ctx, dispatchtiming.RPop, rpopStarted, errRPop)
+ 	if errors.Is(errRPop, redis.Nil) {
+@@ -1479,6 +1500,13 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID
+ 	return raw, nil
+ }
+ 
++func homeDispatchProbeTimeout(cmd *redis.Client) time.Duration {
++	if timeout := cmd.Options().ReadTimeout; timeout > 0 {
++		return timeout
++	}
++	return homeRedisOperationTimeout
++}
++
+ func isAmbiguousIssuedRPopAuthError(err error) bool {
+ 	if err == nil || errors.Is(err, redis.Nil) {
+ 		return false
+diff --git a/sdk/cliproxy/basalt_dispatch_settle_rebalance_test.go b/sdk/cliproxy/basalt_dispatch_settle_rebalance_test.go
+new file mode 100644
+index 0000000..0dd65f8
+--- /dev/null
++++ b/sdk/cliproxy/basalt_dispatch_settle_rebalance_test.go
+@@ -0,0 +1,128 @@
++package cliproxy
++
++import (
++	"context"
++	"errors"
++	"runtime"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
++)
++
++// A planned rebalance waits for the dispatches it fenced. An issued dispatch is read until it
++// settles, which can outlast the 5 s cancel bound the stub Home configures: one answered after that
++// must still settle as a safe migration that keeps the running execution, not stop the service run.
++func TestBasaltDispatchSettleOutlastsTheCancelBoundOnARebalance(t *testing.T) {
++	const cancelBound = 5 * time.Second
++	source := newRebalanceAdmissionHome(t, false)
++	target := newRebalanceAdmissionHome(t, false)
++	source.mu.Lock()
++	source.target = target.listener.Addr().String()
++	source.mu.Unlock()
++	forwarder := &rebalanceAdmissionForwarder{bound: make(chan *home.Client, 4), detached: make(chan *home.Client, 4)}
++	previousStart := startHomeLogForwarder
++	startHomeLogForwarder = func(int) homeLogForwarder { return forwarder }
++	t.Cleanup(func() { startHomeLogForwarder = previousStart })
++	service := newRegistryTestService(t, source.listener)
++	service.cfg.Home.DisableClusterDiscovery = false
++	ctx, cancel := context.WithCancel(context.Background())
++	service.runCancel = cancel
++	service.startHomeSubscriber(ctx)
++	t.Cleanup(func() {
++		cancel()
++		awaitRebalanceEvent(t, service.homeSupervisor.done)
++		home.ClearCurrent()
++	})
++	client := awaitRebalanceEvent(t, forwarder.bound)
++	t.Cleanup(client.Close)
++	service.homeMu.Lock()
++	registry := service.homeRegistry
++	service.homeMu.Unlock()
++	if registry == nil || !client.HeartbeatOK() {
++		t.Fatal("source lifetime was not published healthy")
++	}
++	activePending, errBegin := registry.BeginDispatch()
++	if errBegin != nil {
++		t.Fatal(errBegin)
++	}
++	active, errInstall := registry.Install(activePending, executionregistry.ScopeSpec{RequestID: "already-running"})
++	if errInstall != nil {
++		t.Fatal(errInstall)
++	}
++	t.Cleanup(func() { active.End("test cleanup") })
++	drained := make(chan struct{})
++	var drainOnce sync.Once
++	if errBind := active.Bind(func() error {
++		drainOnce.Do(func() { close(drained) })
++		go active.End("unsafe replacement")
++		return nil
++	}); errBind != nil {
++		t.Fatal(errBind)
++	}
++	pending, errBegin := registry.BeginDispatch()
++	if errBegin != nil {
++		t.Fatal(errBegin)
++	}
++	response := make(chan error, 1)
++	go func() {
++		defer pending.End()
++		raw, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1)
++		if home.IsAmbiguousDispatchError(errDispatch) {
++			client.AbortAmbiguousDispatch()
++		}
++		if errDispatch == nil && string(raw) != "{}" {
++			errDispatch = errors.New("the issued answer was lost")
++		}
++		response <- errDispatch
++	}()
++	awaitRebalanceEvent(t, source.issued)
++	close(source.migrate)
++	fenceDeadline := time.NewTimer(5 * time.Second)
++	defer fenceDeadline.Stop()
++	for {
++		_, errFence := client.RPopAuth(ctx, "", "", nil, 1)
++		if errors.Is(errFence, home.ErrDispatchFenced) {
++			break
++		}
++		select {
++		case <-fenceDeadline.C:
++			t.Fatal("planned migration did not fence admission before settling pending dispatches")
++		default:
++			runtime.Gosched()
++		}
++	}
++	// Home answers only once the cancel bound has passed since the fence.
++	select {
++	case <-time.After(cancelBound + time.Second):
++	case <-ctx.Done():
++		t.Fatal("the service run stopped while an issued dispatch was still settling")
++	}
++	close(source.reply)
++	select {
++	case errResponse := <-response:
++		if errResponse != nil {
++			t.Fatalf("issued RPOP answered after the cancel bound = %v", errResponse)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the issued dispatch did not settle")
++	}
++	subscription := awaitRebalanceEvent(t, target.subscribed)
++	next := awaitRebalanceEvent(t, forwarder.bound)
++	if ctx.Err() != nil {
++		t.Fatal("the service run was cancelled by a dispatch that settled after the cancel bound")
++	}
++	service.homeMu.Lock()
++	nextRegistry := service.homeRegistry
++	service.homeMu.Unlock()
++	if next == client || registry != nextRegistry || len(subscription) < 4 || subscription[3] != "takeover" {
++		t.Fatalf("a late but settled dispatch did not migrate safely: subscription=%#v", subscription)
++	}
++	select {
++	case <-drained:
++		t.Fatal("the migration drained a running execution")
++	default:
++	}
++}
+diff --git a/sdk/cliproxy/service_home.go b/sdk/cliproxy/service_home.go
+index aca7ab1..04fd620 100644
+--- a/sdk/cliproxy/service_home.go
++++ b/sdk/cliproxy/service_home.go
+@@ -573,7 +573,9 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
+ 		if plannedRebalance {
+ 			// Settle issued dispatches before deciding between target takeover and source drain/flush.
+ 			client.FenceDispatch()
+-			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), settleBound)
++			// An issued dispatch is read until it settles, which can outlast the cancel bound; a
++			// dispatch still settling must not stop the service run (carry 0827).
++			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), max(settleBound, home.DispatchSettleBound()))
+ 			errPending = registry.WaitPending(settleCtx)
+ 			cancelSettle()
+ 		}

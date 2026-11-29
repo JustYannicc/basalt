@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-acceptance-pool-operation",
+  "file": "0816-acceptance-pool-operation.patch",
+  "content_sha256": "b89648a89511ae0f572bf3bc442904c89b39351297f1e2cf186e6ab1c4856f43",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": true,
+  "workflow_sensitive": false
+}

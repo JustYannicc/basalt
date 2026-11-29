@@ -1,0 +1,7 @@
+model {
+  extend basalt.toolsGateway.routeRules {
+    metadata {
+      constraint "Route rules live in their own additive tables. Once served, the pool's route-resolution path never answers 404, and every requested reference is answered, unknown ones with nulls. Its tables are hosted step 25 and Cloud step 11, one additive function run in both lists: the Cloud lineage check accepts them before Cloud 11 once hosted 25 is recorded, and checks their columns and indexes once Cloud 11 is."
+    }
+  }
+}

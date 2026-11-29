@@ -78,6 +78,7 @@ const released = {
     "22_change_journal_activate",
     "23_account_traffic_changes",
     "24_app_session_inserts",
+    "25_route_policies",
   ],
   private_cloud_migrations: [
     "1_baseline",
@@ -90,6 +91,7 @@ const released = {
     "8_production_ops_receipts",
     "9_production_ops_database_identity",
     "10_tool_policies",
+    "11_route_policies",
   ],
 } satisfies Record<Journal, string[]>;
 

@@ -1,0 +1,7 @@
+model {
+  extend basalt.build {
+    metadata {
+      constraint "The legacy pool handoff setup writes each of its steps' start, duration and outcome to its lifecycle diagnostic as they happen, on every run, so a setup cut off by its hook deadline still names the step it was in and how long each earlier step took."
+    }
+  }
+}
