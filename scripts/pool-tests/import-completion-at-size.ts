@@ -218,9 +218,21 @@ async function run() {
     ...extra,
   });
   const started = Date.now();
+  let dispatches = 1;
   let outcome: Record<string, unknown>;
   try {
-    const plan = await importCompletionOperation(input("migrate", "dry-run"), fetcher);
+    // As an operator does: a run that ends with "reconciling" keeps its progress; dispatch again.
+    let plan: Record<string, unknown> | undefined;
+    for (let dispatch = 1; plan === undefined; dispatch++) {
+      try {
+        plan = await importCompletionOperation(input("migrate", "dry-run"), fetcher);
+      } catch (error) {
+        const receipt = (error as { receipt?: { completion?: { reason?: string } } }).receipt;
+        if (receipt?.completion?.reason !== "reconciling" || dispatch >= 4) throw error;
+        dispatches = dispatch + 1;
+        console.log(JSON.stringify({ dispatch: dispatches, after: "reconciling" }));
+      }
+    }
     const applied = await importCompletionOperation(
       input("migrate", "apply", {
         previous: plan,
@@ -250,6 +262,7 @@ async function run() {
     const widest = Math.max(...stored.rows.map((row) => row.rows as number));
     outcome = {
       result: "certified",
+      dispatches,
       writes: applied.writes,
       matches: applied.matches,
       rangesCompared: compared,
