@@ -205,6 +205,25 @@ test("demand starts several named runtimes while legacy keeps serving the trigge
   await f.settle();
 });
 
+test("growth asks for a cell for every started share of the target, since the root serves last", async () => {
+  // Ready cells take every call and the root only what none can, so the cells alone cover the
+  // demand: three calls at a target of two want two cells, where rounding down asked for one.
+  for (const [pressure, cells] of [
+    [2, 1],
+    [3, 2],
+    [5, 3],
+  ] as const) {
+    const f = fixture(4, 2, { ...fleetRouting, primaryAvailable: () => true });
+    f.pressure(pressure);
+    assert.equal(
+      await (await f.fleet.forward(request(), "pool", f.legacy, () => {})).text(),
+      "legacy",
+    );
+    await f.settle();
+    assert.equal(f.calls.starts, cells, `${pressure} calls at a target of two`);
+  }
+});
+
 test("the growth target never rejects extra work at the approved resource ceiling", async () => {
   const f = fixture(1, 1);
   await f.add();

@@ -265,6 +265,7 @@ test(
             last_lapse?: Record<string, unknown>;
             last_flip?: Record<string, unknown>;
             last_stall?: Record<string, unknown>;
+            cpu_last_minute?: Record<string, unknown>;
           };
           // The resume layer starts with the runtime and is advertised once its own probe passes.
           if (status.resume !== "v1") return;
@@ -277,10 +278,33 @@ test(
             last_lapse: lastLapse,
             last_flip: lastFlip,
             last_stall: lastStall,
+            cpu_last_minute: cpuLastMinute,
             ...stable
           } = status;
           if (refreshInFlight !== undefined)
             assert.ok(Number.isInteger(refreshInFlight) && refreshInFlight >= 0);
+          // The cell's CPU by part rides /ready once a minute has closed: flat whole numbers only.
+          if (cpuLastMinute !== undefined) {
+            assert.deepEqual(Object.keys(cpuLastMinute).sort(), [
+              "cgroup_system_ms",
+              "cgroup_user_ms",
+              "cpus",
+              "home_ms",
+              "net_rx_bytes",
+              "net_rx_packets",
+              "net_tx_bytes",
+              "net_tx_packets",
+              "node_ms",
+              "other_ms",
+              "resume_ms",
+              "steal_ms",
+              "supervisor_ms",
+              "wall_ms",
+              "window",
+            ]);
+            for (const value of Object.values(cpuLastMinute))
+              assert.ok(Number.isSafeInteger(value) && (value as number) >= 0);
+          }
           // The readiness records are closed: a counter and the last of each. A loaded machine can
           // stall the supervisor, so a stall may be there.
           for (const count of [lapses, flips, stalls])

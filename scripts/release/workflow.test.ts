@@ -397,7 +397,6 @@ test("every production attempt from the backup on leaves a GitHub Deployment wit
   assert.match(finish, /always\(\)/u);
   assert.match(finish, /job\.status == 'success' && 'success' \|\| 'failure'/u);
   assert.match(workflow, /run-name: ".*override_reason.*Release \(override: \{0\}\)/u);
-  assert.match(step("Stop the line and require a rehearsal"), /OVERRIDE_REASON/u);
 });
 
 test("every release run, plan-only included, passes the read-only preflight before planning", () => {
@@ -454,13 +453,6 @@ test("a dispatched apply applies exactly the reviewed plan, and every record nam
   assert.match(apply, /--plan-digest "\$PLAN_DIGEST" --attempt "\$ATTEMPT"/u);
   assert.doesNotMatch(apply, /inputs\.plan_digest/u);
   assert.match(step("Record the deployment"), /DIGEST: \$\{\{ steps\.plan\.outputs\.digest \}\}/u);
-});
-
-test("the stop-the-line gate names who triggered the run", () => {
-  const gate = step("Stop the line and require a rehearsal");
-  assert.match(gate, /TRIGGERING_ACTOR: \$\{\{ github\.triggering_actor \}\}/u);
-  assert.match(gate, /GH_TOKEN: \$\{\{ github\.token \}\}/u);
-  assert.match(job("release"), /statuses: read/u);
 });
 
 test("every production entry call the workflow makes is one the entry accepts", () => {
@@ -788,7 +780,6 @@ test("a repair is a step of the release job: its production lock, environment an
 const releaseConditions: Record<string, string> = {
   "A dispatched apply names its reviewed plan":
     "github.event_name == 'workflow_dispatch' && env.MODE == 'apply'",
-  "Stop the line and require a rehearsal": "hashFiles('scripts/guardrails/release-gate.ts') != ''",
   "Stop on an unread provider observation":
     "always() && env.MODE == 'plan' && steps.provider.outcome == 'failure'",
   "Refuse while the pool database is busy": "env.MODE == 'apply'",
@@ -826,5 +817,35 @@ test("a plan and an apply run every release step exactly as they would with no r
     const release = compile(releaseConditions[entry.name ?? ""]);
     for (const context of contexts(["plan", "apply"]))
       assert.equal(now(context), release(context), `${label(entry)}: ${JSON.stringify(context)}`);
+  }
+});
+
+test("both production deploys hand every entry step the acceptance upstream host as a masked secret", () => {
+  const input = "${{ secrets.BASALT_ACCEPTANCE_UPSTREAM_HOST }}";
+  const production = readFileSync(
+    new URL("../../.github/workflows/production.yml", import.meta.url),
+    "utf8",
+  );
+  const deploy = parse(production) as {
+    jobs: { production: { env: Record<string, string>; steps: Step[] } };
+  };
+  // The steps that hold production's secrets are the ones that run the entry; each must plan the
+  // same tools Worker, so each reads the same input.
+  const entrySteps = [...parsedSteps, ...deploy.jobs.production.steps].filter(
+    (entry) => entry.env !== undefined && "POOL_APP_SIGNING_KEY" in entry.env,
+  );
+  assert.ok(entrySteps.length > 2);
+  for (const entry of entrySteps)
+    assert.equal(
+      (entry.env as Record<string, string>).BASALT_ACCEPTANCE_UPSTREAM_HOST,
+      input,
+      entry.name ?? "a step with no name",
+    );
+  // A secret only: a variable's value is printed in every step's log of this public repository.
+  assert.equal(parsed.jobs.release.env.BASALT_ACCEPTANCE_UPSTREAM_HOST, undefined);
+  assert.equal(deploy.jobs.production.env.BASALT_ACCEPTANCE_UPSTREAM_HOST, undefined);
+  for (const text of [workflow, production]) {
+    assert.doesNotMatch(text, /vars\.BASALT_ACCEPTANCE_UPSTREAM_HOST/u);
+    assert.equal(text.match(/^ *BASALT_ACCEPTANCE_UPSTREAM_HOST: .*$/gmu)?.length, 1);
   }
 });
