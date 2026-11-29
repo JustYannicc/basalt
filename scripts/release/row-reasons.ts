@@ -73,6 +73,10 @@ const buildInput = (file: string) =>
     file,
   );
 
+/** A file inside a package by its module name: `Plan` for both `lib/Plan.js` and `src/Plan.ts`. */
+const packageModule = (file: string) =>
+  file.replace(/^(?:lib|src|dist|esm|cjs)\//u, "").replace(/\.[cm]?[jt]sx?$/u, "");
+
 /**
  * The package a source map names by its install path, its version when the package store's folder
  * records one (`.bun/<name>@<version>+<hash>/node_modules/<name>`), and the module inside it, with
@@ -89,11 +93,7 @@ export const dependencyModule = (file: string) => {
   const store =
     parts[at - 2] === ".bun" ? /^(.+?)@([^@+]+)(?:\+.*)?$/u.exec(parts[at - 1] ?? "") : null;
   const version = store && store[1]!.replace("+", "/") === name ? store[2] : undefined;
-  const module = inner
-    .join("/")
-    .replace(/^(?:lib|src|dist|esm|cjs)\//u, "")
-    .replace(/\.[cm]?[jt]sx?$/u, "");
-  return { name, version, module };
+  return { name, version, module: packageModule(inner.join("/")) };
 };
 
 /**
@@ -280,30 +280,40 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
       const configured = inputs.length
         ? `; dependencies or build configuration changed: ${listed(inputs)}`
         : "";
-      // A changed patch of a package this Worker bundles: the bytes it uploads change with it. The
-      // map names a dependency by its store path relative to the bundle, which need not resolve
-      // on disk, so its shape alone names the package.
+      // A changed dependency patch reaches this Worker only through a module it both changes and
+      // the Worker uploads; every Worker can bundle the package. The map names a dependency by its
+      // store path relative to the bundle, which need not resolve on disk, so its shape names it.
       const bundled = mapped.flatMap((file) => dependencyModule(file) ?? []);
-      const patched = [...changed.files]
+      const reaching: string[] = [];
+      const possible: string[] = [];
+      for (const patch of [...changed.files]
         .flatMap((file) => patchedPackage(file) ?? [])
-        .flatMap((patch) => {
-          const modules = [
-            ...new Set(
-              bundled
-                .filter(
-                  (dependency) =>
-                    dependency.name === patch.name &&
-                    (dependency.version === undefined || dependency.version === patch.version),
-                )
-                .map((dependency) => dependency.module),
-            ),
-          ].sort();
-          return modules.length ? [`${patch.file} (${patch.name}: ${listed(modules)})`] : [];
-        })
-        .sort();
-      const dependencyPatches = patched.length
-        ? `; a changed dependency patch reaches it: ${listed(patched)}`
+        .sort((a, b) => a.file.localeCompare(b.file))) {
+        const uploaded = new Set(
+          bundled
+            .filter(
+              (dependency) =>
+                dependency.name === patch.name &&
+                (dependency.version === undefined || dependency.version === patch.version),
+            )
+            .map((dependency) => dependency.module),
+        );
+        if (!uploaded.size) continue;
+        const change = changed.dependencyPatches.get(patch.file);
+        const hit = [...new Set((change?.files ?? []).map(packageModule))]
+          .filter((module) => uploaded.has(module))
+          .sort();
+        if (hit.length) reaching.push(`${patch.file} (${patch.name}: ${listed(hit)})`);
+        // A patch changed outside any carry, or a carry line no file section places: say so.
+        else if (!change || change.unknown)
+          possible.push(`${patch.file} (which ${patch.name} modules it changes is not known)`);
+      }
+      const maybe = possible.length
+        ? `; a changed dependency patch may reach it: ${listed(possible)}`
         : "";
+      const dependencyPatches =
+        (reaching.length ? `; a changed dependency patch reaches it: ${listed(reaching)}` : "") +
+        maybe;
       const vite = Boolean(("props" in node ? (node.props as WorkerProps) : {}).vite);
       const named = row.changedProps.length > 0 || row.bindings.length > 0;
       lines.push(
@@ -316,13 +326,15 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
               ? `${row.fqn}: its bundle's source map names no file in this checkout, so which changed files reach it is not known`
               : reached.length
                 ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}${dependencyPatches}`
-                : patched.length
-                  ? `${row.fqn}: a changed dependency patch reaches this Worker: ${listed(patched)}${stamped}${configured}`
-                  : stamped
-                    ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
-                    : inputs.length
-                      ? `${row.fqn}: no changed source file reaches this Worker${configured}`
-                      : `${row.fqn}: no changed file reaches this Worker`,
+                : reaching.length
+                  ? `${row.fqn}: a changed dependency patch reaches this Worker: ${listed(reaching)}${stamped}${maybe}${configured}`
+                  : possible.length
+                    ? `${row.fqn}: a changed dependency patch may reach this Worker: ${listed(possible)}${stamped}${configured}`
+                    : stamped
+                      ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
+                      : inputs.length
+                        ? `${row.fqn}: no changed source file reaches this Worker${configured}`
+                        : `${row.fqn}: no changed file reaches this Worker`,
       );
     }
     if (row.action === "update" && !row.changedProps.length && !row.bindings.length)

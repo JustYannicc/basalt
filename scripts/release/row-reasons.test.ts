@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import {
   carryTargets,
   changedFiles,
+  nestedTargets,
   deployedCommit,
   perReleaseFiles,
   type ChangedFiles,
@@ -38,7 +39,16 @@ const changes = (...files: string[]): ChangedFiles => ({
   deployed,
   files: new Set(files),
   upstreamPin: false,
+  dependencyPatches: new Map(),
   counts: { byCommit: files.length, fromCarries: 0, stamps: 0 },
+});
+/** As `changes`, with what changed carries change inside each dependency patch they rewrite. */
+const patchChanges = (
+  patches: Record<string, { files: string[]; unknown: boolean }>,
+  ...files: string[]
+): ChangedFiles => ({
+  ...changes(...Object.keys(patches), ...files),
+  dependencyPatches: new Map(Object.entries(patches)),
 });
 const provide: ReasonInput["provide"] = (effect) =>
   effect.pipe(
@@ -196,6 +206,39 @@ test("a Worker the plan built no bundle for says what its row names, or that the
   );
 });
 
+test("a carry that rewrites a dependency patch names the package files its changed lines fall in", () => {
+  // The real carry that patched the deploy library's planner and container provider.
+  const carry = readFileSync(
+    join(root, "patches/0814-alchemy-container-diff-reason.patch"),
+    "utf8",
+  );
+  const [target] = carryTargets(undefined, carry);
+  assert.match(target ?? "", /^patches\/alchemy@[^/]+\.patch$/u);
+  assert.deepEqual(nestedTargets(undefined, carry, target!), {
+    files: [
+      "lib/Cloudflare/Containers/ContainerProvider.js",
+      "lib/Plan.js",
+      "src/Cloudflare/Containers/ContainerProvider.ts",
+      "src/Plan.ts",
+    ],
+    unknown: false,
+  });
+  // Unchanged between two versions: nothing; one nested file's lines changed: that file only.
+  assert.deepEqual(nestedTargets(carry, carry, target!), { files: [], unknown: false });
+  const edited = carry.replace(
+    "+  providerReason?: string;",
+    "+  providerReason?: string | undefined;",
+  );
+  assert.notEqual(edited, carry);
+  assert.deepEqual(nestedTargets(carry, edited, target!), {
+    files: ["src/Plan.ts"],
+    unknown: false,
+  });
+  // A hunk that shows no nested header leaves its changed line's file unknown.
+  const headless = `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n context\n+ added line\n`;
+  assert.deepEqual(nestedTargets(undefined, headless, target!), { files: [], unknown: true });
+});
+
 test("a bundled dependency is named by package, store version and module, and a patch by its package", () => {
   assert.deepEqual(
     dependencyModule(
@@ -249,23 +292,45 @@ test("a Worker that bundles a patched dependency names the changed patch and the
   const { version } = JSON.parse(
     readFileSync(join(realpathSync(join(root, "node_modules/alchemy")), "package.json"), "utf8"),
   ) as { version: string };
-  // A carry that patches the library changes this file of the prepared tree.
+  // A carry that patches the library rewrites this file of the prepared tree.
   const patch = `.upstream/patches/alchemy@${version}.patch`;
-  const lines = await reasons(planned, changes(patch, "README.md"));
-  assert.ok(
-    lines.includes(
-      `ArtifactsCredentials: a changed dependency patch reaches this Worker: ${patch} (alchemy: Util/data)`,
-    ),
-    lines.join("\n"),
+  const read = async (change: { files: string[]; unknown: boolean }) => {
+    const lines = await reasons(planned, patchChanges({ [patch]: change }, "README.md"));
+    return lines.find(
+      (line) => line.startsWith("ArtifactsCredentials: ") && !line.includes("provider's own diff"),
+    );
+  };
+  // The carry changes a module this Worker uploads: named, with that module only.
+  assert.equal(
+    await read({ files: ["lib/Util/data.js", "lib/Plan.js", "src/Util/data.ts"], unknown: false }),
+    `ArtifactsCredentials: a changed dependency patch reaches this Worker: ${patch} (alchemy: Util/data)`,
+  );
+  // It changes only modules this Worker does not upload, as a planner carry for a Worker that
+  // bundles other parts of the library: the patch does not reach it.
+  assert.equal(
+    await read({ files: ["lib/Plan.js", "src/Plan.ts"], unknown: false }),
+    "ArtifactsCredentials: no changed file reaches this Worker",
+  );
+  // Which files it changes is not known: it may reach the Worker, and the line says only that.
+  assert.equal(
+    await read({ files: [], unknown: true }),
+    `ArtifactsCredentials: a changed dependency patch may reach this Worker: ${patch} (which alchemy modules it changes is not known)`,
+  );
+  const all = await reasons(
+    planned,
+    patchChanges({ [patch]: { files: ["lib/Util/data.js"], unknown: false } }),
   );
   // Names only: no store path, version hash or absolute path reaches the line.
-  assert.ok(!lines.some((line) => /node_modules|\.bun|\+[0-9a-f]{8,}|^\//u.test(line)));
+  assert.ok(!all.some((line) => /node_modules|\.bun|\+[0-9a-f]{8,}|^\//u.test(line)));
   // A patch of a package the Worker does not bundle, or of another version, does not reach it.
   for (const other of [
     ".upstream/patches/kysely@0.28.0.patch",
     ".upstream/patches/alchemy@0.0.0.patch",
   ]) {
-    const unrelated = await reasons(planned, changes(other));
+    const unrelated = await reasons(
+      planned,
+      patchChanges({ [other]: { files: ["lib/Util/data.js"], unknown: false } }),
+    );
     assert.ok(
       unrelated.includes("ArtifactsCredentials: no changed file reaches this Worker"),
       unrelated.join("\n"),
