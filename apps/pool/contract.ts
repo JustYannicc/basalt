@@ -46,7 +46,8 @@ export interface UsageWindow {
   readonly observedAt: string | null;
 }
 
-export type AccountState = "active" | "disabled" | "unavailable" | "error";
+/** `withheld`: the viewer may not read this account, so its state isn't shown to them. */
+export type AccountState = "active" | "disabled" | "unavailable" | "error" | "withheld";
 
 /** How current the account's limit reading is: `never` before its first reading. */
 export type ReadingFreshness = "fresh" | "stale" | "never";
