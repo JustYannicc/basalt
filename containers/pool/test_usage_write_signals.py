@@ -67,6 +67,7 @@ class UsageQueueSignalTests(unittest.TestCase):
             'POOL_USAGE_QUEUE_STOP {"written":0,"lost":12,"oldest_age_ms":900,"write_failed":12,"wait_ended":0}':
                 'POOL_USAGE_QUEUE_STOP {"lost":12,"oldest_age_ms":900,"wait_ended":0,"write_failed":12,"written":0}',
             'POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}': 'POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}',
+            'POOL_APP_LOG_DROPPED {"count":3}': 'POOL_APP_LOG_DROPPED {"count":3}',
         }
         for message, forwarded in lines.items():
             with self.subTest(message=message):

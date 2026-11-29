@@ -583,6 +583,15 @@ test("pool carries bind the exact source, patch bytes and manual retirement proo
           patch.retirement.requires,
           /stop-drain, database-away, wait-ended, after-stop, bound and gauge regressions/,
         );
+      } else if (patch.identity === "cliproxy-home-app-log-once-a-second") {
+        assert.equal(name, "home");
+        assert.equal(patch.file, "0840-home-app-log-once-a-second.patch");
+        assert.match(patch.retirement.requires, /writes them once a second as multi-row INSERTs/);
+        assert.match(patch.retirement.requires, /only the diagnostic database row waits/);
+        assert.match(
+          patch.retirement.requires,
+          /one-batch, never-waits, bound, failed-flush, final-flush and push-path regressions/,
+        );
       } else if (patch.identity === "cliproxy-node-limit-failover") {
         assert.equal(name, "node");
         assert.equal(patch.file, "0769-node-limit-failover.patch");
