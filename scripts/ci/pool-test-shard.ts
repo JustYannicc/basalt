@@ -19,7 +19,7 @@ export type PoolTestShard = (typeof poolTestShards)[number];
 export const poolTestTimesFile = "scripts/ci/pool-test-times.json";
 
 /** What each file loads, from the repository's own import graph: imports, paths and spawns. */
-const loads = (graph: ImportGraph) => {
+export const loads = (graph: ImportGraph) => {
   const edges = new Map<string, string[]>();
   for (const [target, importers] of graph.importers)
     for (const importer of importers) edges.set(importer, [...(edges.get(importer) ?? []), target]);
