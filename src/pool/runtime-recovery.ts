@@ -1,19 +1,58 @@
 import { Schema } from "effect";
-import type { PoolStatus } from "./lifecycle.ts";
+import { poolLifecycle, type PoolStatus } from "./lifecycle.ts";
+import { policyHealthLeaseMs } from "./runtime-health.ts";
+import { forcedStopGraceMs, runtimeStartupMs } from "./runtime-slots/forced-restart-timing.ts";
 import {
   decodeRecoveryApproval,
+  recoveryApprovalLifeMs,
+  recoveryApprovalSkewMs,
   recoveryOperationId as operationId,
   RecoveryRefused,
   type RecoveryApproval,
   type AutomaticApproval,
 } from "./recovery-approval.ts";
 export {
+  recoveryApprovalLifeMs,
+  recoveryApprovalSkewMs,
   runtimeRecoveryPath,
   runtimeRecoveryPrefix,
   RecoveryRefused,
   type RecoveryApproval,
   type RecoveryDrift,
 } from "./recovery-approval.ts";
+
+/**
+ * Counted, not enforced: the platform calls on the path that no code times. Those are the started
+ * receipt, the stop mark, the ready revision, the final receipt and the automatic attempt, all
+ * storage writes; the stop's `destroy()`; the start's inactivity timer; and the operations bridge.
+ * Each normally takes milliseconds. If together they outlast it, the workflow reports the reply as
+ * unconfirmed and exits red, while the restart itself still finishes and its receipt says how.
+ */
+export const recoveryReplyMarginMs = 15_000;
+/**
+ * How long the legacy recovery workflow waits for a restart's reply: one term per phase of the
+ * path, each a limit the code enforces where it can.
+ * - The approval's clock allowance and life, 65 s, bound everything before the stop: the automatic
+ *   check, the boot read and any warm in flight. The decoder refuses an approval signed further
+ *   ahead or living longer, and `begin` refuses an expired one as its last step before the stop.
+ *   A warm in flight that outlasts the approval ends by its own startup deadline, after which the
+ *   call is refused at once.
+ * - The stop grace, 75 s: `stopGracefully` destroys the container when it runs out.
+ * - The startup allowance, 180 s: the readiness loop starts no read past its deadline and gives up.
+ * - The last readiness read, 1.5 s: started before the deadline, its lease timer aborts it.
+ * - The readiness retry, 1 s: counted; a fixed timer between failed reads, so it cannot grow.
+ * - The margin: counted, not enforced, for the untimed platform calls above.
+ * A wait added to the path belongs here; the recovery reply test walks the path at these limits.
+ */
+export const legacyRestartReplyMs =
+  recoveryApprovalSkewMs +
+  recoveryApprovalLifeMs +
+  forcedStopGraceMs +
+  runtimeStartupMs +
+  policyHealthLeaseMs +
+  poolLifecycle.readinessRetryMs +
+  recoveryReplyMarginMs;
+
 export interface RecoveryReceipt {
   operationId: string;
   instanceId: string;
@@ -149,20 +188,19 @@ export class RuntimeRecovery {
             }));
           if (drift.length) throw new RecoveryRefused(409, drift);
         }
+        // Before the automatic attempt is consumed, so a refusal here leaves nothing behind.
+        if (approval.expiresAt <= this.now()) throw new RecoveryRefused(401);
         if (approval.action === "restart-automatic") {
           await this.automatic!.consume(approval);
         }
-        if (approval.expiresAt <= this.now()) throw new RecoveryRefused(401);
         await this.storage.put(key, started);
         consumed = true;
       };
-      if (approval.action === "restart") await begin();
       let receipt: RecoveryReceipt;
       try {
-        // The lifecycle runs this guard after any pending warm, directly before its stop.
-        const status = await this.runtime.restart(
-          approval.action !== "restart" ? begin : undefined,
-        );
+        // Every route's guard runs inside the lifecycle, after any warm in flight and directly
+        // before its stop, so no stop runs on an approval that expired while it waited.
+        const status = await this.runtime.restart(begin);
         if (!consumed) throw new RecoveryRefused(503);
         const unchanged = approval.action !== "restart" && status.boot_id === approval.bootId;
         receipt = {

@@ -298,6 +298,89 @@ test("the owner controller restarts the exact runtime once and serves models aft
   assert.deepEqual(await response.json(), { data: [{ id: "synthetic-model" }] });
 });
 
+test("a recovery the guard refuses through the Worker's own path stops nothing and leaves no receipt", async () => {
+  const values = new Map<string, unknown>();
+  let starts = 0,
+    destroys = 0;
+  const key = "ab".repeat(32),
+    instanceId = "a".repeat(64),
+    // A reviewed approval names a hex image digest.
+    imageHash = "b".repeat(16);
+  const container = {
+    running: true,
+    start() {
+      this.running = true;
+      starts++;
+    },
+    async destroy() {
+      this.running = false;
+      destroys++;
+    },
+    setInactivityTimeout: async () => {},
+    getTcpPort() {
+      return {
+        fetch: async () =>
+          Response.json({ boot_id: crypto.randomUUID(), started_at: "2026-11-04T00:00:00Z" }),
+      };
+    },
+  };
+  const worker = new PoolContainer(
+    {
+      id: { toString: () => instanceId },
+      container,
+      waitUntil: () => {},
+      storage: Object.assign(new RuntimeMap(values), {
+        getAlarm: async () => null,
+        setAlarm: async () => {},
+      }),
+    },
+    {
+      POOL_DATABASE_URL: "postgres://fixture",
+      POOL_MANAGEMENT_KEY: "fixture",
+      POOL_APP_SIGNING_KEY: key,
+      POOL_IMAGE_HASH: imageHash,
+    },
+  );
+  const env = {
+    PoolContainer: {
+      jurisdiction() {
+        return {
+          getByName() {
+            return worker;
+          },
+        };
+      },
+    },
+  };
+  const at = Date.now(),
+    operationId = crypto.randomUUID();
+  // The decoder admits it; the guard, run by the lifecycle directly before the stop, finds that the
+  // runtime's boot is not the one it names.
+  const envelope = await signEnvelope(key, runtimeRecoveryPrefix, {
+    version: 1,
+    action: "restart-reviewed",
+    operationId,
+    instanceId,
+    imageHash,
+    release: "f".repeat(40),
+    bootId: crypto.randomUUID(),
+    at,
+    expiresAt: at + 60_000,
+  });
+  const response = await PoolOperations.prototype.fetch.call(
+    { env },
+    new Request("https://pool/runtime-recovery", {
+      method: "POST",
+      body: JSON.stringify({ envelope }),
+    }),
+  );
+  assert.equal(response.status, 409);
+  assert.equal(destroys, 0);
+  assert.equal(starts, 0);
+  assert.equal(container.running, true);
+  assert.equal(values.get(`runtime-recovery-v1:${operationId}`), undefined);
+});
+
 test("the Durable Object alarm provisions pending pool members", async () => {
   const pool = {
     pool: "fake-pool",
