@@ -34,7 +34,7 @@ export const exitRunLimits = {
   deploy: 30,
   destroy: 18,
   sweep: 13,
-  job: 195,
+  job: 200,
   dailyJob: 20,
 } as const;
 

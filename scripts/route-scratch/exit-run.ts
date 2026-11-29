@@ -274,10 +274,11 @@ export const accountReadsMs = 570_000;
 /**
  * The account `accountReadsMs` is measured against, and the most stage 2's run step reads: each
  * account-wide list (applications, Durable Object namespaces, Worker scripts, 100 a page) at most
- * `listPages` pages, and each of this stage's image repositories' tag lists at most `tagPages`
- * (the registry ends a list with an empty, linked page). `pageGuard` holds the run to it.
+ * `listPages` pages, and the tag lists of at most `repositories` image repositories, this stage's
+ * applications' own, each at most `tagPages` (the registry ends a list with an empty, linked page).
+ * `pageGuard` holds the run to it.
  */
-export const inventoryAssumption = { listPages: 2, tagPages: 3 } as const;
+export const inventoryAssumption = { listPages: 2, tagPages: 3, repositories: 2 } as const;
 
 const listKinds = [
   ["applications", /\/containers\/applications$/u],
@@ -289,15 +290,19 @@ const listKinds = [
 export const inventoryOutgrown = "route_scratch_inventory_outgrew_its_measurement";
 
 /**
- * A fetch that holds the stage's inventories to `inventoryAssumption`: a list page or a tag page
- * past it is refused before it is sent, with a fixed line naming the list, so the run step ends red
- * rather than running past what it was measured for. As each list ends, its pages print, so a step
- * cut later still shows how far the account had grown. Counts and list kinds only: no URL or name.
+ * A fetch that holds the stage's inventories to `inventoryAssumption`: a list page, a tag page or a
+ * repository past it is refused before it is sent, with a fixed line naming the list, so the run
+ * step ends red rather than running past what it was measured for. As each list ends, its pages
+ * print, so a step cut later still shows how far the account had grown. Counts and list kinds
+ * only: no URL or name.
  */
 export function pageGuard(fetch: typeof globalThis.fetch, log: (line: string) => void) {
-  const { listPages, tagPages } = inventoryAssumption;
+  const { listPages, tagPages, repositories } = inventoryAssumption;
   // Per repository: two repositories' tag lists may be read side by side.
   const tagPagesNow = new Map<string, number>();
+  // The repositories one inventory reads: each inventory reads the registry's catalog first, and
+  // inventories run one after another.
+  let repositoriesRead = new Set<string>();
   const refuse = (list: string) => {
     log(JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list }));
     return Promise.reject(new Error(inventoryOutgrown));
@@ -308,10 +313,16 @@ export function pageGuard(fetch: typeof globalThis.fetch, log: (line: string) =>
     const kind = listKinds.find(([, path]) => path.test(url.pathname))?.[0];
     const listed = kind !== undefined && Number.isInteger(page) && page >= 1;
     if (listed && page > listPages) return refuse(kind);
+    if (url.pathname === "/v2/_catalog") repositoriesRead = new Set();
     let tagPage: number | undefined;
     if (url.pathname.endsWith("/tags/list")) {
-      // A tag list's first page asks by size only; each later one carries the registry's cursor.
-      const later = url.searchParams.has("last") || url.searchParams.has("cursor");
+      // A tag list's first page asks by size only; each later one carries a cursor besides `n`,
+      // whatever name the registry's next link gives it.
+      const later = [...url.searchParams.keys()].some((name) => name !== "n");
+      if (!later) {
+        repositoriesRead.add(url.pathname);
+        if (repositoriesRead.size > repositories) return refuse("repositories");
+      }
       tagPage = later ? (tagPagesNow.get(url.pathname) ?? 0) + 1 : 1;
       tagPagesNow.set(url.pathname, tagPage);
       if (tagPage > tagPages) return refuse("tags");
@@ -446,18 +457,11 @@ export async function endOfRun({
 export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: ExitRunInput) {
   // The signed envelopes and the sign-in flow go to the scratch stage's own Worker only.
   assertScratchOrigin(origin);
-  const found = await machineBefore(boat, name, log);
-  const machine = scratchMachine(boat, found.sandboxId, { echoPort });
-  const address = Redacted.make(found.address);
-  const client = stageClient(origin, key, { address: Redacted.value(address), port: echoPort });
-  let firstStop: unknown;
-  const capped = async () => {
-    const record = await boat.read(found.sandboxId);
-    firstStop = record?.archiveAfter;
-    return lifetimeCapped(record, Date.now());
-  };
-  try {
-    return await setUpThenCheck(
+  return aroundSchedule(boat, name, log, (found, capped) => {
+    const machine = scratchMachine(boat, found.sandboxId, { echoPort });
+    const address = Redacted.make(found.address);
+    const client = stageClient(origin, key, { address: Redacted.value(address), port: echoPort });
+    return setUpThenCheck(
       { machine, authority: stage.authority, address, echoPort, log, capped },
       (needs) =>
         exitSchedule(
@@ -472,6 +476,33 @@ export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: E
           needs,
         ),
     );
+  });
+}
+
+/**
+ * exitRun's reads of Boat that no check's deadline holds, around its schedule: this run's machine
+ * before it, and whether the run moved Boat's stop time after it, whatever the schedule did.
+ * `capped`, setup row 1, reads the stop time the second read compares with. `worst-case.test.ts`
+ * measures this with an empty schedule.
+ */
+export async function aroundSchedule<A>(
+  boat: Pick<BoatClient, "findByName" | "networkPolicy" | "read">,
+  name: string,
+  log: (line: string) => void,
+  schedule: (
+    found: Awaited<ReturnType<typeof machineBefore>>,
+    capped: () => Promise<boolean>,
+  ) => Promise<A>,
+) {
+  const found = await machineBefore(boat, name, log);
+  let firstStop: unknown;
+  const capped = async () => {
+    const record = await boat.read(found.sandboxId);
+    firstStop = record?.archiveAfter;
+    return lifetimeCapped(record, Date.now());
+  };
+  try {
+    return await schedule(found, capped);
   } finally {
     await stopTimeAfter(boat, found.sandboxId, firstStop, log);
   }
@@ -482,7 +513,7 @@ export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: E
  * policy as a fact. Only the probe's machine is held to the policy; this one's is reported, so a
  * policy Boat has not applied yet shows as itself rather than as a failed setup or route.
  */
-export async function machineBefore(
+async function machineBefore(
   boat: Pick<BoatClient, "findByName" | "networkPolicy">,
   name: string,
   log: (line: string) => void,
@@ -494,7 +525,7 @@ export async function machineBefore(
 }
 
 /** exitRun's read after its schedule: whether the run's own commands moved Boat's stop time. */
-export async function stopTimeAfter(
+async function stopTimeAfter(
   boat: Pick<BoatClient, "read">,
   sandboxId: string,
   firstStop: unknown,

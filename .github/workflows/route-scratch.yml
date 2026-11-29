@@ -113,7 +113,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-2'
     runs-on: ubuntu-latest
     # This limit and the run, destroy and sweep steps' are exitRunLimits (route-scratch settings.ts).
-    timeout-minutes: 195
+    timeout-minutes: 200
     environment:
       name: route-scratch
       deployment: false
@@ -123,14 +123,18 @@ jobs:
       ROUTE_SCRATCH_GO: ${{ inputs.go }}
     steps:
       - name: Refuse every ref but main
+        timeout-minutes: 2
         run: test "$GITHUB_REF" = refs/heads/main
       - uses: actions/checkout@v4
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
+        timeout-minutes: 2
         with:
           node-version: 24.18.0
       - uses: oven-sh/setup-bun@v2
+        timeout-minutes: 2
         with:
           bun-version: 1.4.2
       - name: Prepare the deployment toolchain
@@ -186,11 +190,14 @@ jobs:
       deployment: false
     steps:
       - name: Refuse every ref but main
+        timeout-minutes: 2
         run: test "$GITHUB_REF" = refs/heads/main
       - uses: actions/checkout@v4
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
+        timeout-minutes: 2
         with:
           node-version: 24.18.0
       - name: Sweep and read back that Boat holds no machine of this test

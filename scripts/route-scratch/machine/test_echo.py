@@ -34,20 +34,31 @@ class Echo:
     def __init__(self, handshake_seconds="0.5"):
         self.dir = tempfile.TemporaryDirectory()
         self.control = os.path.join(self.dir.name, "echo.sock")
-        self.port = free_port()
-        self.process = subprocess.Popen(
-            [sys.executable, "-I", ECHO, "serve", "--port", str(self.port), "--control", self.control,
-             "--handshake-seconds", handshake_seconds],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
         self.replies = []
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and self.process.poll() is None:
-            if os.path.exists(self.control) and self.ctl("ping")[0] == 0:
-                return
-            time.sleep(0.05)
-        self.stop()
-        raise RuntimeError("the echo never answered its control socket")
+        # A probed port can be taken by another process before the echo binds it, on a busy runner
+        # above all; the echo then exits at once, and a fresh port is tried. One that runs and never
+        # answers is not retried.
+        printed = ""
+        for _ in range(5):
+            self.port = free_port()
+            self.process = subprocess.Popen(
+                [sys.executable, "-I", ECHO, "serve", "--port", str(self.port), "--control",
+                 self.control, "--handshake-seconds", handshake_seconds],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and self.process.poll() is None:
+                if os.path.exists(self.control) and self.ctl("ping")[0] == 0:
+                    return
+                time.sleep(0.05)
+            exited = self.process.poll() is not None
+            printed = self.end()
+            if not exited:
+                break
+        self.dir.cleanup()
+        # The echo prints type names only.
+        said = printed.strip() or "nothing printed"
+        raise RuntimeError(f"the echo never answered its control socket: {said}")
 
     def ctl(self, *args):
         done = subprocess.run(
@@ -87,11 +98,15 @@ class Echo:
         sock.connect((host, self.port))
         return sock
 
-    def stop(self):
+    def end(self):
         self.process.terminate()
         out, err = self.process.communicate(timeout=10)
-        self.dir.cleanup()
         return out.decode() + err.decode()
+
+    def stop(self):
+        printed = self.end()
+        self.dir.cleanup()
+        return printed
 
 
 def events(response):

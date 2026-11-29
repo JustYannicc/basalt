@@ -6,10 +6,10 @@
  */
 import { fileURLToPath } from "node:url";
 import { defaultIdleMs, runChecks } from "./checks.ts";
-import { scratchAccount } from "./cloudflare.ts";
+import { scratchAccount, type Account } from "./cloudflare.ts";
 import { cutDeploy, exitDestroy, exitRun, exitStage, pageGuard } from "./exit-run.ts";
 import { operate, publicFailure } from "./operate.ts";
-import { guard, type Stage } from "./settings.ts";
+import { guard, type Mode, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
 
 const cloud = fileURLToPath(new URL("../../.upstream/apps/hosted/cloud", import.meta.url));
@@ -64,6 +64,31 @@ export function releaseStack(
 export const operationStack = (stack: ReturnType<typeof releaseStack>, exitNode: boolean) =>
   exitNode ? cutDeploy(stack) : stack;
 
+/**
+ * The stage's account for one operation, made with the deadline a destroy sets. Stage 2's run step
+ * reads it behind `pageGuard`, so no more than that step was measured for; every other operation,
+ * a destroy above all, reads it in full, so a grown account never stops a teardown.
+ */
+export function stageAccount(
+  account: Omit<Account, "deadline">,
+  stage: Stage,
+  mode: Mode,
+  exitNode: boolean,
+  log: (line: string) => void,
+) {
+  const guarded = exitNode && mode === "run";
+  const fetcher = guarded ? pageGuard(account.fetcher ?? globalThis.fetch, log) : account.fetcher;
+  return (deadline?: number) =>
+    scratchAccount(
+      {
+        ...account,
+        ...(fetcher ? { fetcher } : {}),
+        ...(deadline === undefined ? {} : { deadline }),
+      },
+      stage,
+    );
+}
+
 // Only the workflow's own run operates the stage; an import (a test's) starts nothing.
 if (import.meta.main) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -77,18 +102,7 @@ if (import.meta.main) {
     if (exit) Object.assign(process.env, exit.stackEnv);
     const stack = releaseStack(cloud);
     const log = (line: string) => console.log(line);
-    // Stage 2's run step reads no more of the account than its run step was measured for.
-    const fetcher = exit && mode === "run" ? pageGuard(globalThis.fetch, log) : undefined;
-    const account = (deadline?: number) =>
-      scratchAccount(
-        {
-          accountId,
-          token,
-          ...(deadline === undefined ? {} : { deadline }),
-          ...(fetcher ? { fetcher } : {}),
-        },
-        stage,
-      );
+    const account = stageAccount({ accountId, token }, stage, mode, exit !== undefined, log);
     try {
       const passed =
         exit && mode === "destroy"

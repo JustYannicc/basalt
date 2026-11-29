@@ -13,23 +13,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { boatClient, boatTimings, deleteRoomMs } from "./boat.ts";
-import { scratchAccount, TeardownStopped, type ScratchAccount } from "./cloudflare.ts";
+import { TeardownStopped, type ScratchAccount } from "./cloudflare.ts";
 import {
   accountReadsMs,
+  aroundSchedule,
   endOfRun,
   exitDestroy,
   exitStage,
   inventoryAssumption,
   inventoryOutgrown,
-  machineBefore,
-  pageGuard,
-  stopTimeAfter,
   teardownMs,
 } from "./exit-run.ts";
 import { scratchMachine } from "./machine/admin.ts";
 import { recordMachine } from "./machine-ids.ts";
 import { operate } from "./operate.ts";
-import { operationStack } from "./run.ts";
+import { operationStack, stageAccount } from "./run.ts";
 import { applicationNames, machineName, stepStartAllowanceMs, workerName } from "./settings.ts";
 import { REQUEST_TIMEOUT_MS } from "./stage-api.mjs";
 import { StackCut } from "./stack-child.ts";
@@ -152,7 +150,8 @@ test("the destroy's measured worst case fits its step, whichever way this run's 
 
 test("two machines under this run's name: the destroy deletes one and leaves the other to the final sweep", async (t) => {
   // Two creates of one name that Boat both accepted: the list shows one, the record holds the other.
-  const listed = machine("bx_run00001", runName, "running", true);
+  // The listed one's delete completes, so a destroy that went on to the second would reach it.
+  const listed = machine("bx_run00001", runName, "running", true, { deletes: 150_000 });
   const recordedOnly = machine("bx_run00002", runName, "archived", false);
   const { ms, deleted } = await measureDestroy([probe("running", true), recordedOnly, listed]);
   t.diagnostic(
@@ -367,29 +366,62 @@ const artifacts = Array.from({ length: (tagPages - 2) * 5 + 1 - 3 }, (_, index) 
   type: "application/vnd.in-toto+json",
 }));
 
-/** The stage's account as the run step reads it, slowed to every request's cap on `clock`. */
+type SlowAccountOptions = {
+  readonly registryArtifacts?: typeof artifacts;
+  readonly repositories?: readonly string[];
+  /** What the registry's next link calls its cursor: the shipped registry's is `last`. */
+  readonly cursorName?: string;
+};
+
+/**
+ * The stage's account as the run step reads it, from fresh rows, slowed to every request's cap on
+ * `clock`. `sent` holds every request that reached it.
+ */
 function slowAccount(
   clock: ReturnType<typeof eventClock>,
   rows: typeof accountRows,
-  registryArtifacts = artifacts,
+  {
+    registryArtifacts = artifacts,
+    repositories = applicationNames("test-route-scratch-2"),
+    cursorName = "last",
+  }: SlowAccountOptions = {},
 ) {
   const cloudflare = fakeAccount({
-    live: rows,
-    tags: Object.fromEntries(
-      applicationNames("test-route-scratch-2").map((name) => [`acct/${name}`, ["build1"]]),
-    ),
+    // The fake keeps its rows by reference, and a deploy adds to them.
+    live: {
+      applications: [...rows.applications],
+      namespaces: [...rows.namespaces],
+      scripts: [...rows.scripts],
+    },
+    tags: Object.fromEntries(repositories.map((name) => [`acct/${name}`, ["build1"]])),
     // The registry as it answered on 27-11-2026: five a page, and an empty, linked last page.
     cloudflare: { pageSize: 5, artifacts: registryArtifacts, emptyEnd: true },
   });
+  const sent: URL[] = [];
   const slow = (async (url: string | URL | Request, init?: RequestInit) => {
     await clock.wait(REQUEST_TIMEOUT_MS - 1);
-    const response = await cloudflare.fetcher(url, init);
-    const page = Number(new URL(String(url)).searchParams.get("page") ?? "");
+    sent.push(new URL(String(url)));
+    const asked = new URL(String(url));
+    const renamed = cursorName !== "last";
+    // The fake names its cursor `last`; this registry names it `cursorName` both ways.
+    const cursor = asked.searchParams.get(cursorName);
+    if (renamed && cursor !== null) {
+      asked.searchParams.delete(cursorName);
+      asked.searchParams.set("last", cursor);
+    }
+    const response = await cloudflare.fetcher(renamed ? asked.href : url, init);
+    const link = response.headers.get("link");
+    if (renamed && link !== null)
+      return new Response(response.body, {
+        status: response.status,
+        headers: { link: link.replace("&last=", `&${cursorName}=`) },
+      });
+    const page = Number(asked.searchParams.get("page") ?? "");
     if (!Number.isInteger(page) || page < 1) return response;
     // The shared fake names every list one page long; Cloudflare names the pages the list has, so
     // the inventory reads them all.
     const body = (await response.json()) as { result?: unknown[]; result_info?: object };
-    const path = new URL(String(url)).pathname;
+    const path = asked.pathname;
     const kind = path.endsWith("/containers/applications")
       ? "applications"
       : path.endsWith("/durable_objects/namespaces")
@@ -402,29 +434,37 @@ function slowAccount(
       headers: response.headers,
     });
   }) as typeof fetch;
-  return { cloudflare, slow };
+  return { cloudflare, slow, sent };
 }
 
+const scratchCredentials = { accountId: "acct", token: "cf_test" };
+
+/** The assumed account with one more page of scripts than the run step was measured for. */
+const grownScripts = {
+  ...accountRows,
+  scripts: [
+    ...accountRows.scripts,
+    ...Array.from({ length: 100 }, (_, index) => script(`basalt-production-more-${index}`)),
+  ],
+};
+
 /**
- * The run step outside its schedule, as the run makes it: operate's run mode against the stage's
- * account behind the run's own page guard, the deploy standing in as instant (its cut is its own
- * term), and exitRun's reads of Boat before and after its schedule.
+ * The run step outside its schedule, as the run makes it: operate's run mode against the account
+ * the run's own factory makes, the deploy standing in as instant (its cut is its own term), and
+ * exitRun's reads of Boat around an empty schedule.
  */
-async function measureReads(rows: typeof accountRows, registryArtifacts = artifacts) {
+async function measureReads(rows: typeof accountRows, options: SlowAccountOptions = {}) {
   const clock = eventClock();
-  const { cloudflare, slow } = slowAccount(clock, rows, registryArtifacts);
+  const { cloudflare, slow, sent } = slowAccount(clock, rows, options);
   const lines: string[] = [];
   const log = (line: string) => lines.push(line);
-  const account = scratchAccount(
-    {
-      accountId: "acct",
-      token: "cf_test",
-      fetcher: pageGuard(slow, log),
-      now: clock.now,
-      wait: clock.sleep,
-    },
+  const account = stageAccount(
+    { ...scratchCredentials, fetcher: slow, now: clock.now, wait: clock.sleep },
     "test-route-scratch-2",
-  );
+    "run",
+    true,
+    log,
+  )();
   const boat = slowBoat(clock, [machine("bx_run00001", runName, "running", true)]);
   const client = boatClient({
     fetch: boat.fetch,
@@ -444,17 +484,29 @@ async function measureReads(rows: typeof accountRows, registryArtifacts = artifa
         for (const name of applicationNames("test-route-scratch-2"))
           cloudflare.live.applications!.push(application({ id: `app-${name}`, name }));
       },
-      checks: async () => {
-        const found = await machineBefore(client, runName, log);
-        await stopTimeAfter(client, found.sandboxId, undefined, log);
-        return {};
-      },
+      checks: () => aroundSchedule(client, runName, log, async () => ({})),
       log,
     }).catch(() => false);
     ms = clock.now() - started;
   });
-  return { ms, passed, lines };
+  return { ms, passed, lines, sent };
 }
+
+/** The most pages any one tag list took in a row, from its first page on. */
+const mostTagPages = (sent: readonly URL[]) => {
+  const pages = new Map<string, number>();
+  let most = 0;
+  for (const url of sent.filter((url) => url.pathname.endsWith("/tags/list"))) {
+    const later = [...url.searchParams.keys()].some((name) => name !== "n");
+    const page = later ? (pages.get(url.pathname) ?? 0) + 1 : 1;
+    pages.set(url.pathname, page);
+    most = Math.max(most, page);
+  }
+  return most;
+};
+
+const refusal = (list: string) =>
+  JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list });
 
 test("the run step outside its schedule, every page and request at its cap, fits what its sum allows", async (t) => {
   const { ms, passed, lines } = await measureReads(accountRows);
@@ -481,37 +533,91 @@ test("the run step outside its schedule, every page and request at its cap, fits
   );
 });
 
+test("the repositories the run step reads are the stage's applications'", () => {
+  assert.equal(inventoryAssumption.repositories, applicationNames("test-route-scratch-2").length);
+});
+
 test("an account past what the run step was measured for is refused before the page past it, red", async () => {
-  const grown = {
-    ...accountRows,
-    scripts: [
-      ...accountRows.scripts,
-      ...Array.from({ length: 100 }, (_, index) => script(`basalt-production-more-${index}`)),
-    ],
-  };
-  const { passed, lines } = await measureReads(grown);
+  const { passed, lines, sent } = await measureReads(grownScripts);
   assert.equal(passed, false);
+  assert.ok(lines.includes(refusal("scripts")));
+  const scriptsPages = sent.filter((url) => url.pathname.endsWith("/workers/scripts"));
+  assert.ok(scriptsPages.length > 0, "the scripts list was read");
   assert.ok(
-    lines.includes(
-      JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list: "scripts" }),
-    ),
+    scriptsPages.every((url) => Number(url.searchParams.get("page")) <= listPages),
+    "no page past the measurement was sent",
   );
 });
 
-test("a repository past what the run step was measured for is refused before the tag page past it, red", async () => {
-  // Five more artifacts than the measurement assumed make one more tag-list page.
-  const more = [
-    ...artifacts,
-    ...Array.from({ length: 5 }, (_, index) => ({
-      digest: `sha256:${String(index + 90).padStart(64, "0")}`,
-      type: "application/vnd.in-toto+json",
-    })),
-  ];
-  const { passed, lines } = await measureReads(accountRows, more);
+// Five more artifacts than the measurement assumed make one more tag-list page.
+const moreArtifacts = [
+  ...artifacts,
+  ...Array.from({ length: 5 }, (_, index) => ({
+    digest: `sha256:${String(index + 90).padStart(64, "0")}`,
+    type: "application/vnd.in-toto+json",
+  })),
+];
+
+test("a repository past what the run step was measured for is refused before the tag page past it, red, whatever the registry calls its cursor", async () => {
+  for (const cursorName of ["last", "token"]) {
+    const { passed, lines, sent } = await measureReads(accountRows, {
+      registryArtifacts: moreArtifacts,
+      cursorName,
+    });
+    assert.equal(passed, false, cursorName);
+    assert.ok(lines.includes(refusal("tags")), cursorName);
+    assert.ok(
+      sent.some((url) => url.searchParams.has(cursorName)),
+      `${cursorName}: later pages carry it`,
+    );
+    assert.equal(mostTagPages(sent), tagPages, `${cursorName}: no tag page past it was sent`);
+  }
+});
+
+test("a repository more than the run step was measured for is refused before its tag list is read, red", async () => {
+  const older = "basalt-route-scratch-2-older";
+  const { passed, lines, sent } = await measureReads(accountRows, {
+    repositories: [...applicationNames("test-route-scratch-2"), older],
+  });
   assert.equal(passed, false);
-  assert.ok(
-    lines.includes(
-      JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list: "tags" }),
-    ),
+  assert.ok(lines.includes(refusal("repositories")));
+  // Whichever order the catalog names them in, no third repository's tag list was asked for.
+  const read = new Set(
+    sent.filter((url) => url.pathname.endsWith("/tags/list")).map((url) => url.pathname),
   );
+  assert.equal(read.size, inventoryAssumption.repositories);
+});
+
+test("the run's account: the run step reads behind the guard; a destroy reads it all, inside the deadline it was given", async () => {
+  const read = async (mode: "run" | "destroy", deadlineIn?: number) => {
+    const clock = eventClock();
+    const { slow, sent } = slowAccount(clock, grownScripts);
+    const lines: string[] = [];
+    const outcome = await clock.run(() =>
+      stageAccount(
+        { ...scratchCredentials, fetcher: slow, now: clock.now, wait: clock.sleep },
+        "test-route-scratch-2",
+        mode,
+        true,
+        (line) => lines.push(line),
+      )(deadlineIn === undefined ? undefined : clock.now() + deadlineIn)
+        .inventory()
+        .then(
+          () => "read",
+          (error: unknown) => (error instanceof Error ? error.message : "failed"),
+        ),
+    );
+    return { outcome, lines, sent };
+  };
+  const run = await read("run");
+  assert.notEqual(run.outcome, "read");
+  assert.ok(run.lines.includes(refusal("scripts")));
+  // A grown account never stops a teardown: the destroy's inventory has no guard.
+  const destroy = await read("destroy", 3_600_000);
+  assert.equal(destroy.outcome, "read");
+  assert.ok(!destroy.lines.some((line) => line.includes('"inventory"')));
+  // The deadline reaches the account: with none of it left, nothing is sent.
+  const spent = await read("destroy", 0);
+  assert.notEqual(spent.outcome, "read");
+  assert.equal(spent.sent.length, 0);
 });
