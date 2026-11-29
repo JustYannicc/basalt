@@ -22,7 +22,14 @@ import {
 } from "./changed-files.ts";
 import { planDigest } from "./plan-check.ts";
 import { changedRows } from "./plan-summary.ts";
-import { planReasonLines, reasonLines, rowReasons, type ReasonInput } from "./row-reasons.ts";
+import {
+  dependencyModule,
+  patchedPackage,
+  planReasonLines,
+  reasonLines,
+  rowReasons,
+  type ReasonInput,
+} from "./row-reasons.ts";
 import { calledRows, makePlan, productionRows } from "./test/plan-fixture.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -189,6 +196,41 @@ test("a Worker the plan built no bundle for says what its row names, or that the
   );
 });
 
+test("a bundled dependency is named by package, store version and module, and a patch by its package", () => {
+  assert.deepEqual(
+    dependencyModule(
+      "/x/node_modules/.bun/alchemy@2.0.0-beta.80+088b6a62/node_modules/alchemy/lib/Util/data.js",
+    ),
+    { name: "alchemy", version: "2.0.0-beta.80", module: "Util/data" },
+  );
+  assert.deepEqual(
+    dependencyModule(
+      "/x/node_modules/.bun/@effect+platform@1.2.3/node_modules/@effect/platform/dist/esm/Http.js",
+    ),
+    { name: "@effect/platform", version: "1.2.3", module: "esm/Http" },
+  );
+  // Outside the package store no version is known, so a patch matches by name.
+  assert.deepEqual(dependencyModule("/x/node_modules/kysely/dist/index.js"), {
+    name: "kysely",
+    version: undefined,
+    module: "index",
+  });
+  assert.equal(dependencyModule("/x/src/worker.ts"), undefined);
+  assert.equal(dependencyModule("/x/node_modules/"), undefined);
+  assert.deepEqual(patchedPackage(".upstream/patches/alchemy@2.0.0-beta.80.patch"), {
+    file: ".upstream/patches/alchemy@2.0.0-beta.80.patch",
+    name: "alchemy",
+    version: "2.0.0-beta.80",
+  });
+  for (const scoped of [
+    "patches/@effect+platform@1.2.3.patch",
+    "patches/@effect%2Fplatform@1.2.3.patch",
+  ])
+    assert.equal(patchedPackage(scoped)?.name, "@effect/platform", scoped);
+  // A carry's numbered patch names no package.
+  assert.equal(patchedPackage("patches/0814-alchemy-container-diff-reason.patch"), undefined);
+});
+
 test("a Worker that bundles a patched dependency names the changed patch and the modules it reaches", async (context) => {
   // The credentials Worker built from an entry that imports one deploy library module.
   const credentials = {
@@ -219,7 +261,10 @@ test("a Worker that bundles a patched dependency names the changed patch and the
   // Names only: no store path, version hash or absolute path reaches the line.
   assert.ok(!lines.some((line) => /node_modules|\.bun|\+[0-9a-f]{8,}|^\//u.test(line)));
   // A patch of a package the Worker does not bundle, or of another version, does not reach it.
-  for (const other of [".upstream/patches/kysely@0.28.0.patch", ".upstream/patches/alchemy@0.0.0.patch"]) {
+  for (const other of [
+    ".upstream/patches/kysely@0.28.0.patch",
+    ".upstream/patches/alchemy@0.0.0.patch",
+  ]) {
     const unrelated = await reasons(planned, changes(other));
     assert.ok(
       unrelated.includes("ArtifactsCredentials: no changed file reaches this Worker"),

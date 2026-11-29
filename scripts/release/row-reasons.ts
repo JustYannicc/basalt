@@ -73,6 +73,39 @@ const buildInput = (file: string) =>
     file,
   );
 
+/**
+ * The package a source map names by its install path, its version when the package store's folder
+ * records one (`.bun/<name>@<version>+<hash>/node_modules/<name>`), and the module inside it, with
+ * its build folder and extension dropped: `Util/data` for `…/alchemy/lib/Util/data.js`.
+ */
+export const dependencyModule = (file: string) => {
+  const parts = posix(file).split("/");
+  const at = parts.lastIndexOf("node_modules");
+  const first = parts[at + 1];
+  if (at < 0 || !first) return undefined;
+  const name = first.startsWith("@") && parts[at + 2] ? `${first}/${parts[at + 2]}` : first;
+  const inner = parts.slice(at + 1 + name.split("/").length);
+  if (!inner.length) return undefined;
+  const store =
+    parts[at - 2] === ".bun" ? /^(.+?)@([^@+]+)(?:\+.*)?$/u.exec(parts[at - 1] ?? "") : null;
+  const version = store && store[1]!.replace("+", "/") === name ? store[2] : undefined;
+  const module = inner
+    .join("/")
+    .replace(/^(?:lib|src|dist|esm|cjs)\//u, "")
+    .replace(/\.[cm]?[jt]sx?$/u, "");
+  return { name, version, module };
+};
+
+/**
+ * The package a changed patch file patches, by Bun's `patches/<name>@<version>.patch` naming
+ * (a scope's slash written `+` or `%2F`); a carry's numbered patch names no package.
+ */
+export const patchedPackage = (file: string) => {
+  const match = /(?:^|\/)patches\/((?:@[^/@]+(?:\+|%2F))?[^/@]+)@([^/@]+)\.patch$/u.exec(file);
+  if (!match) return undefined;
+  return { file, name: match[1]!.replace(/^(@[^/@+%]+)(?:\+|%2F)/u, "$1/"), version: match[2]! };
+};
+
 /** The repository path of a file on disk: under the checkout, or `.upstream/…` in its prepared tree. */
 const repoPaths = (root: string) => {
   const real = (dir: string) => {
@@ -225,11 +258,8 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
     if (changed) {
       const id = (node as { resource?: { LogicalId?: string } }).resource?.LogicalId ?? row.fqn;
       // The folder the bundler writes it to (Workers/Sources/Rolldown.ts), which its map is relative to.
-      const sources = bundle
-        ? bundleSources(bundle, path.join(dotAlchemy, "bundles", id)).filter((file) =>
-            existsSync(file),
-          )
-        : [];
+      const mapped = bundle ? bundleSources(bundle, path.join(dotAlchemy, "bundles", id)) : [];
+      const sources = mapped.filter((file) => existsSync(file));
       const touched = changedPaths(sources);
       const reached = touched.filter((file) => !stamps.has(file));
       // Every release rewrites these, so a Worker that reaches one always changes; listed apart.
@@ -250,6 +280,30 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
       const configured = inputs.length
         ? `; dependencies or build configuration changed: ${listed(inputs)}`
         : "";
+      // A changed patch of a package this Worker bundles: the bytes it uploads change with it. The
+      // map names a dependency by its store path relative to the bundle, which need not resolve
+      // on disk, so its shape alone names the package.
+      const bundled = mapped.flatMap((file) => dependencyModule(file) ?? []);
+      const patched = [...changed.files]
+        .flatMap((file) => patchedPackage(file) ?? [])
+        .flatMap((patch) => {
+          const modules = [
+            ...new Set(
+              bundled
+                .filter(
+                  (dependency) =>
+                    dependency.name === patch.name &&
+                    (dependency.version === undefined || dependency.version === patch.version),
+                )
+                .map((dependency) => dependency.module),
+            ),
+          ].sort();
+          return modules.length ? [`${patch.file} (${patch.name}: ${listed(modules)})`] : [];
+        })
+        .sort();
+      const dependencyPatches = patched.length
+        ? `; a changed dependency patch reaches it: ${listed(patched)}`
+        : "";
       const vite = Boolean(("props" in node ? (node.props as WorkerProps) : {}).vite);
       const named = row.changedProps.length > 0 || row.bindings.length > 0;
       lines.push(
@@ -261,12 +315,14 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
             : !sources.length
               ? `${row.fqn}: its bundle's source map names no file in this checkout, so which changed files reach it is not known`
               : reached.length
-                ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}`
-                : stamped
-                  ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
-                  : inputs.length
-                    ? `${row.fqn}: no changed source file reaches this Worker${configured}`
-                    : `${row.fqn}: no changed file reaches this Worker`,
+                ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}${dependencyPatches}`
+                : patched.length
+                  ? `${row.fqn}: a changed dependency patch reaches this Worker: ${listed(patched)}${stamped}${configured}`
+                  : stamped
+                    ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
+                    : inputs.length
+                      ? `${row.fqn}: no changed source file reaches this Worker${configured}`
+                      : `${row.fqn}: no changed file reaches this Worker`,
       );
     }
     if (row.action === "update" && !row.changedProps.length && !row.bindings.length)
