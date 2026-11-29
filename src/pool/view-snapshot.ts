@@ -19,17 +19,18 @@ const revisionsKey = "pool-view-revisions-v1";
 const snapshotKey = (pool: string) => `pool-view-snapshot-v1:${pool}`;
 
 /**
- * A fresh read that could not be saved is saved again once invalidations pause this long: longer
- * than a page's own 2 s settle, so an open page's read saves it first and this one never runs.
+ * A fresh read that could not be saved is saved again once invalidations pause this long (longer
+ * than a page's own 2 s settle, so an open page's read saves it first), and twice as long after
+ * each of its own reads a write overtook.
  */
 const saveQuietMs = 3_000;
-/** At most this many tries at that save, waiting at most this long; the next read starts again. */
+/** At most this many reads of its own, within this long; the next read starts again. */
 const saveTries = 3;
+const saveWaitMs = 120_000;
 /** A fresh read this recent means a page is open, whose own next read saves the view first. */
 const pageOpenMs = 30_000;
 /** How long the save gives an open page's read to begin. */
 const pageReadMs = 2_000;
-const saveWaitMs = 60_000;
 
 /** Only complete public account data is retained. Caller authority stays outside this cache. */
 export class PoolViewSnapshots {
@@ -41,7 +42,6 @@ export class PoolViewSnapshots {
   /** When each pool's view, or every view (`*`), was last invalidated in this process. */
   private invalidatedAt = new Map<string, number>();
   private saving = new Set<string>();
-  private saveAgain = new Set<string>();
   /** When a read of each pool's view last started, and when a fresh one was last asked for. */
   private readStartedAt = new Map<string, number>();
   private freshAt = new Map<string, number>();
@@ -137,11 +137,7 @@ export class PoolViewSnapshots {
    * they pause, one read saves the view; it never reads while they continue.
    */
   private saveWhenQuiet(pool: string, read: () => Promise<HomeViewData>) {
-    // A read overtaken while a save runs asks again once that save ends.
-    if (this.saving.has(pool)) {
-      this.saveAgain.add(pool);
-      return;
-    }
+    if (this.saving.has(pool)) return;
     this.saving.add(pool);
     const work = (async () => {
       let since = this.now();
@@ -149,9 +145,12 @@ export class PoolViewSnapshots {
       let gaveWay = false;
       // Only its own reads count as tries; giving way to other reads does not.
       for (let tries = 0; tries < saveTries;) {
-        for (let quiet = this.quietFor(pool); quiet < saveQuietMs; quiet = this.quietFor(pool)) {
+        // Each read a write overtook waits for a longer pause, so the end of a burst is caught
+        // without reading while it lasts.
+        const needed = saveQuietMs * 2 ** tries;
+        for (let quiet = this.quietFor(pool); quiet < needed; quiet = this.quietFor(pool)) {
           if (this.now() >= giveUpAt) return;
-          await new Promise((resolve) => setTimeout(resolve, saveQuietMs - quiet));
+          await new Promise((resolve) => setTimeout(resolve, needed - quiet));
         }
         if (await this.saved(pool)) return;
         // A page is open: its own read follows its settle, a little after this one would; give
@@ -174,10 +173,7 @@ export class PoolViewSnapshots {
       }
     })()
       .catch(() => {})
-      .finally(() => {
-        this.saving.delete(pool);
-        if (this.saveAgain.delete(pool)) this.saveWhenQuiet(pool, read);
-      });
+      .finally(() => this.saving.delete(pool));
     this.defer(work);
   }
   async view(pool: string, fresh: boolean, read: () => Promise<HomeViewData>) {

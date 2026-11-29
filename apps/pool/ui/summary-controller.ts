@@ -40,6 +40,10 @@ export interface SummaryState {
   readonly bounds?: SummaryBounds;
 }
 
+/** The usage shown beside capacity: a member's own usage, or the summary. */
+const besideVersion = (versions: ReadonlyMap<string, string>) =>
+  versions.get("personal") ?? versions.get("summary");
+
 /** What the summary and capacity reads are for: one api, range key and breakdown. */
 export interface SummaryQuery {
   readonly api: PoolApi;
@@ -72,9 +76,13 @@ export function summaryController(ports: SummaryPorts) {
   let watch: ChangeWatch | undefined;
   let capacityWatch: ChangeWatch | undefined;
   let capacityNeedsRead = false;
-  /** The version of the summary on screen, and the load still running, if any. */
+  /**
+   * The version of the usage shown beside capacity (the summary, or a member's own usage), the
+   * load still running, if any, and whether a capacity read was put off until it ends.
+   */
   let shownSummary: string | undefined;
   let loading: number | undefined;
+  let capacityOwed = false;
   let kept:
     | {
         api: PoolApi;
@@ -125,9 +133,18 @@ export function summaryController(ports: SummaryPorts) {
       if (loading === id) loading = undefined;
       setReading((value) => (value === marker ? undefined : value));
       if (id !== pending.id) return;
-      // Parts read at different heads catch up: at once across a member or account change,
-      // once usage settles when only usage moved between them.
-      const due = catchUp(versions.values());
+      // A capacity read put off while this load ran is read now.
+      if (capacityOwed) {
+        capacityOwed = false;
+        capacityWatch?.request({ settle: true });
+      }
+      // The parts shown side by side catch up: at once across a member or account change, once
+      // usage settles when only usage moved between them.
+      const due = catchUp(
+        [besideVersion(versions), versions.get("capacity")].filter(
+          (version): version is string => version !== undefined,
+        ),
+      );
       if (due === "now") current.request();
       else if (due === "settle") current.request({ settle: true });
     };
@@ -137,10 +154,10 @@ export function summaryController(ports: SummaryPorts) {
       for (const part of Object.keys(next) as (keyof typeof pieces)[]) versions.set(part, version);
       const { summary } = pieces;
       if (summary === undefined) return;
-      shownSummary = versions.get("summary");
-      // Capacity read under other members or accounts than the summary is never combined with
-      // it; it shows again once both are read under the same ones.
-      const capacity = combinable(versions.get("summary"), versions.get("capacity"))
+      shownSummary = besideVersion(versions);
+      // Capacity read under other members or accounts than the usage beside it is never shown
+      // with it; it shows again once both are read under the same ones.
+      const capacity = combinable(shownSummary, versions.get("capacity"))
         ? pieces.capacity
         : undefined;
       const answered =
@@ -253,16 +270,13 @@ export function summaryController(ports: SummaryPorts) {
           return;
         }
         const previous = kept;
-        if (
-          !previous ||
-          !receipt ||
-          !capacityOnly(
-            shownSummary,
-            versionOf(receipt),
-            loading !== undefined || capacityRead !== undefined,
-          )
-        )
+        if (!previous || !receipt) return;
+        const busy = loading !== undefined || capacityRead !== undefined;
+        if (!capacityOnly(shownSummary, versionOf(receipt), busy)) {
+          // A load running now may have read capacity before this change; read it once it ends.
+          if (busy) capacityOwed = true;
           return;
+        }
         const id = pending.id;
         const marker = {};
         setReading(marker);
