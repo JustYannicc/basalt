@@ -1,6 +1,8 @@
 import { Schema } from "effect";
 import type { NativeMembershipPolicy } from "../membership-contract.ts";
 import type { RuntimeDistance } from "../runtime-distance.ts";
+import type { CpuLastMinute } from "../runtime-health.ts";
+import type { ReadySignals } from "../runtime-ready-signals.ts";
 
 const Identifier = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
 const Counter = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
@@ -112,6 +114,8 @@ export interface SlotHealth {
   // Uses the controller's monotonic clock, like RuntimeProtection.
   policyLeaseUntil: number;
   database?: RuntimeDistance;
+  ready?: ReadySignals;
+  cpuLastMinute?: CpuLastMinute;
 }
 export interface SlotDriver {
   start(target: SlotTarget, signal: AbortSignal): Promise<SlotHealth>;

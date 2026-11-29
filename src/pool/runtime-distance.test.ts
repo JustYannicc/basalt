@@ -4,6 +4,7 @@ import { SlotMemory } from "../../scripts/pool-tests/runtime-slot-storage.ts";
 import type { SlotIdentity } from "./runtime-slots/contract.ts";
 import { distanceClass, readinessDistance } from "./runtime-distance.ts";
 import { RuntimeFleetState } from "./runtime-fleet/state.ts";
+import { slowStartDoublingMs } from "./runtime-fleet/cell-pace.ts";
 
 // Placement trial, 2026-11-18: TCP connect from each draw to the database region.
 const frankfurt = {
@@ -477,9 +478,10 @@ test("a far first cell is kept while the root's cap turns callers away", async (
     assert.deepEqual(cold.decisions, [["slot-1", "admit_needed", 1]], name);
     assert.equal(cold.unserved, 0, name);
     assert.equal(cold.waits.length, arrivals.length, name);
+    // Calls here never end, so the first cell's slow start paces the callers who waited for it.
     assert.ok(
-      Math.max(...cold.waits) <= admitAt + 1_000,
-      `${name}: no caller waits past the first start`,
+      Math.max(...cold.waits) <= admitAt + slowStartDoublingMs * 6 + 1_000,
+      `${name}: no caller waits past the first cell's slow start`,
     );
     assert.ok(cold.heldAtAdmit > 0, `${name}: callers were waiting at the admission`);
   }

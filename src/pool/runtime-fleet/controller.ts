@@ -45,6 +45,8 @@ import { boundedLog } from "../bounded-log.ts";
 import { failureIgnored, failureRead, readSuspect, unprovenMs } from "./failure-record.ts";
 import { RootFallback, rootFallbackCounts, rootFallbackRefused } from "./root-fallback.ts";
 import { slotKey } from "../runtime-slots/activity.ts";
+import { dispatchTimingHeader, readDispatchTiming } from "../dispatch-timing.ts";
+import { CellPace, type CellSignals } from "./cell-pace.ts";
 import {
   distanceClass,
   neededFarMs,
@@ -122,6 +124,8 @@ export interface FleetCell {
   unsent?(): Promise<boolean>;
   selected(): Promise<SlotIdentity | undefined>;
   healthy?(identity: SlotIdentity): Promise<RuntimeDistance | undefined | void>;
+  /** What the cell's latest good health read said about its own recent past. */
+  signals?(): CellSignals;
   forward(
     request: Request,
     port: 8317,
@@ -240,6 +244,10 @@ export class RuntimeFleet {
   private unproven = new Map<string, number>();
   private failures: FleetFailures;
   private rootFallback: RootFallback;
+  private pace: CellPace;
+  // When a call last found no cell to take it, whether the root then took it or not, since the
+  // last cell became ready.
+  private overflowedAt = -Infinity;
   constructor(deps: Dependencies) {
     if (
       !Number.isSafeInteger(deps.targetActive) ||
@@ -264,6 +272,7 @@ export class RuntimeFleet {
     );
     this.rootFallback = new RootFallback(() => deps.now());
     this.refusals = new GrowthRefusals(() => deps.now());
+    this.pace = new CellPace(() => deps.now());
   }
   refreshPolicy() {
     this.atCapacity = false;
@@ -338,11 +347,21 @@ export class RuntimeFleet {
       (await this.deps.legacyActive()) + rows.reduce((sum, row) => sum + row.active, 0),
     );
     const minimum = this.deps.now() < ((await this.deps.recentDemandUntil?.()) ?? 0) ? 1 : 0;
+    // A cell its Home's average holds takes fewer calls than the target counts on, so a call that
+    // found no cell while one was held asks for one more cell than serve, until a cell can take
+    // one again. A slow start is not counted: it lifts sooner than a new cell would come.
+    const serving = rows.filter((row) => row.phase !== "quarantined");
+    const paced =
+      this.deps.now() - this.overflowedAt <= rootWaitingMs &&
+      rows.some((row) => row.phase === "ready" && this.pace.limitedBy(row) === "stop_rule") &&
+      !rows.some((row) => this.takes(row))
+        ? serving.length + 1
+        : 0;
     // Rounded up: ready cells take every call and the root only what none can (fleetRouting), so
     // the cells alone must cover the demand, and a partial share is a cell to ask for.
     return Math.min(
       this.deps.maximum,
-      Math.max(minimum, Math.ceil(active / this.deps.targetActive)),
+      Math.max(minimum, Math.ceil(active / this.deps.targetActive), paced),
     );
   }
   private async start(target: SlotTarget) {
@@ -494,6 +513,8 @@ export class RuntimeFleet {
       return;
     }
     await this.deps.state.ready(identity, database);
+    // A cell that became ready answers every call that found none before it.
+    this.overflowedAt = -Infinity;
     this.refusals.started(identity.slotId);
     logPlacement(identity, database, decision, draw);
   }
@@ -648,16 +669,20 @@ export class RuntimeFleet {
     const hold = this.deps.primaryHoldMs?.() ?? 0;
     if (hold === 0) return 0;
     const rows = await this.deps.state.inspect();
-    return rows.some((row) => row.phase === "ready" && this.serves(row)) ? 0 : hold;
+    return rows.some((row) => this.takes(row)) ? 0 : hold;
+  }
+  /** A ready cell that can take a model call now: serving, and under its own limit. */
+  private takes(row: FleetRow) {
+    return row.phase === "ready" && this.serves(row) && row.active < this.pace.limit(row);
   }
   /**
-   * The cold-start hold: while no cell is ready and one is starting, or a ready cell is fenced,
-   * what is left of that start's or fence's bound. 0 once a ready cell can take the call, and
-   * below 0 when nothing can become ready.
+   * The cold-start hold: while no cell can take a model call (none is ready, every ready one is at
+   * its own limit, or one is fenced) and one is starting, what is left of that start's or fence's
+   * bound. 0 once a ready cell can take the call, and below 0 when nothing can become ready.
    */
   async coldHoldMs() {
     const rows = await this.deps.state.inspect();
-    if (rows.some((row) => row.phase === "ready" && this.serves(row))) return 0;
+    if (rows.some((row) => this.takes(row))) return 0;
     return this.startingHoldMs(rows);
   }
   /**
@@ -684,9 +709,13 @@ export class RuntimeFleet {
         )
         .map((row) => row.phaseAt! + startingBoundMs - now),
       ...rows
+        // Only a cell that doesn't serve waits on its fence; one at its own limit serves.
         .filter(
           (row) =>
-            row.phase === "ready" && row.identity && !this.failures.quarantined(row.identity),
+            row.phase === "ready" &&
+            row.identity &&
+            !this.serves(row) &&
+            !this.failures.quarantined(row.identity),
         )
         .map(
           (row) =>
@@ -742,21 +771,29 @@ export class RuntimeFleet {
     beforeDispatch: () => void,
   ) {
     let acquired;
+    // The rows a model call found at their limit, counted only if no cell took it.
+    const limited = new Map<string, FleetRow>();
     try {
       const fenced = (identity: SlotIdentity) => this.failures.fenced(identity);
-      acquired = await this.dispatches.acquire(() =>
-        this.deps.primary && !this.primaryFailed && this.deps.primaryAvailable?.() !== false
-          ? this.deps.state.acquire(
-              Number.MAX_SAFE_INTEGER,
-              this.deps.primary,
-              this.placement(),
-              fenced,
-            )
-          : this.deps.state.acquire(Number.MAX_SAFE_INTEGER, undefined, this.placement(), fenced),
-      );
+      // Only a model call asks the cell's Home for a credential, so only a model call is paced.
+      const holds = rootFallbackCounts(request)
+        ? (row: FleetRow) => {
+            const limit = this.pace.place(row);
+            if (row.active >= limit) limited.set(row.target.slotId, row);
+            return limit;
+          }
+        : Number.MAX_SAFE_INTEGER;
+      acquired = await this.dispatches.acquire(() => {
+        limited.clear();
+        return this.deps.primary && !this.primaryFailed && this.deps.primaryAvailable?.() !== false
+          ? this.deps.state.acquire(holds, this.deps.primary, this.placement(), fenced)
+          : this.deps.state.acquire(holds, undefined, this.placement(), fenced);
+      });
     } catch (error) {
       if (!(error instanceof FleetRefused) || error.reason !== "capacity")
         refuseRuntime("fleet_acquire", error);
+      this.overflowedAt = this.deps.now();
+      this.pace.turnedAway(limited.values());
       // With no sibling capacity the primary is the only route. A recent primary failure or a failed
       // recovery warm-up is only a hint: the request's own fresh admission on the primary decides.
       // Its rate is capped, so a burst can't starve the root's own Home; a refused call still grows.
@@ -773,6 +810,10 @@ export class RuntimeFleet {
       return response;
     }
     const { reservation, dispatched } = acquired;
+    if (reservation.kind === "primary" && reservation.alone) {
+      this.overflowedAt = this.deps.now();
+      this.pace.turnedAway(limited.values());
+    }
     // Grow before the root's cap admits, so nothing can stand between an admission and its call.
     this.grow();
     // The root as the only route takes the same capped rate as the capacity fallback above.
@@ -810,16 +851,18 @@ export class RuntimeFleet {
       if (!sameIdentity(await cell.selected(), reservation.identity))
         throw new FleetRefused("uncertain");
       step = "fleet_forward";
+      const answer = await cell.forward(request, 8317, pool, () => {
+        this.failures.assertAvailable(reservation.identity);
+        beforeDispatch();
+        dispatched();
+        sent = true;
+      });
+      this.pace.observe(
+        reservation.identity.slotId,
+        readDispatchTiming(answer.headers.get(dispatchTimingHeader)),
+      );
       const response = placedOn(
-        stampResumeTarget(
-          await cell.forward(request, 8317, pool, () => {
-            this.failures.assertAvailable(reservation.identity);
-            beforeDispatch();
-            dispatched();
-            sent = true;
-          }),
-          { kind: "runtime", identity: reservation.identity },
-        ),
+        stampResumeTarget(answer, { kind: "runtime", identity: reservation.identity }),
         reservation.identity,
         "cell",
       );
@@ -990,8 +1033,11 @@ export class RuntimeFleet {
           let database;
           const readAt = this.deps.now();
           const began = performance.now();
+          const cell = this.cell(row.target);
           try {
-            database = await this.cell(row.target).healthy?.(identity);
+            database = await cell.healthy?.(identity);
+            const signals = cell.signals?.();
+            if (signals) this.pace.signals(row.target.slotId, signals);
           } catch (error) {
             // One failed read fences the cell until the next pass; two in a row quarantine it.
             const read = failureRead(
@@ -1024,6 +1070,9 @@ export class RuntimeFleet {
       await this.deps.state.stampPhases();
       surviving = await this.deps.state.inspect();
     }
+    this.pace.retain(new Set(surviving.map((row) => row.target.slotId)));
+    // The line never decides anything, so a failed one never stops the pass.
+    await Promise.all(surviving.map((row) => this.pace.minute(row).catch(() => {})));
     for (const row of surviving) {
       try {
         await trace.run(row.phase, () => this.upkeepRow(row, surviving), {

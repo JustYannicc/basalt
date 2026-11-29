@@ -388,6 +388,66 @@ test("a ready answer carries its signals on the status, and an older image's car
   assert.equal("ready" in older, false);
 });
 
+test("a ready answer carries where the cell's CPU went when it reports it, under its known names only", async () => {
+  const cpu = {
+    home_ms: 21_000,
+    node_ms: 9_000,
+    resume_ms: 400,
+    supervisor_ms: 900,
+    other_ms: 1_200,
+    cgroup_user_ms: 26_000,
+    cgroup_system_ms: 6_500,
+    steal_ms: 0,
+    cpus: 2,
+    net_rx_bytes: 9_000_000,
+    net_rx_packets: 12_000,
+    net_tx_bytes: 4_000_000,
+    net_tx_packets: 9_000,
+    wall_ms: 60_002,
+    window: 7,
+  };
+  const status = (cpu_last_minute: unknown) =>
+    read(
+      answering(() =>
+        Response.json(
+          { ...identity, cpu_last_minute },
+          { headers: { [policyHealthHeader]: "1000" } },
+        ),
+      ),
+    );
+  assert.deepEqual((await status(cpu)).cpuLastMinute, cpu);
+  // A name this Worker doesn't know is left out, never logged; the known ones stay.
+  assert.deepEqual((await status({ home_ms: 5, mystery_ms: 9, "x-y": 1 })).cpuLastMinute, {
+    home_ms: 5,
+  });
+  const older = await read(
+    answering(() => Response.json(identity, { headers: { [policyHealthHeader]: "1000" } })),
+  );
+  assert.equal("cpuLastMinute" in older, false);
+  const many = Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`part_${index}`, 1]));
+  for (const malformed of [
+    null,
+    [],
+    {},
+    7,
+    "home_ms",
+    many,
+    { home_ms: -1 },
+    { home_ms: 1.5 },
+    { home_ms: "21000" },
+    { home_ms: Number.MAX_SAFE_INTEGER + 1 },
+    { home_ms: { user: 1 } },
+    { "Home-ms": 1 },
+    { ["a".repeat(33)]: 1 },
+    { home_ms: 1, node_ms: null },
+    { home_ms: 1, window: -1 },
+  ]) {
+    const result = await status(malformed);
+    assert.equal("cpuLastMinute" in result, false, JSON.stringify(malformed));
+    assert.equal(result.boot_id, identity.boot_id, "a malformed reading never fails the read");
+  }
+});
+
 test("a refusing answer is still the same refusal, now carrying its signals when it has any", async () => {
   const refusal = async (response: () => Response) => {
     const error = await read(answering(response)).then(

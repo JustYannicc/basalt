@@ -1,6 +1,7 @@
 import { isModelLifetimePath } from "./model-lifetime-contract.ts";
 import type { RuntimeDistance } from "./runtime-distance.ts";
 import type { ReadySignals } from "./runtime-ready-signals.ts";
+import type { CpuLastMinute } from "./runtime-health.ts";
 export const poolLifecycle = {
   idleTimeoutMs: 2 * 60 * 60_000,
   refreshMs: 5 * 60_000,
@@ -20,6 +21,8 @@ export interface PoolStatus {
   ready?: ReadySignals;
   /** Home's count of token refreshes it started and hasn't written back; absent when unknown. */
   refreshInFlight?: number;
+  /** Where the cell's CPU went in its last complete minute; absent on images that don't say. */
+  cpuLastMinute?: CpuLastMinute;
 }
 
 /** A warm runtime lost readiness. The caller can retry after its protection recovers. */

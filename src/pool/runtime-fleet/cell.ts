@@ -13,6 +13,7 @@ import type { BoundSlotDriver } from "../runtime-slots/transport.ts";
 import type { RuntimeProviderReader, RuntimeProviderTarget } from "../runtime-provider/read.ts";
 import type { NativeMembershipPolicy } from "../membership-contract.ts";
 import type { FleetCell } from "./controller.ts";
+import type { CellSignals } from "./cell-pace.ts";
 import type { FleetAdmission } from "./admission.ts";
 import { cellHealthReadMs, startingBoundMs, type FirstStart } from "./phase-bounds.ts";
 
@@ -112,7 +113,15 @@ export class FleetHandoffCell implements FleetCell {
   async healthy(identity: SlotIdentity) {
     const health = await this.deps.driver.health(identity, AbortSignal.timeout(cellHealthReadMs));
     if (!sameIdentity(health.identity, identity)) throw new SlotRefused("identity");
+    this.latest = {
+      ...(health.ready ? { ready: health.ready } : {}),
+      ...(health.cpuLastMinute ? { cpu: health.cpuLastMinute } : {}),
+    };
     return health.database;
+  }
+  private latest: CellSignals = {};
+  signals() {
+    return this.latest;
   }
   selected() {
     return this.deps.handoff.selected();
