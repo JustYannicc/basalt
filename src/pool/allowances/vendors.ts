@@ -1,4 +1,4 @@
-import { allowanceEntry, object, sourceMaxAge, type PlanAllowance } from "./data.ts";
+import { allowanceEntry, object, type PlanAllowance } from "./data.ts";
 
 export const vendorSources = {
   openai: [
@@ -53,13 +53,13 @@ export function vendorAllowances(
     const statement = payload.tweet.text;
     const published =
       typeof payload.tweet.created_at === "string" ? Date.parse(payload.tweet.created_at) : NaN;
+    // An old statement is still the statement: its date sets the rows' expiry, which ends them.
     if (
       !Number.isFinite(published) ||
       published > now ||
-      now - published >= sourceMaxAge ||
       !/all Pro plans have no 5-hour limits/iu.test(statement)
     )
-      throw new Error("Outdated vendor statement");
+      throw new Error("Changed vendor statement");
     const variants: Record<string, string> = { Pro: "pro", ProLite: "prolite", ProMax: "promax" };
     const entries: PlanAllowance[] = [];
     for (const match of bodies[0]!.matchAll(

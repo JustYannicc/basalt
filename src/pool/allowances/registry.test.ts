@@ -259,3 +259,160 @@ test("plans whose last usable row expires within a week are named once per day",
   // A failed delivery waits out its retry, then counts the day; a delivered one waits a day.
   assert.deepEqual(reports, [["max_20x"], ["max_20x"], ["max_20x"]]);
 });
+
+const day = 86_400_000;
+const vendorBodies = (): Record<string, string> =>
+  JSON.parse(readFileSync(new URL("./fixtures/vendor-sources.json", import.meta.url), "utf8"));
+/** The vendor statement as published at `at`. */
+const statementAt = (bodies: Record<string, string>, at: number) => {
+  const statement = JSON.parse(bodies["openai-statement"]!);
+  statement.tweet.created_at = new Date(at).toUTCString();
+  return JSON.stringify(statement);
+};
+const promax = async (registry: PlanAllowances, at: number) =>
+  capacityWeight("codex", "promax", 604_800, { catalog: await registry.read(), now: at });
+
+test("a source that still states a row only past its age keeps the last value, read as expired", async () => {
+  let clock = now;
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: async (input) =>
+      String(input).includes("planyield")
+        ? Response.json({ as_of: "2026-11-13", license: "CC BY 4.0", options: [row(37)] })
+        : new Response(null, { status: 503 }),
+  });
+  await registry.refresh();
+  // Every later fetch succeeds and still dates the row 2026-11-12.
+  for (const days of [13, 14, 20, 40]) {
+    clock = now + days * day;
+    await registry.refresh();
+    const value = await promax(registry, clock);
+    assert.equal(value.known, true, `day ${days}`);
+    assert.equal(value.multiplier, 37, `day ${days}`);
+    assert.equal(value.allowance?.kind, "dataset");
+    if (days >= 14) {
+      assert.ok(value.allowance!.expiresAt! <= clock, `day ${days} reads as expired`);
+      assert.match(value.allowance!.detail!, /source expired/u);
+    }
+  }
+});
+
+test("a row the source withdrew is revoked, live or past its age", async () => {
+  for (const days of [1, 20]) {
+    let clock = now,
+      withdrawn = false;
+    const registry = new PlanAllowances(new Memory(), {
+      now: () => clock,
+      seed: { entries: [] },
+      fetch: async (input) =>
+        String(input).includes("planyield")
+          ? Response.json({
+              as_of: "2026-11-13",
+              license: "CC BY 4.0",
+              options: withdrawn ? [] : [row(37)],
+            })
+          : new Response(null, { status: 503 }),
+    });
+    await registry.refresh();
+    clock = now + days * day;
+    withdrawn = true;
+    await registry.refresh();
+    const value = await promax(registry, clock);
+    assert.equal(value.known, false, `withdrawn on day ${days}`);
+    assert.equal(value.source, "unknown-plan");
+  }
+});
+
+test("a future-dated or malformed row is refused and revoked, as before", async () => {
+  for (const checked of ["2027-01-01", "soon"]) {
+    let clock = now,
+      changed = false;
+    const registry = new PlanAllowances(new Memory(), {
+      now: () => clock,
+      seed: { entries: [] },
+      fetch: async (input) =>
+        String(input).includes("planyield")
+          ? Response.json({
+              as_of: "2026-11-13",
+              license: "CC BY 4.0",
+              options: [changed ? { ...row(37), checked } : row(37)],
+            })
+          : new Response(null, { status: 503 }),
+    });
+    await registry.refresh();
+    clock = now + 20 * day;
+    changed = true;
+    await registry.refresh();
+    assert.equal((await promax(registry, clock)).known, false, checked);
+  }
+});
+
+test("a value kept past its age never outranks a fresher row from another source", async () => {
+  const bodies = vendorBodies();
+  let clock = now;
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.includes("planyield"))
+        return Response.json({ as_of: "2026-11-13", license: "CC BY 4.0", options: [row(37)] });
+      if (url.includes("subscription.rs")) return new Response(bodies["openai-client"]);
+      // Dated the day before each fetch: always fresh.
+      if (url.includes("fxtwitter")) return new Response(statementAt(bodies, clock - day));
+      return new Response(null, { status: 503 });
+    },
+  });
+  await registry.refresh();
+  clock = now + 20 * day;
+  await registry.refresh();
+  const value = await promax(registry, clock);
+  // The dataset's 37 is kept but expired; the vendor's live 50 decides, whatever the source ranks.
+  assert.equal(value.known, true);
+  assert.equal(value.multiplier, 50);
+  assert.equal(value.allowance?.kind, "vendor");
+  assert.ok(value.allowance!.expiresAt! > clock);
+});
+
+test("an outdated vendor statement keeps its last value, read as expired, instead of revoking it", async () => {
+  const bodies = vendorBodies();
+  let clock = now;
+  const registry = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.includes("subscription.rs")) return new Response(bodies["openai-client"]);
+      if (url.includes("fxtwitter")) return new Response(bodies["openai-statement"]);
+      return new Response(null, { status: 503 });
+    },
+  });
+  await registry.refresh();
+  assert.equal((await promax(registry, clock)).multiplier, 50);
+  // The same statement, fetched successfully, now older than the trust window.
+  clock = now + 20 * day;
+  await registry.refresh();
+  const value = await promax(registry, clock);
+  assert.equal(value.known, true);
+  assert.equal(value.multiplier, 50);
+  assert.equal(value.allowance?.kind, "vendor");
+  assert.match(value.allowance!.detail!, /source expired/u);
+  // A statement that stops saying it is still a change, and revokes.
+  const changed = new PlanAllowances(new Memory(), {
+    now: () => clock,
+    seed: { entries: [] },
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.includes("subscription.rs")) return new Response(bodies["openai-client"]);
+      if (url.includes("fxtwitter"))
+        return new Response(clock === now ? bodies["openai-statement"] : "{}");
+      return new Response(null, { status: 503 });
+    },
+  });
+  clock = now;
+  await changed.refresh();
+  clock = now + 20 * day;
+  await changed.refresh();
+  assert.equal((await promax(changed, clock)).known, false);
+});

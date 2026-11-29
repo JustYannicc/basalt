@@ -1,13 +1,5 @@
 import { vendorPlan } from "apps";
-import {
-  allowanceEntry,
-  datasetUrl,
-  date,
-  https,
-  object,
-  sourceMaxAge,
-  type PlanAllowance,
-} from "./data.ts";
+import { allowanceEntry, datasetUrl, date, https, object, type PlanAllowance } from "./data.ts";
 
 /** Exact maintained facts only: a bound or an arithmetic estimate is not an allowance. */
 export function datasetAllowances(input: unknown, now: number): PlanAllowance[] {
@@ -40,7 +32,9 @@ export function datasetAllowances(input: unknown, now: number): PlanAllowance[] 
       return [];
     const multiple = row.multiple;
     const checked = date(row.checked);
-    if (!Number.isFinite(checked) || checked > now || now - checked >= sourceMaxAge) return [];
+    // A row the source still states is kept however old its check: its expiry ends it, so the
+    // plan keeps its last decided value (capacity/weights.ts). Dropping it would read as withdrawn.
+    if (!Number.isFinite(checked) || checked > now) return [];
     const vendor =
       row.tool === "codex" ? "openai" : row.tool === "claude-code" ? "anthropic" : null;
     if (!vendor) return [];
