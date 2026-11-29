@@ -64,6 +64,13 @@ export function fakeAccount({
    * `childFirst` lists the digest entries in reverse, a platform before its index.
    */
   cloudflare,
+  /**
+   * How long a minted registry credential authenticates, read against `now`: past it the registry
+   * answers 401 to that credential, as Cloudflare's does once its expiration_minutes end. Unset, a
+   * credential never expires.
+   */
+  credentialLifetimeMs,
+  now = Date.now,
 } = {}) {
   const live = {
     applications: [],
@@ -116,6 +123,8 @@ export function fakeAccount({
     ),
   };
   const calls = [];
+  // Each registry credential minted, by its password, with when it was minted.
+  const minted = new Map();
   // Accepted deletes the registry has not collected yet, and how many first pages it has served.
   const pending = [];
   let firstPages = 0;
@@ -140,8 +149,16 @@ export function fakeAccount({
         method: followedMethod(redirect.status, method),
       });
     }
-    if (hostname === "registry.cloudflare.com")
+    if (hostname === "registry.cloudflare.com") {
+      if (credentialLifetimeMs !== undefined) {
+        const basic = /^Basic (.+)$/u.exec(options.headers?.Authorization ?? "")?.[1];
+        const password = basic && Buffer.from(basic, "base64").toString().split(":")[1];
+        const at = password ? minted.get(password) : undefined;
+        if (at === undefined || now() > at + credentialLifetimeMs)
+          return json({ errors: [{ code: "UNAUTHORIZED" }] }, { status: 401 });
+      }
       return registry(method, pathname, searchParams, options.headers?.Accept ?? "");
+    }
     const prefix = `/client/v4/accounts/${accountId}/`;
     if (!pathname.startsWith(prefix)) return json({}, { status: 404 });
     const rest = pathname.slice(prefix.length);
@@ -149,9 +166,13 @@ export function fakeAccount({
     if (rest === "containers/registries/registry.cloudflare.com/credentials") {
       // A credential names what it was minted for, so a test can tell which one a request carried.
       const asked = typeof options.body === "string" ? JSON.parse(options.body).permissions : [];
+      // With a lifetime, each credential is its own, so a request shows which one it carried.
+      const password =
+        credentialLifetimeMs === undefined ? "<secret>" : `<secret-${minted.size + 1}>`;
+      minted.set(password, now());
       return json({
         ...registryCredentials(),
-        result: { username: `<${asked.join("+")}>`, password: "<secret>" },
+        result: { username: `<${asked.join("+")}>`, password },
       });
     }
     const settingsOf = /^workers\/scripts\/([^/]+)\/settings$/u.exec(rest);
