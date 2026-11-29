@@ -232,6 +232,7 @@ export async function load(
   shape: number | LoadShape,
   clock = testClock(),
   kill?: () => number | undefined,
+  observe?: boolean,
 ) {
   const pool = await stage(answers, () => clock.wall());
   try {
@@ -242,6 +243,7 @@ export async function load(
       shape: loadShape,
       clock,
       kill,
+      ...(observe ? { observe } : {}),
       witness: pool.witness,
     });
     return { run, seen: pool.seen, mock: pool.mock, lines: summaryLines(run, loadShape) };

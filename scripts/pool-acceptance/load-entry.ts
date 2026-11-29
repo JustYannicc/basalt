@@ -19,6 +19,7 @@ import {
   type LoadRun,
 } from "./load.ts";
 import { killTime, parseLoadShape } from "./load-shape.ts";
+import { countedRun, observedRestart } from "./load-observe.ts";
 import { mockWitness } from "./load-witness.ts";
 import { RuntimeOrdinals } from "./load-runtimes.ts";
 import { isPoolAppId } from "./pool-app.ts";
@@ -53,10 +54,14 @@ function given(env: NodeJS.ProcessEnv, name: string) {
   return value.trim();
 }
 
+/** Observe a restart from the calls themselves instead of a kill time (load-observe.ts). */
+const observeKill = "observe";
+
 /** Where the restart phase's kill time comes from: a fixed time, or a marker file a kill writes. */
 function killSource(env: NodeJS.ProcessEnv) {
   const fixed = given(env, "POOL_LOAD_KILL_AT");
   const marker = given(env, "POOL_LOAD_KILL_MARKER");
+  if (fixed === observeKill) return undefined;
   if (fixed !== undefined) {
     const at = killTime(fixed);
     if (at === undefined)
@@ -124,6 +129,7 @@ export async function runLoadFromEnvironment(
     throw new AcceptanceFailure("Load mode needs a go input matching ^coordinator-20YY-");
   const shape = parseLoadShape(env.POOL_LOAD_SHAPE);
   const kill = killSource(env);
+  const observe = given(env, "POOL_LOAD_KILL_AT") === observeKill;
   const witness = witnessSource(env, witnessFetch);
   let credential;
   try {
@@ -155,6 +161,7 @@ export async function runLoadFromEnvironment(
     shape,
     kill: kill?.read,
     killWaitMs: kill?.waitMs,
+    observe,
     stop,
     witness,
     ended: (call) => {
@@ -189,7 +196,16 @@ export async function runLoadFromEnvironment(
     run = {
       calls: ended,
       killAt,
-      verdict: verdictOf(ended, firstFailure, { armed: kill !== undefined, at: killAt }, error),
+      verdict: verdictOf(
+        ended,
+        firstFailure,
+        { armed: kill !== undefined, at: killAt },
+        error,
+        undefined,
+        undefined,
+        observe ? observedRestart(ended) : undefined,
+        (observe || shape.onNonPass === "count") && ended.length ? countedRun(ended) : undefined,
+      ),
     };
   }
   const lines = summaryLines(run, shape);

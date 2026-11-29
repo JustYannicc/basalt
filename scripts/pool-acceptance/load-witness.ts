@@ -201,6 +201,7 @@ export function driverMissing(
   for (const call of calls) {
     for (const attempt of call.attempts) known.add(markerOf(run, call, attempt));
     if (call.inFlight?.resend) known.add(markerOf(run, call, call.inFlight.resend));
+    if (call.resend) known.add(markerOf(run, call, call.resend));
   }
   let missing = 0;
   for (const marker of sends.keys()) if (!known.has(marker)) missing += 1;
