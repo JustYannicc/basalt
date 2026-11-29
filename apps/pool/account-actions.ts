@@ -4,19 +4,25 @@ import type { Account } from "./contract.ts";
 import type { ResetAttempt, ResetCredits, ResetResult } from "./action-contract.ts";
 import { requirements } from "./requirements.ts";
 type Context = QueryContext<typeof requirements>;
+import { accountAsSeen } from "./account-as-seen.ts";
 import { control } from "./control.ts";
 
 const accountInput = object({ id: string({ minLength: 1 }) });
 const path = (id: string, action: string) => `/accounts/${encodeURIComponent(id)}/${action}`;
 
+/** A refresh answers with the account as this viewer is shown it, never the pool's own copy. */
+export async function refreshAsSeen(ctx: Context, id: string) {
+  const refreshed = await control<Account>(ctx, path(id, "refresh"), { method: "POST" });
+  return refreshed.ok ? accountAsSeen(ctx, id, refreshed.value) : refreshed;
+}
 export const refreshUsage = mutation(
   {
     description:
-      "Read this account's usage now, including idle accounts. Current pool members and the owner can force a collection at most once per 30 minutes per account.",
+      "Read this account's usage now, including idle accounts. Current pool members and the owner can force a collection at most once per 30 minutes per account. Answers with the account as the pool view shows it to you: its figures only if you may read it.",
     approval: never(),
     input: accountInput,
   },
-  async (ctx: Context, { id }) => control<Account>(ctx, path(id, "refresh"), { method: "POST" }),
+  async (ctx: Context, { id }) => refreshAsSeen(ctx, id),
 );
 export const pauseAccount = mutation(
   {
