@@ -35,10 +35,9 @@ async function run(schedule: Schedule) {
     log: (line) => lines.push(line),
   });
   const parsed = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
-  const results = Object.fromEntries(
-    parsed.filter((line) => "check" in line).map((line) => [line.check, line.result]),
-  );
-  return { passed, results, verdict: parsed.at(-1) };
+  const checks = parsed.filter((line) => "check" in line);
+  const results = Object.fromEntries(checks.map((line) => [line.check, line.result]));
+  return { passed, results, checks, verdict: parsed.at(-1) };
 }
 
 /**
@@ -133,6 +132,29 @@ test("a check whose prerequisite did not pass reads not run, and only that failu
   });
   assert.deepEqual(verdict, { checks: 6, failed: ["a"], timedOut: [], notRun: ["b", "c", "f"] });
   assert.equal(passed, false);
+});
+
+test("a check line says how long the check ran, and one that never ran says nothing of time", async () => {
+  const { checks } = await run([
+    { name: "a", deadlineMs: 300, work: async () => true },
+    {
+      name: "b",
+      deadlineMs: 300,
+      work: (signal) =>
+        new Promise((resolve) => signal.addEventListener("abort", () => resolve(false))),
+    },
+    { name: "c", deadlineMs: 300, needs: ["b"], work: async () => true },
+  ]);
+  const [a, b, c] = checks;
+  assert.deepEqual(Object.keys(a!), ["check", "result", "ms"]);
+  assert.ok(
+    Number.isInteger(a!.ms) && (a!.ms as number) >= 0 && (a!.ms as number) < 300,
+    JSON.stringify(a),
+  );
+  // A check that ran out of time ran its whole deadline (timers keep whole milliseconds).
+  assert.equal(b!.result, "timed out");
+  assert.ok(Number.isInteger(b!.ms) && (b!.ms as number) >= 299, JSON.stringify(b));
+  assert.deepEqual(c, { check: "c", result: "not run" });
 });
 
 test("a run whose every check passes is green, and a check that throws reads failed", async () => {
