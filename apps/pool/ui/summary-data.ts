@@ -8,6 +8,7 @@ import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import type { Result } from "../index.ts";
 import type { PoolApi } from "./api.ts";
 import { managersOnly } from "./overview-data.ts";
+import { afterRead, isAnswer } from "./read-answer.ts";
 import {
   personalRange,
   rangeKey,
@@ -91,6 +92,8 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
         : {};
       const versions = new Map<keyof typeof pieces, string>();
       if (reuse) versions.set("capacity", reuse.version);
+      /** The message of this load's latest part the pool only failed. */
+      let failure: string | undefined;
       let remaining = reuse ? 1 : 2;
       const finish = () => {
         if (--remaining !== 0) return;
@@ -102,26 +105,37 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
         pieces = { ...pieces, ...next };
         for (const part of Object.keys(next) as (keyof typeof pieces)[])
           versions.set(part, version);
-        const { summary, capacity } = pieces;
-        if (summary === undefined) return;
-        const answered =
-          summary.ok && summary.value.from === bounds.from && summary.value.to === bounds.to;
-        setFailed(undefined);
-        setSnapshot({
-          query,
-          value: {
-            ...pieces,
-            bounds,
-            capacity:
-              capacity?.ok && summary.ok
-                ? { ok: true, value: withRequests(capacity.value, summary.value) }
-                : capacity,
-            coherent:
-              answered &&
-              capacity?.ok === true &&
-              capacity.value.to === Date.parse(bounds.to) &&
-              new Set(versions.values()).size === 1,
-          },
+        if (pieces.summary === undefined) return;
+        // A part whose read the pool only failed keeps what it drew, and says so.
+        for (const result of Object.values(next))
+          if (result !== undefined && !isAnswer(result)) failure = result.message;
+        setFailed(failure === undefined ? undefined : { query, message: failure });
+        setSnapshot((previous) => {
+          const before = previous?.query === query ? previous.value : undefined;
+          const kept = <T>(part: Result<T> | undefined, drawn: Result<T> | undefined) =>
+            part === undefined ? undefined : afterRead(drawn, part).drawn;
+          const summary = afterRead(before?.summary, pieces.summary!).drawn;
+          const capacity = kept(pieces.capacity, before?.capacity);
+          const answered =
+            summary.ok && summary.value.from === bounds.from && summary.value.to === bounds.to;
+          return {
+            query,
+            value: {
+              ...pieces,
+              summary,
+              personal: kept(pieces.personal, before?.personal),
+              bounds,
+              capacity:
+                capacity?.ok && summary.ok
+                  ? { ok: true, value: withRequests(capacity.value, summary.value) }
+                  : capacity,
+              coherent:
+                answered &&
+                capacity?.ok === true &&
+                capacity.value.to === Date.parse(bounds.to) &&
+                new Set(versions.values()).size === 1,
+            },
+          };
         });
       };
       const reject = (error: unknown) => {
@@ -233,31 +247,33 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
           bounds: previous.bounds,
           now: Date.now(),
           controller: new AbortController(),
-          publish: (value: NonNullable<SummaryState["capacity"]>, version: string) => {
+          publish: (result: NonNullable<SummaryState["capacity"]>, version: string) => {
             if (id !== pending.id) return;
-            kept.current = { ...previous, capacity: value, version };
-            setSnapshot((snapshot) =>
-              snapshot?.query === query
-                ? {
-                    ...snapshot,
-                    value: {
-                      ...snapshot.value,
-                      capacity:
-                        value.ok && snapshot.value.summary?.ok
-                          ? {
-                              ok: true,
-                              value: withRequests(value.value, snapshot.value.summary.value),
-                            }
-                          : value,
-                      coherent:
-                        snapshot.value.coherent &&
-                        version === previous.version &&
-                        value.ok &&
-                        value.value.to === Date.parse(previous.bounds.to),
-                    },
-                  }
-                : snapshot,
-            );
+            // A read the pool only failed keeps the capacity drawn, and says so.
+            if (!isAnswer(result)) setFailed({ query, message: result.message });
+            else kept.current = { ...previous, capacity: result, version };
+            setSnapshot((snapshot) => {
+              if (snapshot?.query !== query) return snapshot;
+              const value = afterRead(snapshot.value.capacity, result).drawn;
+              return {
+                ...snapshot,
+                value: {
+                  ...snapshot.value,
+                  capacity:
+                    value.ok && snapshot.value.summary?.ok
+                      ? {
+                          ok: true,
+                          value: withRequests(value.value, snapshot.value.summary.value),
+                        }
+                      : value,
+                  coherent:
+                    snapshot.value.coherent &&
+                    version === previous.version &&
+                    value.ok &&
+                    value.value.to === Date.parse(previous.bounds.to),
+                },
+              };
+            });
           },
           reject: (error: unknown) => {
             if (id === pending.id && error instanceof ChangeReadRetry && error.reason !== "hidden")
