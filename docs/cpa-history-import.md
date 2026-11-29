@@ -35,6 +35,16 @@ rows may use `--min-free-gib 22`; larger exports reject that lower floor.
 Do not bypass the selected floor. Existing checkpoints stay
 available for a later resume with the same arguments. No source row is changed.
 
+## Export only newer events
+
+To add the events recorded after an earlier export, pass that export's watermark
+as `--after` and `--upper now`. The first invocation reads the highest event ID
+once, in the same read-only way, pins it in the receipt, and exports only IDs
+above `--after` up to it. Every resume and `--verify-only` uses the pinned value,
+so events recorded later never enter this export. Keep the earlier export's
+source UUID: the new events belong to the same source, and its completion
+certificate is extended from the earlier watermark.
+
 ## Review and import
 
 Measure destination storage on the bounded sample before importing the full set.
