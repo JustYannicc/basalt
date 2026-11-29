@@ -81,6 +81,11 @@ export interface Account {
   readonly staleAt?: string | null;
   /** True when the last attempt to read limits failed, even if older readings remain. */
   readonly readingFailed: boolean;
+  /**
+   * This viewer's read of the account's provider app failed twice on this load, so the account is
+   * withheld like a refused one, though it may well have room. Absent for an explicit refusal.
+   */
+  readonly viewUnavailable?: true;
   /** A current runtime credential refusal, kept separate from quota exhaustion or routing cooldown. */
   readonly credentialFailure?: "unauthorized" | "unavailable";
   /** Home's last collection outcome, without diagnostic messages or response data. */

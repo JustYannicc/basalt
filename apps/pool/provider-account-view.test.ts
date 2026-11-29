@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Schema } from "effect";
-import { decodeSelectedAccountView } from "apps";
+import { AppCallFailed, decodeSelectedAccountView, SelectedAccountReadFailed } from "apps";
 import type { SelectedAccountView } from "apps";
 import type { Account, PoolView } from "./contract.ts";
 import { providerAccountView } from "./provider-account-view.ts";
@@ -234,3 +234,214 @@ test("denied inspection and stale source replies cannot leak the pool's copied i
     assert.deepEqual(after.subscriptionAccountIds, before.subscriptionAccountIds);
   }
 });
+
+// Every way an account ends up without figures on this screen, one test each. A FAILURE is marked
+// "couldn't be read" once the retry fails too; a REFUSAL is asked once and withheld unmarked, because
+// a mark would tell a refused viewer something about an account withheld from them.
+type Answer = () => unknown;
+interface Row {
+  readonly read?: readonly Answer[];
+  readonly call?: readonly Answer[];
+  /** The Worker's identity annotation for the pool row, in place of the bound one. */
+  readonly row?: Partial<Account>;
+  readonly outcome: "shown" | "marked" | "refused";
+  readonly reads: number;
+  readonly calls: number;
+}
+const raise = (error: () => Error) => () => {
+  throw error();
+};
+const readFailed = (reason: "failed" | "stale" | "invalid_input" | "unavailable") => () =>
+  new SelectedAccountReadFailed({ reason, retryable: false });
+const callFailed = (reason: AppCallFailed["reason"]) => () =>
+  new AppCallFailed({ reason, retryable: false });
+const bound = () => binding();
+const answer = () => json(available());
+const otherAccount = { ...available().account, id: "acc_other" };
+const rows: Record<string, Row> = {
+  "FAILURE: a read the host reports failed is retried once, and the retry's answer is shown": {
+    read: [raise(readFailed("failed")), bound],
+    call: [answer],
+    outcome: "shown",
+    reads: 2,
+    calls: 1,
+  },
+  "FAILURE: a read the host reports failed twice is withheld and marked": {
+    read: [raise(readFailed("failed"))],
+    outcome: "marked",
+    reads: 2,
+    calls: 0,
+  },
+  "FAILURE: a source call whose outcome is unknown twice is withheld and marked": {
+    read: [bound],
+    call: [raise(callFailed("outcome_unknown"))],
+    outcome: "marked",
+    reads: 2,
+    calls: 2,
+  },
+  "the retry's answer decides: lost, then refused, is withheld unmarked": {
+    read: [raise(readFailed("failed")), raise(readFailed("stale"))],
+    outcome: "refused",
+    reads: 2,
+    calls: 0,
+  },
+  "the retry's answer decides: failed, then denied, is withheld unmarked": {
+    read: [
+      raise(readFailed("failed")),
+      () => decodeSelectedAccountView({ state: "denied", account: { id: native } }),
+    ],
+    outcome: "refused",
+    reads: 2,
+    calls: 0,
+  },
+  "the retry's answer decides: a call with unknown outcome, then a refused one, is unmarked": {
+    read: [bound],
+    call: [raise(callFailed("outcome_unknown")), raise(callFailed("denied"))],
+    outcome: "refused",
+    reads: 2,
+    calls: 2,
+  },
+  "REFUSAL: an explicit denial": {
+    read: [() => decodeSelectedAccountView({ state: "denied", account: { id: native } })],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  "REFUSAL: inspection not allowed": {
+    read: [
+      () => decodeSelectedAccountView({ ...binding(false), canInspect: false, observations: null }),
+    ],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  "REFUSAL: stale, as when the account's authority, link or credentials changed during the load": {
+    read: [raise(readFailed("stale"))],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  "REFUSAL: invalid input, an account outside the selection": {
+    read: [raise(readFailed("invalid_input"))],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  "REFUSAL: unavailable, a host that offers no account reads": {
+    read: [raise(readFailed("unavailable"))],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  ...Object.fromEntries(
+    (
+      [
+        "denied",
+        "stale",
+        "connection_missing",
+        "invalid_input",
+        "invalid_output",
+        "in_progress",
+        "identity_conflict",
+        "depth_exceeded",
+        "effects_unavailable",
+        "device_offline",
+      ] as const
+    ).map((reason): [string, Row] => [
+      `REFUSAL: a source call refused as ${reason}`,
+      { read: [bound], call: [raise(callFailed(reason))], outcome: "refused", reads: 1, calls: 1 },
+    ]),
+  ),
+  "REFUSAL: a source call that answers with a denial": {
+    read: [bound],
+    call: [() => json({ state: "denied", account: { id: native } })],
+    outcome: "refused",
+    reads: 1,
+    calls: 1,
+  },
+  "REFUSAL: a source reply that may not be inspected": {
+    read: [bound],
+    call: [() => json({ ...available(), canInspect: false, observations: null })],
+    outcome: "refused",
+    reads: 1,
+    calls: 1,
+  },
+  "REFUSAL: a source reply naming another account": {
+    read: [bound],
+    call: [() => json({ ...available(), account: otherAccount })],
+    outcome: "refused",
+    reads: 1,
+    calls: 1,
+  },
+  "REFUSAL: a source reply from another app": {
+    read: [bound],
+    call: [() => json(available("app_replaced"))],
+    outcome: "refused",
+    reads: 1,
+    calls: 1,
+  },
+  "REFUSAL: a source reply that doesn't decode": {
+    read: [bound],
+    call: [() => ({ state: "nonsense" })],
+    outcome: "refused",
+    reads: 1,
+    calls: 1,
+  },
+  "REFUSAL: a source selection pointing at another account": {
+    read: [
+      () =>
+        decodeSelectedAccountView({
+          ...available("app_pool"),
+          sourceConnection: { connection: "accountView", target: source, account: "acc_other" },
+        }),
+    ],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  "REFUSAL: a throw the host doesn't name": {
+    // A connection reset arrives as a failure the host names; an unnamed throw is the app's own.
+    read: [raise(() => new TypeError("not a selected account view"))],
+    outcome: "refused",
+    reads: 1,
+    calls: 0,
+  },
+  "REFUSAL: an identity the pool couldn't prove": {
+    row: { nativeAccountId: null },
+    outcome: "refused",
+    reads: 0,
+    calls: 0,
+  },
+  "REFUSAL: a native account this app has no selection for": {
+    row: { nativeAccountId: "acc_unselected" },
+    outcome: "refused",
+    reads: 0,
+    calls: 0,
+  },
+};
+for (const [name, row] of Object.entries(rows))
+  test(name, async () => {
+    let reads = 0,
+      calls = 0;
+    const ctx = context(
+      async () => {
+        const answers = row.read ?? [bound];
+        return answers[Math.min(reads++, answers.length - 1)]!() as SelectedAccountView;
+      },
+      async () => {
+        const answers = row.call ?? [answer];
+        return answers[Math.min(calls++, answers.length - 1)]!() as never;
+      },
+    );
+    const before = view();
+    const input = row.row
+      ? { ...before, accounts: [{ ...before.accounts[0]!, ...row.row }] }
+      : before;
+    const account = (await providerAccountView(ctx, input)).accounts[0]!;
+    assert.deepEqual([reads, calls], [row.reads, row.calls]);
+    const withheld = account.plan === null && account.windows.length === 0;
+    assert.deepEqual(
+      [withheld, account.viewUnavailable],
+      row.outcome === "shown" ? [false, undefined] : [true, row.outcome === "marked" || undefined],
+    );
+  });

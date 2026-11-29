@@ -7,6 +7,7 @@ import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import type { PoolApi } from "./api.ts";
 import {
   enoughRows,
+  missingWeeklyText,
   readAgeText,
   uncountedText,
   weeklyText,
@@ -58,11 +59,7 @@ function Weekly({ row, name, now }: { row: EnoughRow; name: string; now: number 
   const weekly = row.weekly;
   const why = uncountedText(row);
   if (weekly === null)
-    return (
-      <span className="text-xs text-muted-foreground">
-        {row.notServing === row.accounts ? why : "No weekly reading"}
-      </span>
-    );
+    return <span className="text-xs text-muted-foreground">{missingWeeklyText(row)}</span>;
   const notes = [
     weekly.resetAt !== null &&
       `${weekly.resets > 1 ? "first reset" : "resets"} ${whenText(weekly.resetAt)}`,
