@@ -4,6 +4,10 @@ import { AutomaticSample } from "./automatic-recovery.ts";
 
 export const runtimeRecoveryPath = "/runtime-recovery";
 export const runtimeRecoveryPrefix = "sbpr1";
+/** How long a signed recovery approval lives after its own `at`. */
+export const recoveryApprovalLifeMs = 60_000;
+/** How far ahead of the Worker's clock an approval's `at` may be, for the signer's clock. */
+export const recoveryApprovalSkewMs = 5_000;
 export const recoveryOperationId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const fields = {
   version: Schema.Literal(1),
@@ -53,10 +57,10 @@ export async function decodeRecoveryApproval(secret: string, envelope: string, n
     approval.imageHash.length > 256 ||
     !Number.isSafeInteger(approval.at) ||
     !Number.isSafeInteger(approval.expiresAt) ||
-    approval.at > now + 5_000 ||
+    approval.at > now + recoveryApprovalSkewMs ||
     approval.expiresAt <= now ||
     approval.expiresAt <= approval.at ||
-    approval.expiresAt > approval.at + 60_000
+    approval.expiresAt > approval.at + recoveryApprovalLifeMs
   )
     throw new RecoveryRefused(401);
   if (

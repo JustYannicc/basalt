@@ -1,6 +1,7 @@
 import type { ComputerStorage } from "./computer-registry.ts";
+import { reportingCadence } from "../../apps/pool/reading-cadence.ts";
 
-export const reportingCadence = 5 * 60_000;
+export { reportingCadence };
 type ReportingJob = "first-request" | "usage" | "account-observations" | "model-history";
 type ReportingOutcome = "success" | "failure" | "partial" | "incomplete";
 export interface ReportingProgress {

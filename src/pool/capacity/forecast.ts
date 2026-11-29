@@ -43,6 +43,11 @@ export interface ForecastAccount {
   readonly knownWeight: boolean;
   /** Current allowance in the same weighted unit; null means the reading is unknown. */
   readonly remaining: number | null;
+  /**
+   * When `remaining` was read. A balance read before the projection starts is taken down by its
+   * own share of the expected demand up to that start, so no older balance counts as current.
+   */
+  readonly observedAt?: number;
   /** Next scheduled reset, UTC epoch milliseconds. Null means no known refill time. */
   readonly resetAt: number | null;
   readonly windowSeconds: number;
@@ -75,6 +80,11 @@ export interface CapacityForecastInput {
   /** First expected UTC hour in `demand`; omitted timestamps inside the range are gaps. */
   readonly historyFrom: number;
   readonly now: number;
+  /**
+   * When the account balances were read. The projection starts there, so its run-out is the
+   * reading's own and never slides later as the reading ages. Defaults to `now`.
+   */
+  readonly readAt?: number;
   readonly demand: readonly HourlyDemand[];
   readonly accounts: readonly ForecastAccount[];
   readonly candidateAccount?: CandidateAccount | null;
@@ -467,6 +477,7 @@ function simulate(
   demandAt: (at: number) => number,
   from: number,
   now: number,
+  until: number,
   windowSeconds: number,
   rolling: boolean,
 ): CapacityForecast["projection"] {
@@ -489,6 +500,20 @@ function simulate(
         : null,
     rollingUse: [...(account.rollingUse ?? [])],
   }));
+  // Each older balance serves its own share of the expected demand from its reading to the start,
+  // as it would have: read at + balance / its rate. It can only end lower, never higher.
+  const serving = state.filter((entry) => entry.account.usable);
+  const servingShare = sum(serving.map((entry) => entry.account.share));
+  for (const entry of serving) {
+    const read = entry.account.observedAt;
+    if (read === undefined) continue;
+    const own = servingShare > 0 ? entry.account.share / servingShare : 1 / serving.length;
+    for (let at = Math.ceil(read / HOUR_MS) * HOUR_MS; at < from; at += HOUR_MS) {
+      const take = Math.min(Math.max(0, entry.left), demandAt(at) * own);
+      entry.left -= take;
+      if (rolling && take > 0) entry.rollingUse.push({ at, amount: take });
+    }
+  }
   const points: ProjectionPoint[] = [];
   const refillByAt = new Map<number, AggregateRefill>();
   const shortfalls: ShortfallStretch[] = [];
@@ -498,8 +523,8 @@ function simulate(
   let dryWorstHour = 0;
   let runsOutAt: number | null = null;
 
-  for (let index = 0; index < PROJECTION_HORIZON_HOURS; index++) {
-    const at = from + index * HOUR_MS;
+  const ahead = until - PROJECTION_HORIZON_HOURS * HOUR_MS;
+  for (let at = from; at < until; at += HOUR_MS) {
     let refillAmount = 0;
     let refillWindows = 0;
     for (const entry of state) {
@@ -561,10 +586,13 @@ function simulate(
       need -= served;
     }
     if (need > 1e-9) {
-      if (dryFrom === null) dryFrom = at;
-      dryAmount += need;
-      dryWorstHour = Math.max(dryWorstHour, need);
       if (runsOutAt === null) runsOutAt = at;
+      // Hours already past are the last reading's expectation, not a shortfall still to size.
+      if (at >= ahead) {
+        if (dryFrom === null) dryFrom = at;
+        dryAmount += need;
+        dryWorstHour = Math.max(dryWorstHour, need);
+      }
     }
     const available = state.reduce(
       (total, entry) => total + (usableAtHour(entry) ? entry.left : 0),
@@ -585,7 +613,7 @@ function simulate(
   if (dryFrom !== null)
     shortfalls.push({
       from: dryFrom,
-      to: from + PROJECTION_HORIZON_HOURS * HOUR_MS,
+      to: until,
       amount: dryAmount,
       worstHour: dryWorstHour,
     });
@@ -818,7 +846,10 @@ export function forecastCapacity(input: CapacityForecastInput): CapacityForecast
     };
   }
 
-  const from = Math.ceil(input.now / HOUR_MS) * HOUR_MS;
+  const start = Math.min(input.readAt ?? input.now, input.now);
+  const from = Math.ceil(start / HOUR_MS) * HOUR_MS;
+  // The horizon counts from now, so a run-out between an old reading and now is still found.
+  const until = Math.ceil(input.now / HOUR_MS) * HOUR_MS + PROJECTION_HORIZON_HOURS * HOUR_MS;
   const mode = input.mode?.trim().toLowerCase();
   const rollingMode = mode?.includes("rolling") ?? false;
   const fiveHourModeKnown = input.windowSeconds !== 18_000 || mode === "fixed" || rollingMode;
@@ -829,19 +860,27 @@ export function forecastCapacity(input: CapacityForecastInput): CapacityForecast
   const canSimulate =
     fiveHourModeKnown && rollingSupported && !reasons.includes("missing-reset-time");
   const projection = canSimulate
-    ? simulate(input.accounts, demandAt, from, input.now, input.windowSeconds, rolling)
+    ? simulate(input.accounts, demandAt, from, start, until, input.windowSeconds, rolling)
     : null;
   const lowerDemandProjection = canSimulate
-    ? simulate(input.accounts, lowDemandAt!, from, input.now, input.windowSeconds, rolling)
+    ? simulate(input.accounts, lowDemandAt!, from, start, until, input.windowSeconds, rolling)
     : null;
   const busyProjection = canSimulate
-    ? simulate(input.accounts, busyDemandAt!, from, input.now, input.windowSeconds, rolling)
+    ? simulate(input.accounts, busyDemandAt!, from, start, until, input.windowSeconds, rolling)
     : null;
   const sizingProjection = canSimulate
-    ? simulate(input.accounts, sizingDemandAt!, from, input.now, input.windowSeconds, rolling)
+    ? simulate(input.accounts, sizingDemandAt!, from, start, until, input.windowSeconds, rolling)
     : null;
   const sizingBusyProjection = canSimulate
-    ? simulate(input.accounts, sizingBusyDemandAt!, from, input.now, input.windowSeconds, rolling)
+    ? simulate(
+        input.accounts,
+        sizingBusyDemandAt!,
+        from,
+        start,
+        until,
+        input.windowSeconds,
+        rolling,
+      )
     : null;
   if (projection && lowerDemandProjection && busyProjection) {
     const points = projection.points.map((point, index) => ({

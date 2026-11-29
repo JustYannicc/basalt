@@ -1468,9 +1468,9 @@ test(
               for (const name of ["Anthropic", "OpenAI"]) {
                 const row = enough.getByRole("listitem", { name, exact: true });
                 const body = await row.innerText();
-                // A plan with a 5-hour limit and no current reading says so; it never reads full.
+                // A plan with a 5-hour limit and no reading says so; it never reads full.
                 if (limitSupportRef || unknownReadingRef) continue;
-                assert.match(body, /No current 5-hour reading/);
+                assert.match(body, /No 5-hour reading/);
                 assert.doesNotMatch(body, /no 5-hour window|idle|full allowance|Nominal|100%/i);
                 assert.match(body, /weekly left/);
               }
@@ -1905,7 +1905,7 @@ test(
 
     for (const width of [1280, 390])
       await t.test(
-        `a fresh published view missing five-hour data never shows a stale five-hour share at ${width}px`,
+        `a fresh published view missing five-hour data says so, and an aging share keeps its value at ${width}px`,
         async () => {
           for (const expired of [false, true]) {
             const now = Date.now();
@@ -1946,8 +1946,10 @@ test(
                   .getByRole("listitem", { name: "OpenAI", exact: true });
                 await row.getByText(/weekly left/u).waitFor();
                 const body = await row.innerText();
-                // A missing or stale 5-hour share is never shown as a current figure.
-                assert.match(body, /No current 5-hour reading/);
+                // A missing 5-hour share says so. One read 31 minutes ago, before its reset, keeps
+                // its value: the collector is not late yet, so no age is shown either.
+                assert.match(body, expired ? /\d+%\s*left/u : /No 5-hour reading/u);
+                assert.doesNotMatch(body, /ago/u);
                 assert.doesNotMatch(body, /no 5-hour window|Nominal|idle|full allowance|out now/i);
                 assert.ok(
                   await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
@@ -3270,6 +3272,52 @@ test(
       );
       topicRevisions.clear();
     });
+    // The pool refuses a capacity read that ends more than 5 minutes ago, and a sample stamped
+    // after a read's end leaves that read without its readings, which a page clock running behind
+    // makes routine. A capacity-only change lets the pool read at its own instant.
+    await t.test(
+      "a capacity-only revision lets the pool choose the instant, never the page's clock",
+      async () => {
+        viewResult = { ok: true, value: empty };
+        const reads = [];
+        await session(
+          async ({ frame, clock }) => {
+            answerFresh = true;
+            release();
+            await frame.waitForFunction(() =>
+              Reflect.get(window, "completedQueries").includes("capacity"),
+            );
+            const first = reads.at(-1);
+            assert.ok(first && Number.isFinite(first.to), "the first capacity read names its end");
+            await clock.runFor(6 * 60_000);
+            await frame.evaluate(() => fetch("/_fixture/topic/pool-samples", { method: "POST" }));
+            await frame.waitForFunction(
+              (count) =>
+                Reflect.get(window, "completedQueries").filter((name) => name === "capacity")
+                  .length > count,
+              reads.length,
+            );
+            const second = reads.at(-1);
+            assert.equal(
+              second.to,
+              undefined,
+              `a sample six minutes later sends no page instant (sent ${second.to}, first ${first.to})`,
+            );
+            assert.equal(second.days, first.days, "the range stays the page's own");
+          },
+          {
+            clock: true,
+            viewport: { width: 1280, height: 960 },
+            capacity: (input) => {
+              reads.push(input);
+              // Without an end the pool reads at its own instant, as the server does.
+              return capacityFixture({ ...input, to: input.to ?? Date.now() });
+            },
+          },
+        );
+        topicRevisions.clear();
+      },
+    );
 
     for (const width of sourceRef ? [] : [1440, 390])
       await t.test(

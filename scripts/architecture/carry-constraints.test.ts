@@ -82,6 +82,23 @@ test("runtime and stack changes still require architecture, and unrelated change
   expect(check(["scripts/ci/gate.ts"], new Set())).toEqual([]);
 });
 
+test("the allowance seed's renewal needs no architecture change, but its code does", () => {
+  const seed = "src/pool/allowances/seed.json";
+  expect(check([seed], new Set())).toEqual([]);
+  for (const other of [
+    "src/pool/allowances/registry.ts",
+    "src/pool/allowances/fixtures/plan-yield.json",
+    "src/pool/allowances/fixtures/seed.json",
+    "src/pool/allowances/Seed.json",
+    "src/pool/allowances/seed.json.ts",
+    "packages/pool/allowances/seed.json",
+  ]) {
+    expect(check([other], new Set())).not.toEqual([]);
+    expect(check([seed, other], new Set())).not.toEqual([]);
+  }
+  expect(check([seed, patch], new Set([patch, constraint])).join("\n")).toContain(constraint);
+});
+
 test("a metadata re-pin needs no architecture change, but any other registry edit does", () => {
   const snapshot = "src/catalog/example.oauth-metadata.json";
   const registry = "src/catalog/oauth-reviews.json";

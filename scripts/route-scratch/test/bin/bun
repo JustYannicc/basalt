@@ -1,0 +1,4 @@
+#!/bin/sh
+# bun's place on PATH for run.ts's own runs in run.test.ts: whatever run.ts asks of the release
+# entry, the stack's stand-in starts in its place and reports to the test's port.
+exec node "$(dirname "$0")/../stack-group.mjs" "$ROUTE_SCRATCH_TEST_PORT" exit

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { omitsReleaseDownloads } from "./ci/dependency-lifecycles.ts";
 import { withDependencyStoreLock } from "./upstream-store.ts";
 import { currentProcessOwner } from "./process-owner.ts";
 import { dependencyInstallBackend, requirePreparedBun } from "./upstream-inputs.ts";
@@ -34,7 +35,7 @@ const result = spawnSync(
     stdio: "inherit",
     env: {
       ...process.env,
-      ...(process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS === "true"
+      ...(omitsReleaseDownloads()
         ? {
             NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require ${JSON.stringify(fileURLToPath(new URL("./ci/deny-release-downloads.cjs", import.meta.url)))}`,
           }
