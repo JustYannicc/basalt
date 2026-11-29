@@ -9,10 +9,10 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { Redacted } from "effect";
-import { maxLifetimeSeconds } from "./boat.ts";
+import { boatTimings, maxLifetimeSeconds } from "./boat.ts";
 import { worstCaseMs } from "./checks.ts";
 import { exitSchedule } from "./exit-checks.ts";
-import { accountReadsMs, destroyBudget, settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
+import { accountReadsMs, settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
 import { REQUEST_TIMEOUT_MS } from "./stage-api.mjs";
 import { teardownBudgetMs } from "./stack-child.ts";
 import { exitRunLimits } from "./settings.ts";
@@ -123,13 +123,20 @@ test("every limit is exitRunLimits: the run step holds its worst case, and Boat'
   assert.ok(exitRunLimits.runStep < exitRunLimits.lifetime);
   // The most a Boat trial allows, so the run doesn't depend on the plan.
   assert.ok(exitRunLimits.lifetime <= 120);
-  // The destroy step: the state read, then the stack's teardown budget and one request after it,
-  // then each of operate's outside calls at its bound, and a minute for node's start and the lines.
+  // The destroy step, every wait at the Boat client's own limit (one page per list): the state
+  // read (a list, then a read), the stack's teardown budget and one request after it, operate's
+  // read-back (a list, then the run's recorded id), its delete (a list, the id, and one delete,
+  // which gives up after its wait with one request and one poll in flight), the read-back again,
+  // and a minute for node's start and the lines.
+  const { requestMs, deleteMs, pollMs } = boatTimings;
+  const oneDelete = requestMs + deleteMs + requestMs + pollMs;
   const destroyWorst =
-    destroyBudget.stateReadMs +
+    2 * requestMs +
     teardownBudgetMs +
     REQUEST_TIMEOUT_MS +
-    destroyBudget.outsideCalls * destroyBudget.outsideCallMs +
+    2 * requestMs +
+    (2 * requestMs + oneDelete) +
+    2 * requestMs +
     60_000;
   assert.ok(destroyWorst <= minutes(destroy) * 60_000, `${destroyWorst / 60_000} minutes`);
   // Every step's limit fits the job's; steps without one are the job's few seconds of setup.

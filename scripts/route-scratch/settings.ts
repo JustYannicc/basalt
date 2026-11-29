@@ -32,9 +32,9 @@ export const exitRunLimits = {
   lifetime: 120,
   runStep: 105,
   deploy: 30,
-  destroy: 14,
+  destroy: 18,
   sweep: 5,
-  job: 170,
+  job: 175,
 } as const;
 
 /** The echo stand-in's TCP port on the Boat machine, above the usual ephemeral ranges. */

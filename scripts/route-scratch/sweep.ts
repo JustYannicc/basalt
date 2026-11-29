@@ -22,10 +22,13 @@ export interface SweepBoat {
   remove(id: string): Promise<void>;
 }
 
+const codeOf = (error: unknown) =>
+  error instanceof BoatError ? error.message : "unexpected_error";
+
 /**
  * The label sweep, then every recorded id: a machine Boat still holds in any state, a stopped one
- * included, is deleted by id, even when the label sweep failed. "none" only when the label list is
- * empty and every id reads not found.
+ * included, is deleted by id. Each part is tried whatever failed before it, and a failure prints
+ * its code. "none" only when nothing failed, the label list is empty and every id reads not found.
  */
 export async function sweepAndReadBack(
   boat: SweepBoat,
@@ -34,20 +37,34 @@ export async function sweepAndReadBack(
 ) {
   const lookedFor = sweepLookedFor(ids.length > 0);
   let failed = false;
-  let deleted = await boat.sweep().catch(() => {
-    failed = true;
-    return 0;
-  });
-  for (const id of ids)
-    if ((await boat.ownMachine(id)) !== undefined) {
-      await boat.remove(id);
-      deleted += 1;
+  const attempt = async <A>(work: () => Promise<A>, otherwise: A) => {
+    try {
+      return await work();
+    } catch (error) {
+      failed = true;
+      log(JSON.stringify({ boatSweep: "failed", reason: codeOf(error) }));
+      return otherwise;
     }
+  };
+  let deleted = await attempt(() => boat.sweep(), 0);
+  for (const id of ids)
+    deleted += await attempt(async () => {
+      if ((await boat.ownMachine(id)) === undefined) return 0;
+      await boat.remove(id);
+      return 1;
+    }, 0);
   log(JSON.stringify({ boatSweep: "deleted", lookedFor, machines: deleted }));
-  let left = failed || (await boat.remaining()) !== 0;
-  for (const id of ids) if ((await boat.ownMachine(id)) !== undefined) left = true;
-  log(JSON.stringify({ boatSweep: "read back", lookedFor, left: left ? "one or more" : "none" }));
-  return !left;
+  let left = (await attempt(() => boat.remaining(), 1)) !== 0;
+  for (const id of ids)
+    if (await attempt(async () => (await boat.ownMachine(id)) !== undefined, true)) left = true;
+  log(
+    JSON.stringify({
+      boatSweep: "read back",
+      lookedFor,
+      left: left || failed ? "one or more" : "none",
+    }),
+  );
+  return !left && !failed;
 }
 
 /** The sweep's Boat client: it lists, reads and deletes only, whatever state its machines are in. */
@@ -75,7 +92,7 @@ if (import.meta.main) {
   try {
     const clean = await sweepAndReadBack(
       boat,
-      await recordedMachines(process.env.RUNNER_TEMP),
+      (await recordedMachines(process.env.RUNNER_TEMP)).map((machine) => machine.id),
       (line) => console.log(line),
     );
     if (!clean) process.exitCode = 1;

@@ -623,6 +623,9 @@ test("a machine is read by id in any state, gone only once Boat answers not foun
   const boat = client(fake);
   assert.deepEqual(await boat.ownMachine("bx_stopped02"), { state: "archived" });
   assert.equal(await boat.ownMachine("bx_missing01"), undefined);
+  // Boat reports a cancelled machine once without its labels, then answers not found: gone.
+  fake.sandboxes.set("bx_cancel01", { id: "bx_cancel01", name: "x", state: "cancelled", ip: null });
+  assert.equal(await boat.ownMachine("bx_cancel01"), undefined);
   assert.equal((await failure(boat.ownMachine("bx_foreign01"))).code, "boat_props_refused");
   assert.equal((await failure(boat.ownMachine("../x"))).code, "boat_props_refused");
 });
@@ -639,7 +642,10 @@ test("each client is built as the run builds it: the provider records ids or onl
       name: "basalt-route-scratch-run9-3",
       setupScript,
     });
-    assert.deepEqual(await recordedMachines(runnerTemp), [made.sandboxId, probed.sandboxId]);
+    assert.deepEqual(await recordedMachines(runnerTemp), [
+      { id: made.sandboxId, name: "basalt-route-scratch-run9-2" },
+      { id: probed.sandboxId, name: "basalt-route-scratch-run9-3" },
+    ]);
     for (const destroyOnly of [
       providerBoat({ token, mode: "destroy", runnerTemp }, fake.fetch),
       sweepBoat(token, fake.fetch),
@@ -692,7 +698,10 @@ test("the destroy finds a stopped machine the label list hides, by its recorded 
     const fake = fakeBoat({ listHidesStopped: true });
     const name = "basalt-route-scratch-77-1";
     fake.sandboxes.set("bx_hidden001", ours(name, "bx_hidden001", { state: "archived" }));
-    await recordMachine(runnerTemp, "bx_hidden001");
+    await recordMachine(runnerTemp, "bx_hidden001", name);
+    // The probe's machine is the final sweep's, never the destroy's, even when Boat still holds it.
+    fake.sandboxes.set("bx_probe0002", ours(`${name}-probe`, "bx_probe0002"));
+    await recordMachine(runnerTemp, "bx_probe0002", `${name}-probe`);
     const exit = await exitStage(
       "test-route-scratch-2",
       "destroy",
@@ -716,6 +725,11 @@ test("the destroy finds a stopped machine the label list hides, by its recorded 
     await exit.outside.remove();
     assert.equal(fake.sandboxes.has("bx_hidden001"), false);
     assert.equal(await exit.outside.remains(), false);
+    assert.equal(
+      fake.sandboxes.has("bx_probe0002"),
+      true,
+      "the destroy left the probe's machine alone",
+    );
     assert.ok(fake.seen.every(({ method }) => method === "GET" || method === "DELETE"));
   } finally {
     await rm(runnerTemp, { recursive: true, force: true });

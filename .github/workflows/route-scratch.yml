@@ -113,7 +113,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-2'
     runs-on: ubuntu-latest
     # This limit and the run, destroy and sweep steps' are exitRunLimits (route-scratch settings.ts).
-    timeout-minutes: 170
+    timeout-minutes: 175
     environment:
       name: route-scratch
       deployment: false
@@ -161,7 +161,7 @@ jobs:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
       - name: Destroy the stage and read back that nothing is left
         if: always() && needs.gate.result == 'success'
-        timeout-minutes: 14
+        timeout-minutes: 18
         run: node scripts/route-scratch/run.ts
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

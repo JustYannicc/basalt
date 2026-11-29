@@ -10,15 +10,24 @@ test("each created machine's id is kept on the runner once, and nothing else is 
   const runnerTemp = await mkdtemp(join(tmpdir(), "route-scratch-ids-"));
   try {
     assert.deepEqual(await recordedMachines(runnerTemp), []);
-    await recordMachine(runnerTemp, "bx_run00001");
-    await recordMachine(runnerTemp, "bx_probe0001");
-    await recordMachine(runnerTemp, "bx_run00001");
-    await writeFile(join(runnerTemp, "route-scratch-boat-machines"), "../etc\n \n", { flag: "a" });
-    assert.deepEqual(await recordedMachines(runnerTemp), ["bx_run00001", "bx_probe0001"]);
-    await assert.rejects(recordMachine(runnerTemp, "bx/../x"));
-    await assert.rejects(recordMachine(runnerTemp, "zz_123"), "only Boat's own id shape is kept");
+    await recordMachine(runnerTemp, "bx_run00001", "basalt-route-scratch-7-1");
+    await recordMachine(runnerTemp, "bx_probe0001", "basalt-route-scratch-7-1-probe");
+    await recordMachine(runnerTemp, "bx_run00001", "basalt-route-scratch-7-1");
+    await writeFile(join(runnerTemp, "route-scratch-boat-machines"), "../etc x\n \nbx_a b c\n", {
+      flag: "a",
+    });
+    assert.deepEqual(await recordedMachines(runnerTemp), [
+      { id: "bx_run00001", name: "basalt-route-scratch-7-1" },
+      { id: "bx_probe0001", name: "basalt-route-scratch-7-1-probe" },
+    ]);
+    await assert.rejects(recordMachine(runnerTemp, "bx/../x", "basalt-route-scratch-7-1"));
+    await assert.rejects(
+      recordMachine(runnerTemp, "zz_123", "basalt-route-scratch-7-1"),
+      "only Boat's own id shape is kept",
+    );
+    await assert.rejects(recordMachine(runnerTemp, "bx_run00003", "Bad Name"));
     // Without a runner folder the id can't be kept: that fails, so the create deletes the machine.
-    await assert.rejects(recordMachine(undefined, "bx_run00002"));
+    await assert.rejects(recordMachine(undefined, "bx_run00002", "basalt-route-scratch-7-1"));
     assert.deepEqual(await recordedMachines(undefined), []);
   } finally {
     await rm(runnerTemp, { recursive: true, force: true });
@@ -73,11 +82,31 @@ test("a failed label sweep still deletes and reads every recorded id, and the ru
   };
   assert.equal(await sweepAndReadBack(boat, ["bx_run00001"], (line) => lines.push(line)), false);
   assert.equal(held.size, 0, "the recorded machine was deleted anyway");
-  assert.equal(JSON.parse(lines[1]!).left, "one or more");
+  assert.ok(lines.includes(JSON.stringify({ boatSweep: "failed", reason: "unexpected_error" })));
+  assert.equal(JSON.parse(lines.at(-1)!).left, "one or more");
 });
 
 test("the daily sweep, with no ids, claims the label list only", async () => {
   const lines: string[] = [];
   await sweepAndReadBack(boatThatHides(new Map()), [], (line) => lines.push(line));
   assert.equal(JSON.parse(lines[1]!).lookedFor, "Boat machines carrying this test's label");
+});
+
+test("one id that fails doesn't stop the others, and every failure prints its code", async () => {
+  const lines: string[] = [];
+  const held = new Map<string, "running" | "archived">([["bx_run00001", "archived"]]);
+  const boat = {
+    ...boatThatHides(held),
+    ownMachine: async (id: string) => {
+      if (id === "bx_foreign01") throw new Error("not ours");
+      return held.has(id) ? { state: held.get(id) } : undefined;
+    },
+  };
+  assert.equal(
+    await sweepAndReadBack(boat, ["bx_foreign01", "bx_run00001"], (line) => lines.push(line)),
+    false,
+  );
+  assert.equal(held.size, 0, "the id after the refused one was still deleted");
+  assert.ok(lines.includes(JSON.stringify({ boatSweep: "failed", reason: "unexpected_error" })));
+  assert.equal(JSON.parse(lines.at(-1)!).left, "one or more");
 });

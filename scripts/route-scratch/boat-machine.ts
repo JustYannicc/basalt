@@ -52,7 +52,7 @@ export const providerBoat = (
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     destroyOnly: config.mode === "destroy",
-    onCreated: (id) => recordMachine(config.runnerTemp, id),
+    onCreated: (id, name) => recordMachine(config.runnerTemp, id, name),
   });
 
 /** The token comes only from `BOAT_API_TOKEN`, a secret of the scratch workflow's own `route-scratch` environment. */

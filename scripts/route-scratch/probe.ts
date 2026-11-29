@@ -96,7 +96,7 @@ export const probeBoat = (
     token: () => token,
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    onCreated: (id) => recordMachine(runnerTemp, id),
+    onCreated: (id, name) => recordMachine(runnerTemp, id, name),
   });
 
 if (import.meta.main) {

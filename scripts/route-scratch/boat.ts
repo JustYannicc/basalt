@@ -45,9 +45,14 @@ const requestTimeoutMs = 30_000;
 const readyTimeoutMs = 5 * 60_000;
 const deleteTimeoutMs = 3 * 60_000;
 const pollMs = 2_000;
+/**
+ * The client's own limits, from which a caller sizes its worst case: each request ends by
+ * `requestMs`; a delete gives up `deleteMs` after it started, with at most one request and one poll
+ * in flight then.
+ */
+export const boatTimings = { requestMs: requestTimeoutMs, deleteMs: deleteTimeoutMs, pollMs };
 const maxPages = 50;
-// Boat documents only "bx_ plus 8 characters"; any path-safe id is accepted rather than guessed.
-/** Boat's sandbox id, the only shape a recorded id may take. */
+/** Boat's sandbox id ("bx_" and up to 32 letters and digits), the only shape a recorded id may take. */
 export const machineIdShape = /^bx_[A-Za-z0-9]{1,32}$/u;
 const sandboxId = machineIdShape;
 export const isSandboxId = (value: string) => sandboxId.test(value);
@@ -97,10 +102,10 @@ export interface BoatDependencies {
    */
   readonly destroyOnly?: boolean;
   /**
-   * Told each new machine's id the moment Boat accepts its create, before it is ready, so a later
-   * step can look it up by id. If it throws, the create fails and the machine is deleted.
+   * Told each new machine's id and name the moment Boat accepts its create, before it is ready, so
+   * a later step can look it up by id. If it throws, the create fails and the machine is deleted.
    */
-  readonly onCreated?: (id: string) => Promise<void>;
+  readonly onCreated?: (id: string, name: string) => Promise<void>;
 }
 
 /** What a destroy-only client may send: a machine stopped at its cap answers all of it. */
@@ -301,7 +306,8 @@ export function boatClient(deps: BoatDependencies) {
     ownMachine: async (id: string) => {
       if (!sandboxId.test(id)) throw new BoatError("boat_props_refused");
       const sandbox = await get(id);
-      if (sandbox === undefined) return undefined;
+      // Boat reports a cancelled machine once, without its labels, and then answers not found.
+      if (sandbox === undefined || sandbox.state === "cancelled") return undefined;
       if (record(sandbox.labels)?.[machineLabel] !== machineLabelValue)
         throw new BoatError("boat_props_refused");
       return { state: sandbox.state };
@@ -443,7 +449,7 @@ export function boatClient(deps: BoatDependencies) {
           throw new BoatError("boat_response_invalid");
         id = createdId;
         // Its error may name a path; only a code leaves the client.
-        await deps.onCreated?.(id).catch(() => {
+        await deps.onCreated?.(id, input.name).catch(() => {
           throw new BoatError("boat_id_not_kept");
         });
         const deadline = deps.now() + readyTimeoutMs;
