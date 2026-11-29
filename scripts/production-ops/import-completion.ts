@@ -26,15 +26,30 @@ const deadlines = 3;
 const reconcileWindowMs = 22 * 60_000;
 
 /**
- * Pacing for the smallest database size: one call keeps a backend busy for its whole budget, so
- * the lane leaves the database a pause between calls, and a longer one after a session deadline,
- * whose cancelled statement may still be finishing.
+ * The dry run's pause between calls, which the dispatch's `pace_seconds` sets. Each call reads one
+ * range of the whole history table, so the pause is what keeps the reads near the database's
+ * baseline. It changes when ranges are read, never what is read or stored.
+ */
+export const defaultPaceSeconds = 6;
+const paceBounds = { min: 2, max: 60 } as const;
+/** The dispatch's value as whole seconds within the bounds; none means the default. */
+export function paceSeconds(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === "") return defaultPaceSeconds;
+  if (!/^[0-9]{1,2}$/u.test(raw)) return undefined;
+  const seconds = Number(raw);
+  return seconds >= paceBounds.min && seconds <= paceBounds.max ? seconds : undefined;
+}
+
+/**
+ * Tests replace the waits and the printed line; the pause comes from the dispatch. After a session
+ * deadline the lane waits longer, since the cancelled statement may still be finishing.
  */
 export interface CompletionPacing {
-  readonly pauseMs: number;
-  readonly retryMs: number;
+  readonly pauseMs?: number;
+  readonly retryMs?: number;
+  readonly sleep?: (ms: number) => Promise<unknown>;
+  readonly log?: (line: string) => void;
 }
-const pacing: CompletionPacing = { pauseMs: 2_000, retryMs: 5_000 };
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -65,7 +80,9 @@ const refused = (
   return new OperationFailure({
     ...failure(
       reason === "unavailable" || reason === "unreachable" ? "unknown" : "refused",
-      reason === "request_invalid" || reason === "previous_mismatch" ? "config" : "request",
+      reason === "request_invalid" || reason === "pace_invalid" || reason === "previous_mismatch"
+        ? "config"
+        : "request",
       httpStatus,
     ),
     completion: { reason, ...completion, ...stop },
@@ -135,8 +152,14 @@ async function boundedText(response: Response, limit: number): Promise<string | 
 export async function importCompletionOperation(
   input: OpsInput,
   fetcher: typeof fetch = fetch,
-  { pauseMs, retryMs }: CompletionPacing = pacing,
+  pacing: CompletionPacing = {},
 ): Promise<Record<string, unknown>> {
+  const pace = paceSeconds(input.paceSeconds);
+  if (pace === undefined) throw refused("pace_invalid");
+  const pauseMs = pacing.pauseMs ?? pace * 1000,
+    retryMs = pacing.retryMs ?? 5_000,
+    wait = pacing.sleep ?? sleep,
+    log = pacing.log ?? ((line: string) => void process.stdout.write(`${line}\n`));
   const action =
     input.action === "inventory"
       ? "verify"
@@ -206,6 +229,7 @@ export async function importCompletionOperation(
   };
 
   const started = Date.now();
+  if (action === "dry-run") log(`Import completion dry run paced at ${pace} s between calls.`);
   let reply = await call();
   let calls = 1;
   // A source that grows while it reconciles starts over; the second time it is refused, not chased.
@@ -221,7 +245,8 @@ export async function importCompletionOperation(
       storedRanges = now;
     }
     if (calls >= reconcileCalls || Date.now() - started >= reconcileWindowMs) break;
-    await sleep(reply.status === 503 ? retryMs * 2 ** (failed - 1) : pauseMs);
+    // After a session deadline the wait is never shorter than the pace the dispatch asked for.
+    await wait(reply.status === 503 ? Math.max(pauseMs, retryMs * 2 ** (failed - 1)) : pauseMs);
     reply = await call();
     calls++;
   }
