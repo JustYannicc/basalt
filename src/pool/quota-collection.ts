@@ -4,6 +4,7 @@ import { digest } from "./backend-users.ts";
 import { ControlFailure, object, post, unavailable, type Json } from "./json.ts";
 import { traceCollectionRequest } from "./quota-collection-request.ts";
 import type { CollectionRequest } from "../../apps/pool/collection-diagnostic-contract.ts";
+import { quotaCollectInterval } from "../../apps/pool/reading-cadence.ts";
 
 interface Storage {
   get<T>(key: string): Promise<T | undefined>;
@@ -13,7 +14,7 @@ interface Options {
   now?: () => number;
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
-export const quotaCollectInterval = 30 * 60_000;
+export { quotaCollectInterval };
 const checkBudget = 9_000;
 const instant = (value: unknown) => (typeof value === "string" ? Date.parse(value) : NaN);
 export const collectionOf = (value: Json): Json =>

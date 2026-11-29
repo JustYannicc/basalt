@@ -29,7 +29,7 @@ export interface WeeklyFacts {
   readonly of: number;
   readonly share: number;
   readonly resetAt: string | null;
-  /** Serving accounts with no current weekly reading. */
+  /** Serving accounts with no weekly reading since their window last reset. */
   readonly unread: number;
 }
 
