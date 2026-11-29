@@ -35,6 +35,31 @@ export interface OperateDependencies {
   ) => Promise<void>;
   readonly checks: (origin: string, signingKey: string) => Promise<Record<string, CheckOutcome>>;
   readonly log: (line: string) => void;
+  /** What a stage holds outside Cloudflare (the exit-node run's Boat machine), read back by name and by each id the job recorded. */
+  readonly outside?: {
+    readonly remains: () => Promise<boolean>;
+    readonly remove: () => Promise<void>;
+  };
+}
+
+/**
+ * Deletes what the stage still holds outside Cloudflare and reads it back. Whether anything is left;
+ * a read that fails counts as left, so a destroy never passes on what it could not see.
+ */
+async function outsideLeft(deps: OperateDependencies) {
+  if (!deps.outside) return false;
+  let left = true;
+  try {
+    if (await deps.outside.remains())
+      await deps.outside
+        .remove()
+        .catch(() => deps.log(JSON.stringify({ outsideDelete: "failed" })));
+    left = await deps.outside.remains();
+  } catch {
+    deps.log(JSON.stringify({ outsideReadBack: "failed" }));
+  }
+  deps.log(JSON.stringify({ outsideLeft: left }));
+  return left;
 }
 
 async function deploy(stage: Stage, signingKey: string, deps: OperateDependencies) {
@@ -70,13 +95,16 @@ async function destroy(stage: Stage, deps: OperateDependencies) {
         }),
       ),
     );
-  // Every exit prints the teardown's record of closed facts, a stop's included.
-  const { passed, record } = await deps.account.destroy().catch((error: unknown) => {
+  // Every exit prints the teardown's record of closed facts, a stop's included. What the stage
+  // holds outside Cloudflare is deleted and read back whether or not the teardown stopped.
+  const { passed, record } = await deps.account.destroy().catch(async (error: unknown) => {
     if (error instanceof TeardownStopped) deps.log(JSON.stringify({ teardown: error.record }));
+    await outsideLeft(deps);
     throw error;
   });
   deps.log(JSON.stringify({ teardown: record }));
-  if (!passed) throw new Error("Scratch resources remain after destroy");
+  const left = await outsideLeft(deps);
+  if (!passed || left) throw new Error("Scratch resources remain after destroy");
 }
 
 /** Whether the operation passed. A refusal or a provider failure throws. */

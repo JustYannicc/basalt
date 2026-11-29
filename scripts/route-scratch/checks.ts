@@ -69,7 +69,7 @@ export async function runSchedule(schedule: Schedule, log: (line: string) => voi
   return results;
 }
 
-type Reply = { status: number; body: Record<string, unknown> };
+export type Reply = { status: number; body: Record<string, unknown> };
 const routed = (reply: Reply) =>
   (reply.body.reading as { state?: string } | undefined)?.state === "active";
 const bounded = (signal: AbortSignal, ms: number) =>
@@ -80,8 +80,8 @@ const linkIssued = "sign-in link issued";
 const signedIn = "sign-in completes";
 const routedExit = "exit selected and routed";
 
-export function stageSchedule({ origin, key, idleMs }: CheckOptions): Schedule {
-  // The checks call only the scratch stage's own Worker, nothing else on workers.dev or beyond.
+/** The checks call only the scratch stage's own Worker, nothing else on workers.dev or beyond. */
+export function assertScratchOrigin(origin: string) {
   const target = new URL(origin);
   if (
     !/^basalt-route-scratch-[12]-pool\.[a-z0-9-]+\.workers\.dev$/u.test(target.hostname) ||
@@ -92,8 +92,16 @@ export function stageSchedule({ origin, key, idleMs }: CheckOptions): Schedule {
     target.pathname !== "/"
   )
     throw new Error("Refusing a target outside the scratch stage");
+}
 
-  async function acquire(signal: AbortSignal, action: string, extra: object = {}): Promise<Reply> {
+/** The stage's two signed doors: route acquisitions as the tools service, and the harness paths. */
+export function scratchClient(origin: string, key: string) {
+  async function acquire(
+    signal: AbortSignal,
+    action: string,
+    extra: object = {},
+    timeoutMs = 60_000,
+  ): Promise<Reply> {
     const at = Date.now();
     const person = ["start", "status", "cancel"].includes(action)
       ? { owner: scratchOwner }
@@ -109,7 +117,7 @@ export function stageSchedule({ origin, key, idleMs }: CheckOptions): Schedule {
     const response = await fetch(`${origin}/route/v1/acquisitions`, {
       method: "POST",
       body: JSON.stringify({ envelope: await signEnvelope(key, "sbra1", claims) }),
-      signal: bounded(signal, 60_000),
+      signal: bounded(signal, timeoutMs),
     });
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   }
@@ -118,6 +126,12 @@ export function stageSchedule({ origin, key, idleMs }: CheckOptions): Schedule {
     const auth = await signEnvelope(key, harnessPurpose, { at, expiresAt: at + 25_000 });
     return `${origin.replace(/^https?/u, scheme === "ws" ? "wss" : "https")}${path}?auth=${encodeURIComponent(auth)}`;
   }
+  return { acquire, harness };
+}
+
+export function stageSchedule({ origin, key, idleMs }: CheckOptions): Schedule {
+  assertScratchOrigin(origin);
+  const { acquire, harness } = scratchClient(origin, key);
 
   return [
     {

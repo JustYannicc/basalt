@@ -139,12 +139,11 @@ test("no workflow step traces commands or prints the environment", () => {
     "utf8",
   );
   assert.doesNotMatch(workflow, /set -x|set -o xtrace|printenv|\benv\s*$|\bexport -p\b/mu);
-  // The only echoes: the gate's checked outputs, and the unbuilt stage's refusal.
+  // The only echoes: the gate's checked outputs.
   const echoes = [...workflow.matchAll(/^\s*(echo .*)$/gmu)].map((match) => match[1]);
   assert.deepEqual(echoes, [
     'echo "stage=$ROUTE_SCRATCH_STAGE" >> "$GITHUB_OUTPUT"',
     'echo "mode=$ROUTE_SCRATCH_MODE" >> "$GITHUB_OUTPUT"',
-    'echo "test-route-scratch-2 is not built yet"',
   ]);
   // Secrets reach only the steps that call Cloudflare, never the gate.
   // Job names carry digits (stage-1), so the next job's header is matched with them; an empty

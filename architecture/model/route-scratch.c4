@@ -2,23 +2,30 @@ model {
   extend basalt {
     routeScratch = module "Route proof scratch stage" {
       #basalt
-      description "A dispatched route proof owns one temporary stage: the real route gateway object, pool route peer and acquisition receiver, with a stand-in gateway image that never dials out. It deploys and destroys only through the release entry, keeps its state on the runner, and signs with a key made for the run. After every deploy it deletes whatever the stage owns by its prefix, through the shared test stage account API, and reads it back as gone. Its checks print pass or fail only."
+      description "A dispatched route proof owns one temporary stage: the real route gateway object, pool route peer and acquisition receiver, with a stand-in gateway image that never dials out. It deploys and destroys only through the release entry, keeps its state on the runner, and signs with a key made for the run. After every deploy it deletes whatever the stage owns by its prefix, through the shared test stage account API, and reads it back as gone. Its checks print pass or fail only. For the exit-node run it also owns one Boat machine that holds the test's own tailnet control server and exit node outside the runtime adapter. The machine is created once per run at Boat's smallest size with a lifetime of at most 90 minutes, at which Boat stops it whether or not the run is alive; a stopped machine keeps its disk until deleted. It is deleted on success, on every failure after Boat may have accepted the create (found by its unique name when no id came back), by label sweep before and after each run and on a daily schedule, then read back as gone. Its token comes only from the scratch workflow's own environment, and neither the token nor any machine address reaches an error, a log or a plan. The machine holds the run's own control server with its relay, one exit node in its own unprivileged container, and an echo stand-in that plays the model provider, counts requests per source address in memory and reports only classes of address. Nothing secret is in what Boat keeps on record (the setup script, names, labels): the run drives the machine over Boat's command API with no command history kept, though the one-use pre-auth key and the certificates travel in command bodies, the machine makes its own TLS key and sends only a request, and the run's throwaway authority, whose key never leaves the runner, signs it and is trusted only by the gateway image built for the run. The real gateway joins through its own sign-in link, approved on the control server, and a pool cell running the pool image standalone with synthetic credentials sends its routed calls through the whole route. The machine's network policy is open inbound, so the run reads the machine's own firewall back before the control server starts and before the gateway first reaches it, and again once the exit runs, and stops on any other opening. The checks freeze, stop, revoke and delete the exit while calls are opening and count, on the machine, any request from anywhere but the exit."
       metadata {
-        constraint "The workflow's gate refuses a wrong ref, stage, mode or go text before any credential is loaded, and no rehearsal or preview tooling can take a scratch stage. Everything the stage creates carries its own prefix, and nothing is uploaded."
+        constraint "The workflow's gate refuses a wrong ref, stage, mode or go text before any credential is loaded, and no rehearsal or preview tooling can take a scratch stage. Everything the stage creates carries its own prefix, and nothing is uploaded. A sweep deletes only machines that carry this test's label and name prefix, fails rather than reporting nothing left when Boat's answer has an unknown shape, and leaves a labelled machine it cannot recognise alone and fails. A machine without a public IPv4 is deleted before the run fails. No lifetime above 90 minutes is accepted."
         code "scripts/route-scratch|.github/workflows/route-scratch.yml"
         libraries "asyncio"
-        endpointHosts "login.example.invalid|echo.invalid"
-        bindings "entry=basalt.routePeer"
+        endpointHosts "login.example.invalid|echo.invalid|route-scratch.invalid"
+        bindings "entry=basalt.routePeer|deps=basalt.boatMachines|port=basalt.poolRuntime|poolCell=basalt.poolRuntime"
       }
     }
+    boatMachines = adapter "Boat machines" {
+      #external
+      metadata { hosts "boat.dev" }
+    }
   }
-  basalt.routeScratch -[sync]-> basalt.routeGatewayObject "deploy the real route gateway object into its own scratch stage, with a stand-in image that never dials out"
+  basalt.routeScratch -[sync]-> basalt.routeGatewayObject "deploy the real route gateway object into its own scratch stage, with a stand-in image that never dials out or, for the exit-node run, the real gateway image"
   basalt.routeScratch -[sync]-> basalt.routePeer "open tunnels through the real pool route peer, as a pool would"
   basalt.routeScratch -[sync]-> basalt.modelGateway "sign the run's envelopes and place the stage in the EU, as the pool does"
   basalt.routeScratch -[sync]-> basalt.build "keep the release entry's provider output out of the log"
   basalt.routeScratch -[sync]-> workersDev "call only the scratch stage's own Worker"
   basalt.routeScratch -[sync]-> deploymentProvider "deploy and destroy only the stage's own Worker and container application through the release entry"
   basalt.routeScratch -[sync]-> repositoryApi "download workflow actions"
-  basalt.routeScratch -[sync]-> containerRegistry "push the stand-in gateway image through the release entry"
-  basalt.routeScratch -[sync]-> basalt.stageCloudflare "find and delete only the scratch stage's own resources and gateway image, by its prefix"
+  basalt.routeScratch -[sync]-> containerRegistry "push the stage's gateway and pool cell images through the release entry"
+  basalt.routeScratch -[sync]-> basalt.stageCloudflare "find and delete only the scratch stage's own resources and images, by its prefix"
+  basalt.routeScratch -[sync]-> basalt.boatMachines "create, read, sweep and delete only this test's machine, and drive its control server, exit node and echo over the command API"
+  basalt.routeScratch -[sync]-> basalt.routeGateway "build the gateway image with the run's throwaway authority as its only trust root, pointed at the run's own control server"
+  basalt.routeScratch -[sync]-> basalt.poolRuntime "run the pool image as one cell, standalone with synthetic credentials and the image's own route peer"
 }
