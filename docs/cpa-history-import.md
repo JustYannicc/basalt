@@ -37,8 +37,13 @@ available for a later resume with the same arguments. No source row is changed.
 
 ## Export only newer events
 
-To add the events recorded after an earlier export, pass that export's watermark
-as `--after` and `--upper now`. The first invocation reads the highest event ID
+To add the events recorded after an earlier export, pass the earlier import's
+certified upper ID (its completion's `upperSourceId`) as `--after`, with
+`--upper now` and a `--max-rows` above the new events' count; the default is a
+50,000-event sample, and the receipt keeps the value. The certified upper ID
+equals the earlier export's `through` only when that export ended
+`"complete": true`, so start from the certificate, never from a frozen upper an
+export did not reach. The first invocation reads the highest event ID
 once, in the same read-only way, pins it in the receipt, and exports only IDs
 above `--after` up to it. Every resume and `--verify-only` uses the pinned value,
 so events recorded later never enter this export. Keep the earlier export's

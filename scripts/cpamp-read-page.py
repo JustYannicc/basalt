@@ -10,6 +10,7 @@ import json
 import re
 import sqlite3
 import time
+import urllib.parse
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--database', required=True)
@@ -49,13 +50,16 @@ def count(value):
     return str(value)
 
 
-connection = sqlite3.connect('file:' + args.database + '?mode=ro', uri=True, timeout=.05)
+# Escaped, so a path holding '?', '#' or '%' can never change how the database is opened.
+connection = sqlite3.connect('file:' + urllib.parse.quote(args.database) + '?mode=ro', uri=True, timeout=.05)
 connection.row_factory = sqlite3.Row
 started = time.monotonic()
 if args.watermark:
     try:
         connection.execute('PRAGMA query_only=ON')
         connection.execute('PRAGMA trusted_schema=OFF')
+        deadline = time.monotonic() + .25
+        connection.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
         # The primary key's last entry: one index step, not a scan.
         highest = connection.execute('SELECT max(id) AS id FROM usage_events').fetchone()['id']
     finally:

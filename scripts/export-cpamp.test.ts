@@ -52,8 +52,9 @@ exec(compile(code, 'reader', 'exec'), {'__name__': '__main__'})
     `#!/usr/bin/env python3
 import os, shlex, sys
 command = shlex.split(sys.argv[-1])
-assert command[:3] == ['sudo', 'python3', '-'], command
-os.execvp('python3', ['python3', os.environ['READER_BOOTSTRAP']] + command[3:])
+assert command[:6] == ['sudo', '-n', 'python3', '-I', '-B', '-'], command
+assert sys.argv[-3] == '--', sys.argv
+os.execvp('python3', ['python3', os.environ['READER_BOOTSTRAP']] + command[6:])
 `,
   );
   chmodSync(ssh, 0o755);
@@ -115,6 +116,8 @@ test("a gap export starts after the earlier watermark, pins the highest id once,
     const before = f.storeHash();
     const first = f.run("gap", ["--after", "150", "--upper", "now"]);
     assert.equal(first.status, 0, first.stderr);
+    // The run that pins the watermark changed nothing in the store.
+    assert.equal(f.storeHash(), before);
     assert.deepEqual(
       f.exported("gap"),
       Array.from({ length: 51 }, (_, index) => 151 + index),
@@ -154,7 +157,11 @@ test("a gap export starts after the earlier watermark, pins the highest id once,
     assert.notEqual(before, grown);
     assert.equal(f.storeHash(), grown);
     const statements = readFileSync(f.trace, "utf8").trim().split("\n");
-    assert.ok(statements.some((statement) => statement.startsWith("SELECT max(id)")));
+    // The watermark is read once in three runs: the pin, never again on resume or verify.
+    assert.equal(
+      statements.filter((statement) => statement.startsWith("SELECT max(id)")).length,
+      1,
+    );
     const controls = new Set([
       "PRAGMA query_only=ON",
       "PRAGMA trusted_schema=OFF",
@@ -199,6 +206,7 @@ test("a watermark that is not a whole number or 'now', or one below the start, i
       ["negative", ["--upper", "-1"]],
       ["unicode", ["--upper", "２０１"]],
       ["below", ["--after", "300", "--upper", "now"]],
+      ["huge", ["--upper", "9223372036854775808"]],
       ["before", ["--after", "-1", "--upper", "201"]],
     ] as const) {
       const result = f.run(output, [...extra]);

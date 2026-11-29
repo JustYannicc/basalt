@@ -28,7 +28,8 @@ parser.add_argument('--interval', type=float, default=1)
 parser.add_argument('--verify-only', action='store_true')
 parser.add_argument('--min-free-gib', type=int, choices=[22, 25], default=25)
 args = parser.parse_args()
-if args.upper != 'now' and not (args.upper.isascii() and args.upper.isdigit()):
+if args.upper != 'now' and not (args.upper.isascii() and args.upper.isdigit()
+                                and int(args.upper) <= 9223372036854775807):
     raise SystemExit("The watermark is a whole number or 'now'")
 if args.max_rows <= 0 or args.max_rows % 200 or args.interval < 1 or args.after < 0:
     raise SystemExit('Invalid bounded export parameters')
@@ -55,8 +56,11 @@ def remote(arguments):
     # The only remote command runs the read-only reader on the explicitly selected database.
     # No shell interpolation.
     import shlex
-    command = ['sudo', 'python3', '-', '--database', args.database, '--source', args.source] + arguments
-    result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', args.host,
+    # sudo never prompts; Python ignores the remote environment and working directory and writes
+    # no bytecode, so the reader is the only code that runs and nothing is written there.
+    command = ['sudo', '-n', 'python3', '-I', '-B', '-', '--database', args.database,
+               '--source', args.source] + arguments
+    result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', args.host,
                              shlex.join(command)], input=script, capture_output=True, timeout=15)
     if result.returncode or len(result.stdout) > 8 * 1024 * 1024:
         raise RuntimeError('Source page refused; no automatic retry')
@@ -85,6 +89,8 @@ if not receipt.exists():
         raise SystemExit('No export checkpoint to verify')
     # The watermark is read once, before any page, and every later invocation reuses it.
     upper = int(remote(['--watermark'])['upper']) if args.upper == 'now' else int(args.upper)
+    if upper > 9223372036854775807:
+        raise SystemExit('Invalid source watermark')
     if upper < args.after:
         raise SystemExit('The watermark is below the start')
     private_write(receipt, canonical(expected_header(upper)) + b'\n')
