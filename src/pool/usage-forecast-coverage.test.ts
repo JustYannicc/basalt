@@ -119,9 +119,10 @@ test("stalled native forward capture leaves later elapsed days unknown", () => {
 test("same-day native capture lag forecasts as of today's start, never counting today's rows", () => {
   const result = fixture();
   const old = result.groups[0]!.buckets[0]!;
-  // Rows today that the capture hasn't proven yet: they must never reach a figure.
+  // Rows today that the capture hasn't proven yet: they must never reach a figure. The read is at
+  // 11:00 and its current hour is still within the capture's 15 minutes of lag.
   result.groups[0]!.buckets.push({ ...old, at: "2026-11-09T06:00:00Z", requests: 5000 });
-  const forecast = seriesUsageForecasts(result, capture("2026-11-09T08:00:00Z"));
+  const forecast = seriesUsageForecasts(result, capture("2026-11-09T10:00:00Z"));
   const requests = forecast.series[0]!.requests;
   assert.equal(requests.status, "available");
   if (requests.status !== "available") return;
@@ -142,12 +143,28 @@ test("today's requests still count toward the 30-day use check while today is be
   const old = result.groups[0]!.buckets[0]!;
   // 29 whole days of 30 requests is 870; with today's 200 the last 30 days hold 1,070.
   result.groups[0]!.buckets.push({ ...old, at: "2026-11-09T06:00:00Z", requests: 200 });
-  const requests = seriesUsageForecasts(result, capture("2026-11-09T08:00:00Z")).series[0]!
+  const requests = seriesUsageForecasts(result, capture("2026-11-09T10:00:00Z")).series[0]!
     .requests;
   assert.equal(requests.status, "available");
   if (requests.status !== "available") return;
   // Counted for use, never for a figure: November so far is 1–8 Nov only.
   assert.equal(requests.month.actual, 240);
+});
+
+test("an uncaptured hour of today older than the capture's lag is a stall, not lag", () => {
+  const result = fixture();
+  const old = result.groups[0]!.buckets[0]!;
+  result.groups[0]!.buckets.push({ ...old, at: "2026-11-09T06:00:00Z", requests: 5000 });
+  // The 08:00 hour ended two hours before the 11:00 read: its rows should have been captured.
+  const forecast = seriesUsageForecasts(result, capture("2026-11-09T08:00:00Z"));
+  const requests = forecast.series[0]!.requests;
+  assert.equal(requests.status, "available");
+  if (requests.status !== "available") return;
+  assert.equal(requests.calculatedAt, now);
+  assert.equal(requests.thisWeek.median, null);
+  assert.equal(requests.month.median, null);
+  assert.equal(requests.confidence, "Low");
+  assert.match(forecast.warnings.join(" "), /uncaptured requests/);
 });
 
 test("an unproven hour on an earlier day of this week still withholds the week and month", () => {

@@ -214,6 +214,19 @@ test("native forecast coverage distinguishes incomplete backfill, verified idle 
       "INSERT INTO usage (id,timestamp,api_key) VALUES (2,'2026-11-09T10:59:00Z',$1)",
       [fingerprint],
     );
+    // A minute-old row the capture hasn't copied yet is lag: the forecast is made as of today's
+    // start, with none of today counted.
+    const lagging = await poolUsageSeries(db, query, authority);
+    const lag = lagging.forecasts!.series[0]!.requests;
+    assert.equal(lag.status, "available");
+    if (lag.status === "available") assert.notEqual(lag.thisWeek.median, null);
+    assert.doesNotMatch(lagging.forecasts!.warnings.join(" "), /uncaptured requests/);
+    // A row it still hasn't copied an hour and a half later is a stall: the week and month stay
+    // unknown, the forecast is Low and the warning names it.
+    await db.query(
+      "INSERT INTO usage (id,timestamp,api_key) VALUES (5,'2026-11-09T09:30:00Z',$1)",
+      [fingerprint],
+    );
     const stalled = await poolUsageSeries(db, query, authority);
     const current = stalled.forecasts!.series[0]!.requests;
     assert.equal(current.status, "available");

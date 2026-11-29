@@ -25,6 +25,9 @@ const empty = (): Day => ({
   hidden: false,
 });
 const scale = 1_000_000_000_000n;
+const hourMs = 3_600_000;
+/** The same 15 minutes the summary allows the capture behind now (summary.ts imports this module). */
+const captureLagMs = 15 * 60_000;
 const fixed = (value: string | null) => {
   if (value === null || !/^\d+(?:\.\d{1,12})?$/.test(value)) return null;
   const [whole, fraction = ""] = value.split(".");
@@ -94,8 +97,15 @@ export function seriesUsageForecasts(
   // makes its period unknown, as before.
   const todayCaptured =
     knownDays === undefined ? !incompleteHome && !missingDays.has(today) : knownDays.has(today);
+  // Lag is only the last minutes the capture hasn't copied yet. An uncaptured hour of today that
+  // ended before the capture's 15 minutes (summaryCaptureLagMs) is a stall: today keeps the old
+  // rule, so the week and month stay unknown and the warning names it.
+  const lagStart = Date.parse(result.to) - captureLagMs;
+  const stalledToday = [...(capture?.incompleteHours ?? [])].some(
+    (hour) => usageDay(Date.parse(hour)) === today && Date.parse(hour) + hourMs <= lagStart,
+  );
   // Only a live capture lags; a pool without one has no today to wait for.
-  const asOfTodayStart = home !== undefined && !todayCaptured && !incompleteHome;
+  const asOfTodayStart = home !== undefined && !todayCaptured && !incompleteHome && !stalledToday;
   if (incompleteHome && knownDays === undefined)
     warnings.push("Home capture is incomplete. Uncaptured days cannot train a usage forecast.");
   else if (
