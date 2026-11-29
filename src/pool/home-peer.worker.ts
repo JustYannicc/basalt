@@ -43,6 +43,15 @@ export class PoolHomePeer extends WorkerEntrypoint<PoolEnvironment, { source: Ho
   }
 }
 
+/**
+ * How long a start waits on installing the home-peer intercept. An install that never answers would
+ * hold the start, and every later start on its object, for ever. Past the bound the start refuses as
+ * uncertain, which the fleet's start bound and the root's recovery already handle: without the
+ * intercept the Homes can't peer, so continuing without it would start a Home that can't reach
+ * its master.
+ */
+const homePeerInstallBoundMs = 10_000;
+
 /** This transport never warms a Home. Its TCP bytes retain the Homes' own mutual TLS. */
 export class RuntimeHomePeerTransport {
   private ctx: DurableObjectState;
@@ -57,10 +66,23 @@ export class RuntimeHomePeerTransport {
   }
   private async install(source: HomePeerSource) {
     if (!this.ctx.container) throw new SlotRefused("uncertain");
-    await this.ctx.container.interceptOutboundHttp(
-      "home-peer.internal",
-      this.ctx.exports.PoolHomePeer({ props: { source } }),
-    );
+    const installed = this.ctx.container
+      .interceptOutboundHttp(
+        "home-peer.internal",
+        this.ctx.exports.PoolHomePeer({ props: { source } }),
+      )
+      .then(() => "installed" as const);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<"bound">((resolve) => {
+      timer = setTimeout(() => resolve("bound"), homePeerInstallBoundMs);
+    });
+    const ended = await Promise.race([installed, bound]).finally(() => clearTimeout(timer));
+    if (ended === "bound") {
+      installed.catch(() => {});
+      // Closed, so a log read can tell how often ten seconds is too short.
+      console.error("POOL_HOME_PEER_INTERCEPT_PENDING");
+      throw new SlotRefused("uncertain");
+    }
     const pool = peerTarget(source).controllerId;
     // A fleet cell's start may wait out the route intercept's bound: it has 180 s. The root's
     // recovery bootstrap has 2 s for its health read, exec and acknowledgement, so there the route
