@@ -6,7 +6,7 @@ const stages = new Set(["authenticate", "selection", "admission", "reply_write",
 const outcomes = new Set(["ok", "error", "timeout", "cancelled"]);
 
 /** Container diagnostics cross a trust boundary; only closed timing records are read. */
-function readDispatchTiming(value: string | null): HomeDispatchStage[] {
+export function readDispatchTiming(value: string | null): HomeDispatchStage[] {
   if (value === null || value.length > 2048) return [];
   let metrics: unknown;
   try {

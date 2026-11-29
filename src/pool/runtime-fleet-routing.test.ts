@@ -1,14 +1,19 @@
 import { readFailure, readSuspect } from "./runtime-fleet/failure-record.ts";
 import { upkeepCadenceMs } from "./runtime-fleet/phase-bounds.ts";
 import assert from "node:assert/strict";
-import { test, type TestContext } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { deferred, SlotMemory } from "../../scripts/pool-tests/runtime-slot-storage.ts";
 import { SlotRefused, type SlotIdentity, type SlotTarget } from "./runtime-slots/contract.ts";
 import type { NativeStreamLease } from "./native-streams.ts";
 import { ControlFailure } from "./json.ts";
 import { FleetRefused, RuntimeFleetState } from "./runtime-fleet/state.ts";
 import { PoolStartupDeadline } from "./lifecycle.ts";
-import { RuntimeFleet, fenceDecidedMs, type FleetCell } from "./runtime-fleet/controller.ts";
+import {
+  RuntimeFleet,
+  fenceDecidedMs,
+  rootWaitingMs,
+  type FleetCell,
+} from "./runtime-fleet/controller.ts";
 import type { PrimaryRoute } from "./runtime-fleet/state.ts";
 import { fleetRouting } from "./runtime-fleet/production.ts";
 import { decodeResumeTarget } from "./stream-resume.ts";
@@ -22,10 +27,52 @@ import { rootFallbackBurst, rootFallbackPerSecond } from "./runtime-fleet/root-f
 import { RemoteRuntimeDefect, runtimeErrorResponse } from "./runtime-slots/request-error.ts";
 import { ProviderObservationRefused } from "./runtime-provider/read.ts";
 import { restartStartBoundMs } from "./runtime-slots/forced-restart-timing.ts";
+import {
+  cellDispatchTargetMs,
+  cellMinuteMs,
+  slowStartCalls,
+  slowStartDoublingMs,
+} from "./runtime-fleet/cell-pace.ts";
+import { dispatchTimingHeader } from "./dispatch-timing.ts";
+import { slotKey } from "./runtime-slots/activity.ts";
 
 const responseModule = "./native-response.worker.ts";
 const { nativeResponse } = (await import(responseModule)) as {
   nativeResponse(response: Response, lease: NativeStreamLease): Response;
+};
+
+/**
+ * How long a cell's answer stays open with no test closing it. Each answer stays open as a held
+ * stream does, and no test here keeps one open this long, so one still open is a test reading to its
+ * end an answer it never meant a cell to give; the read then fails with that, not the runner's timeout.
+ */
+const openAnswerBoundMs = 10_000;
+const openAnswer = (bodies: ReadableStreamDefaultController<Uint8Array>[], init?: ResponseInit) => {
+  // Its timer never keeps the run alive, so an answer left open costs nothing past its test.
+  const bound = AbortSignal.timeout(openAnswerBoundMs);
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        bodies.push(controller);
+        bound.addEventListener(
+          "abort",
+          () => {
+            try {
+              controller.error(
+                new Error(
+                  `a cell's answer was still open after ${openAnswerBoundMs} ms: a cell took a call this test reads to its end`,
+                ),
+              );
+            } catch {
+              // The test closed it already.
+            }
+          },
+          { once: true },
+        );
+      },
+    }),
+    init,
+  );
 };
 
 function fixture(
@@ -79,13 +126,7 @@ function fixture(
       forward: async (_request, _port, _pool, beforeDispatch) => {
         beforeDispatch();
         calls.dispatches++;
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              bodies.push(controller);
-            },
-          }),
-        );
+        return openAnswer(bodies);
       },
       install: async () => {
         calls.installs++;
@@ -162,7 +203,48 @@ function fixture(
     },
   };
 }
-const request = () => new Request("https://synthetic.invalid/v1/responses", { method: "POST" });
+/**
+ * Every call a test starts through `request` ends with its test. A call still held when its test
+ * failed would otherwise keep its recovery deadline, and the run, alive long after.
+ */
+let testCalls = new AbortController();
+beforeEach(() => {
+  testCalls = new AbortController();
+});
+afterEach(() => {
+  testCalls.abort(new Error("the test that started this call has ended"));
+});
+const request = () =>
+  new Request("https://synthetic.invalid/v1/responses", {
+    method: "POST",
+    signal: testCalls.signal,
+  });
+/** How many event-loop turns a test waits for calls to reach the root before it fails. */
+const warmUpTurns = 10_000;
+/** The fixture's ledger stamps every phase at 100. */
+const readyAt = 100;
+/** A cell whose answers say how long its Home took to choose and admit each call's credential. */
+const timed = (f: ReturnType<typeof fixture>, identity: SlotIdentity) => {
+  let homeMs = 0;
+  f.cell(identity).forward = async (_request, _port, _pool, beforeDispatch) => {
+    beforeDispatch();
+    f.calls.dispatches++;
+    return openAnswer(f.bodies, {
+      headers: {
+        [dispatchTimingHeader]: JSON.stringify([
+          { stage: "selection", duration_ms: homeMs - 10, outcome: "ok" },
+          { stage: "admission", duration_ms: 10, outcome: "ok" },
+          { stage: "rpop", duration_ms: homeMs + 5, outcome: "ok" },
+        ]),
+      },
+    });
+  };
+  return (ms: number) => {
+    homeMs = ms;
+  };
+};
+const call = (f: ReturnType<typeof fixture>) =>
+  f.fleet.forward(request(), "pool", f.legacy, () => {});
 
 test("a burst inside the growth throttle arms one demand deadline and expands without another request", async () => {
   const f = fixture(3, 2);
@@ -227,6 +309,8 @@ test("growth asks for a cell for every started share of the target, since the ro
 test("the growth target never rejects extra work at the approved resource ceiling", async () => {
   const f = fixture(1, 1);
   await f.add();
+  // Past a just-ready cell's slow start, which is its own limit.
+  f.advance(readyAt + slowStartDoublingMs * 6);
   const responses = await Promise.all(
     Array.from({ length: 10 }, () => f.fleet.forward(request(), "pool", f.legacy, () => {})),
   );
@@ -262,6 +346,342 @@ test("an idle cell growth still asks for stays: long streams and no new calls st
   }
   assert.ok((await f.state.inspect()).filter((row) => row.phase === "ready").length < 2);
   assert.equal(f.calls.starts, 1);
+});
+
+test("a just-ready cell takes three calls at first and twice as many each ten seconds, and the rest take the root's capped route", async () => {
+  const f = fixture(1, 1);
+  await f.add();
+  const first = await Promise.all(Array.from({ length: 4 }, () => call(f)));
+  assert.equal(f.calls.dispatches, slowStartCalls);
+  assert.equal(f.calls.legacy, 1);
+  assert.equal((await f.state.inspect())[0]?.active, 3);
+  // A catalog read takes no credential from Home, so the cell's limit never turns it away.
+  const read = await f.fleet.forward(
+    new Request("https://synthetic.invalid/v1/models"),
+    "pool",
+    f.legacy,
+    () => {},
+  );
+  assert.equal(f.calls.dispatches, 4);
+  await read.body!.cancel();
+  await f.settle();
+  f.advance(readyAt + slowStartDoublingMs);
+  const second = await Promise.all(Array.from({ length: 4 }, () => call(f)));
+  assert.equal(f.calls.dispatches, 7, "six model calls and the catalog read");
+  assert.equal(f.calls.legacy, 2);
+  await Promise.all([...first, ...second].map((response) => response.body!.cancel()));
+  await f.settle();
+  assert.equal((await f.state.inspect())[0]?.active, 0);
+});
+
+test("a cell whose Home answers slower than the target takes no call beyond what it holds until its answers are fast again", async () => {
+  const f = fixture(1, 1);
+  const identity = await f.add();
+  f.advance(readyAt + slowStartDoublingMs * 6);
+  const home = timed(f, identity);
+  home(cellDispatchTargetMs * 2);
+  const slow = await call(f);
+  assert.equal(f.calls.dispatches, 1);
+  // Held at the one call it holds: the next takes the root's capped route and nothing is sent here.
+  assert.equal(await (await call(f)).text(), "legacy");
+  assert.equal(f.calls.dispatches, 1);
+  await slow.body!.cancel();
+  await f.settle();
+  // As its call ends one new call takes its place; one fast answer leaves the average over.
+  home(20);
+  const first = await call(f);
+  assert.equal(f.calls.dispatches, 2);
+  assert.equal(await (await call(f)).text(), "legacy");
+  await first.body!.cancel();
+  await f.settle();
+  // A second fast answer brings it under: it grows back from the one call it was held at.
+  const second = await call(f);
+  assert.equal(f.calls.dispatches, 3);
+  assert.equal(await (await call(f)).text(), "legacy", "it starts again from one call");
+  f.advance(readyAt + slowStartDoublingMs * 7);
+  const beside = await call(f);
+  assert.equal(f.calls.dispatches, 4, "ten seconds on, two");
+  assert.equal(f.calls.legacy, 3);
+  await Promise.all([second, beside].map((response) => response.body!.cancel()));
+  await f.settle();
+  assert.equal((await f.state.inspect())[0]?.active, 0);
+});
+
+test("a held cell beside a draining one still asks growth for a cell: the draining one takes no call", async () => {
+  const f = fixture(3, 15);
+  const first = await f.add();
+  const settled = readyAt + slowStartDoublingMs * 6;
+  f.advance(settled);
+  timed(f, first)(cellDispatchTargetMs * 3);
+  const held = [await call(f)];
+  const second = await f.add();
+  held.push(await call(f));
+  assert.equal(
+    (await f.state.inspect()).find((row) => row.target.slotId === second.slotId)?.active,
+    1,
+  );
+  await f.state.drain(second);
+  // Past the growth throttle, so this call's own growth decides while the drain still holds its call.
+  f.advance(settled + 200);
+  assert.equal(await (await call(f)).text(), "legacy");
+  await f.settle();
+  assert.equal(f.calls.starts, 1);
+  await Promise.all(held.map((response) => response.body!.cancel()));
+  await f.settle();
+});
+
+test("a slow start alone asks growth for nothing: it lifts sooner than a new cell would come", async () => {
+  const f = fixture(2, 15);
+  await f.add();
+  const held = await Promise.all(Array.from({ length: 4 }, () => call(f)));
+  assert.equal(f.calls.legacy, 1);
+  f.advance(400);
+  assert.equal(await (await call(f)).text(), "legacy");
+  await f.settle();
+  f.advance(400 + upkeepCadenceMs);
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.equal(f.calls.starts, 0);
+  await Promise.all(held.map((response) => response.body?.cancel()));
+  await f.settle();
+});
+
+test("with ceil and the held cell's overflow both asking, a load just above the target starts one cell, not two", async () => {
+  const f = fixture(3, 2);
+  const first = await f.add();
+  const settled = readyAt + slowStartDoublingMs * 6;
+  f.advance(settled);
+  const home = timed(f, first);
+  home(20);
+  const held = [await call(f), await call(f)];
+  home(10_000);
+  held.push(await call(f));
+  // A fourth call finds the one cell held: three against a target of two, and the root takes it.
+  f.advance(settled + 200);
+  assert.equal(await (await call(f)).text(), "legacy");
+  await f.settle();
+  assert.equal(f.calls.starts, 1);
+  // The next call takes the new cell, as live calls do; an idle extra cell would be idled out.
+  held.push(await call(f));
+  assert.equal(f.calls.dispatches, 4);
+  // Passes inside the overflow's window and after it: the new cell takes calls, so nothing asks again.
+  for (let pass = 1; pass <= 4; pass++) {
+    f.advance(settled + 200 + pass * upkeepCadenceMs);
+    await f.fleet.upkeep();
+    await f.settle();
+  }
+  assert.equal(f.calls.starts, 1, "both paths ask for the same one cell");
+  await Promise.all(held.map((response) => response.body!.cancel()));
+  await f.settle();
+});
+
+test("a call that finds every ready cell at its own limit waits for a starting cell or the root's recovery, as when none is ready", async () => {
+  const f = fixture(2, 15, { primaryHoldMs: () => 5_000 });
+  await f.add();
+  const held = await Promise.all(Array.from({ length: slowStartCalls }, () => call(f)));
+  await f.settle();
+  assert.equal(await f.fleet.primaryHoldMs(), 5_000, "the cell at its limit can't take the call");
+  assert.ok((await f.fleet.coldHoldMs()) < 0, "with no cell starting there is nothing to wait for");
+  const starting = f.target();
+  await f.state.reserve(starting);
+  await f.state.dispatch(starting);
+  assert.ok((await f.fleet.coldHoldMs()) > 0, "a starting cell is worth waiting for");
+  await held[0]!.body!.cancel();
+  await f.settle();
+  assert.equal(await f.fleet.coldHoldMs(), 0, "under its limit again, the cell takes it");
+  assert.equal(await f.fleet.primaryHoldMs(), 0);
+  await Promise.all(held.slice(1).map((response) => response.body!.cancel()));
+  await f.settle();
+});
+
+test("a call that finds every cell held at its own limit asks growth for one more cell, and a held cell alone does not", async () => {
+  const f = fixture(2, 15);
+  const identity = await f.add();
+  const settled = readyAt + slowStartDoublingMs * 6;
+  f.advance(settled);
+  timed(f, identity)(cellDispatchTargetMs * 3);
+  const slow = await call(f);
+  await f.settle();
+  f.advance(settled + upkeepCadenceMs);
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.equal(f.calls.starts, 0, "a held cell under the growth target asks for nothing by itself");
+  assert.equal(await (await call(f)).text(), "legacy");
+  f.advance(settled + 2 * upkeepCadenceMs);
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.equal(f.calls.starts, 1);
+  await slow.body!.cancel();
+  await f.settle();
+});
+
+test("a held fleet's overflow never starts more cells than the maximum, however many calls ask at once", async () => {
+  const f = fixture(2, 15);
+  const first = await f.add();
+  const settled = readyAt + slowStartDoublingMs * 6;
+  f.advance(settled);
+  timed(f, first)(cellDispatchTargetMs * 3);
+  const answers = [await call(f)];
+  for (let round = 1; round <= 5; round++) {
+    // Every cell is slow, so each is held at what it holds; two calls and two passes ask at once.
+    for (const row of await f.state.inspect())
+      if (row.identity) timed(f, row.identity)(cellDispatchTargetMs * 3);
+    f.advance(settled + round * upkeepCadenceMs);
+    answers.push(...(await Promise.all([call(f), call(f)])));
+    await Promise.all([f.fleet.upkeep(), f.fleet.upkeep(), call(f).then((a) => answers.push(a))]);
+    await f.settle();
+    assert.ok((await f.state.inspect()).length <= 2, `round ${round} stays within the maximum`);
+  }
+  assert.equal(f.calls.starts, 1, "one cell more, and none past the maximum");
+  await Promise.all(answers.map((answer) => answer.body?.cancel()));
+  await f.settle();
+});
+
+test("overflow asks for a cell only while a cell is held by its own limit: a busy root, or an overflow past its window, grows nothing", async () => {
+  const settled = readyAt + slowStartDoublingMs * 6;
+  // No cell holds anything by a limit while the root takes every call.
+  const rootOnly = fixture(2, 15);
+  rootOnly.advance(settled);
+  for (const answer of await Promise.all(Array.from({ length: 3 }, () => call(rootOnly))))
+    assert.equal(await answer.text(), "legacy");
+  rootOnly.advance(settled + upkeepCadenceMs);
+  await rootOnly.fleet.upkeep();
+  await rootOnly.settle();
+  assert.equal(rootOnly.calls.starts, 0, "a busy root alone starts no cell");
+  // A held cell's overflow counts for its window only; after it an idle fleet stays as it is.
+  const f = fixture(2, 15);
+  const identity = await f.add();
+  f.advance(settled);
+  timed(f, identity)(cellDispatchTargetMs * 3);
+  const slow = await call(f);
+  assert.equal(await (await call(f)).text(), "legacy");
+  f.advance(settled + rootWaitingMs + 1);
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.equal(f.calls.starts, 0);
+  await slow.body!.cancel();
+  await f.settle();
+});
+
+test("a cell that became ready answers the calls that found none before it: growth asks again only for a new one", async () => {
+  const f = fixture(3, 15);
+  const first = await f.add();
+  const settled = readyAt + slowStartDoublingMs * 6;
+  f.advance(settled);
+  timed(f, first)(cellDispatchTargetMs * 3);
+  const held = [await call(f)];
+  f.advance(settled + 200);
+  assert.equal(await (await call(f)).text(), "legacy");
+  await f.settle();
+  assert.equal(f.calls.starts, 1);
+  // The new cell takes a call and turns slow too: it can take no more, yet no call has found no cell since it came.
+  const second = (await f.state.inspect()).find((row) => row.target.slotId !== first.slotId)!;
+  timed(f, second.identity!)(cellDispatchTargetMs * 3);
+  held.push(await call(f));
+  assert.equal(f.calls.dispatches, 2);
+  f.advance(settled + 200 + upkeepCadenceMs);
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.equal(f.calls.starts, 1, "the overflow before the new cell asks for nothing more");
+  await Promise.all(held.map((response) => response.body!.cancel()));
+  await f.settle();
+});
+
+test("a cell's line counts only the calls that found no cell, never one another cell took", async (t) => {
+  const f = fixture(2, 15);
+  const [first, second] = [await f.add(), await f.add()];
+  const info = t.mock.method(console, "info", () => {});
+  // Two just-ready cells of three calls each: the sixth call finds the first full and the second takes it.
+  const held: Response[] = [];
+  for (let index = 0; index < 2 * slowStartCalls; index++) held.push(await call(f));
+  assert.equal(f.calls.dispatches, 2 * slowStartCalls);
+  // The seventh finds both full and only the root takes it: one turned away on each.
+  assert.equal(await (await call(f)).text(), "legacy");
+  await f.fleet.upkeep();
+  f.advance(200 + cellMinuteMs);
+  await f.fleet.upkeep();
+  const lines = info.mock.calls
+    .map((value) => value.arguments[0])
+    .filter(
+      (line): line is string =>
+        typeof line === "string" && line.startsWith("POOL_FLEET_CELL_MINUTE "),
+    )
+    .map(
+      (line) => JSON.parse(line.slice("POOL_FLEET_CELL_MINUTE ".length)) as Record<string, unknown>,
+    );
+  const keys = await Promise.all(
+    [first, second].map(async (value) => (await slotKey(value.slotId)).slice(0, 8)),
+  );
+  assert.deepEqual(
+    keys.map((key) => {
+      const line = lines.find((value) => value.cell === key);
+      return { turnedAway: line?.turnedAway, heldBy: line?.heldBy };
+    }),
+    [
+      { turnedAway: 1, heldBy: "slow_start" },
+      { turnedAway: 1, heldBy: "slow_start" },
+    ],
+  );
+  await Promise.all(held.map((response) => response.body!.cancel()));
+  await f.settle();
+});
+
+test("a cell holding a call writes one line a minute with its numbers and the CPU reading its image reports", async (t) => {
+  const f = fixture(1, 1);
+  const identity = await f.add();
+  const started = readyAt + slowStartDoublingMs * 6;
+  f.advance(started);
+  const cpu = { home_ms: 21_000, node_ms: 9_000, window: 3 };
+  const cell = f.cell(identity);
+  cell.healthy = async () => undefined;
+  cell.signals = () => ({ cpu, ready: { flips: 2, lapses: 0, stalls: 1 } });
+  timed(f, identity)(400);
+  const held = await call(f);
+  const info = t.mock.method(console, "info", () => {});
+  const lines = () =>
+    info.mock.calls
+      .map((value) => value.arguments[0])
+      .filter(
+        (line): line is string => typeof line === "string" && line.startsWith("POOL_FLEET_CELL_"),
+      );
+  await f.fleet.upkeep();
+  f.advance(started + cellMinuteMs - 1);
+  await f.fleet.upkeep();
+  assert.deepEqual(lines(), []);
+  f.advance(started + cellMinuteMs);
+  await f.fleet.upkeep();
+  assert.equal(lines().length, 1);
+  const line = JSON.parse(lines()[0]!.slice("POOL_FLEET_CELL_MINUTE ".length)) as Record<
+    string,
+    unknown
+  >;
+  assert.deepEqual(line, {
+    cell: (await slotKey(identity.slotId)).slice(0, 8),
+    active: 1,
+    limit: null,
+    heldBy: null,
+    turnedAway: 0,
+    // Its one answer is a minute old: the average has halved six times since.
+    averageMs: 6,
+    waitMeanMs: 405,
+    waitMaxMs: 405,
+    homeMeanMs: 400,
+    homeMaxMs: 400,
+    requests: 1,
+    timeouts: 0,
+    errors: 0,
+    flips: 2,
+    lapses: 0,
+    stalls: 1,
+    cpu,
+  });
+  await held.body!.cancel();
+  await f.settle();
+  // An idle cell with nothing in its minute writes nothing more.
+  f.advance(started + 3 * cellMinuteMs);
+  await f.fleet.upkeep();
+  await f.fleet.upkeep();
+  assert.equal(lines().length, 1);
 });
 
 test("planned drain lets an accepted delayed response finish before a single retirement", async () => {
@@ -1685,7 +2105,14 @@ test(
     const waiting = Array.from({ length: rootFallbackBurst }, () =>
       f.fleet.forward(request(), "pool", starting, () => {}),
     );
-    while (entered < rootFallbackBurst) await new Promise((resolve) => setImmediate(resolve));
+    // A bounded wait: a call that went anywhere but the root never enters, and the test says so.
+    for (let turn = 0; entered < rootFallbackBurst; turn++) {
+      assert.ok(
+        turn < warmUpTurns,
+        `${entered} of ${rootFallbackBurst} calls reached the root's warm-up`,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     // The bucket refills while they wait, yet no more calls may queue behind the warm-up.
     f.advance(200 + 20_000);
     const pending = Array.from({ length: 5 }, () =>
