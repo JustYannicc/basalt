@@ -5,12 +5,13 @@
  * exists and no longer once it is gone. Any difference stops the run here; the final sweep still
  * deletes whatever is left. It prints the step names and codes only.
  */
-import { BoatError, boatClient, type BoatClient } from "./boat.ts";
+import { BoatError, boatClient, networkPolicyRefusals, type BoatClient } from "./boat.ts";
 import { machineName } from "./settings.ts";
 
 /**
- * The run sends no network policy (that needs a wider key), so the account's default must already
- * be open both ways: the gateway's containers reach the machine from no known address.
+ * The policy Boat reports for the machine must be open both ways, whether the run's key set it
+ * (`source: sandbox`) or it is what the machine gets anyway: the gateway's containers reach the
+ * machine from no known address.
  */
 export const openPolicy = (network: unknown) => {
   const policy = network as
@@ -42,8 +43,23 @@ export async function probe(boat: ProbeBoat, name: string, log: (line: string) =
       throw error;
     }
   };
-  const machine = await step("create, read and wait for an address", () =>
-    boat.create({ name, setupScript: "true\n", ttlSeconds: 600 }),
+  const machine = await step(
+    "create with the run's own network policy, and wait for an address",
+    async () => {
+      try {
+        return await boat.create({ name, setupScript: "true\n", ttlSeconds: 600 });
+      } catch (error) {
+        // The key may not set the policy (and the account's default differs), or no host can
+        // enforce it: the run stops here, before anything is deployed.
+        if (
+          error instanceof BoatError &&
+          error.boatCode &&
+          networkPolicyRefusals.has(error.boatCode)
+        )
+          throw new BoatError("boat_network_policy_refused", error.status, error.boatCode);
+        throw error;
+      }
+    },
   );
   try {
     await step("the machine takes calls from anywhere, as the gateway needs", async () => {

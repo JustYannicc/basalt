@@ -18,6 +18,25 @@ export const machineLabelValue = "s1380";
 export const machineNamePrefix = "basalt-route-scratch-";
 /** Boat's smallest size: enough for one control server and one exit node. */
 export const machineType = "small";
+/**
+ * The network policy the run sets on its own machine, and on nothing else: Boat keeps a policy per
+ * machine, and it goes with the machine, which has no snapshots and is deleted at the end.
+ * - Inbound open: the gateway's containers reach the control server, its STUN, the exit's
+ *   WireGuard port and the echo from no known address. The machine's own firewall then drops
+ *   everything else inbound.
+ * - Outbound open: the exit's direct path dials the gateway's endpoint, which nobody knows in
+ *   advance, and the setup pulls its pinned images.
+ * A key with network.write sets it. A key without may still send it when it is what the machine
+ * would get anyway; otherwise Boat refuses the create, and the probe stops the run there.
+ */
+export const machineNetworkPolicy = { mode: "open", inbound: "open" } as const;
+/** Boat's codes for a policy the key may not set or no host can enforce: the run stops there. */
+export const networkPolicyRefusals = new Set([
+  "api_key_action_forbidden",
+  "network_policy_managed",
+  "network_policy_unsupported",
+]);
+
 /** The longest lifetime a machine is created with; Boat stops it at this deadline. */
 export const maxLifetimeSeconds = 5_400;
 
@@ -44,7 +63,8 @@ export type BoatErrorCode =
   | "boat_sweep_incomplete"
   | "boat_exec_failed"
   | "boat_exec_truncated"
-  | "boat_network_policy_unexpected";
+  | "boat_network_policy_unexpected"
+  | "boat_network_policy_refused";
 
 /** Its message carries the code, the HTTP status and Boat's own error code, and nothing else. */
 export class BoatError extends Error {
@@ -357,11 +377,7 @@ export function boatClient(deps: BoatDependencies) {
             // commands carry pre-auth keys and certificates, and their output tailnet addresses.
             noEnv: true,
             monitoring: false,
-            // No `network`: sending one needs the key's network.write, which the run's key lacks on
-            // purpose. The gateway's containers have no known egress address, so only the open
-            // default works; the probe reads it back before anything is deployed, and the
-            // machine's own firewall closes everything but the control server, its STUN, the
-            // echo, the exit's WireGuard port and Boat's own agent and tunnel ports.
+            network: machineNetworkPolicy,
             setupScript: input.setupScript,
           },
         });

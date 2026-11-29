@@ -7,13 +7,19 @@ const name = "basalt-route-scratch-123-1-probe";
 
 /** A Boat that answers as the docs say, with knobs for the ways the real one could differ. */
 function scriptedBoat(
-  options: { network?: unknown; stdout?: string; listedAfterDelete?: boolean } = {},
+  options: {
+    network?: unknown;
+    stdout?: string;
+    listedAfterDelete?: boolean;
+    createRefused?: BoatError;
+  } = {},
 ) {
   let held = false;
   const calls: string[] = [];
   const boat = {
     async create() {
       calls.push("create");
+      if (options.createRefused) throw options.createRefused;
       held = true;
       return { sandboxId: "bx_probe1", address: "192.0.2.10" };
     },
@@ -87,4 +93,30 @@ test("only an open-both-ways policy counts as open", () => {
   assert.equal(openPolicy({ mode: "open", inbound: "boat-only" }), false);
   assert.equal(openPolicy({ inbound: "open" }), false);
   assert.equal(openPolicy(null), false);
+});
+
+test("a key that may not set the run's policy, or a host that can't enforce it, stops the run at the create", async () => {
+  for (const [status, code] of [
+    [403, "api_key_action_forbidden"],
+    [403, "network_policy_managed"],
+    [409, "network_policy_unsupported"],
+  ] as const) {
+    const { boat, calls } = scriptedBoat({
+      createRefused: new BoatError("boat_request_failed", status, code),
+    });
+    await assert.rejects(
+      probe(boat, name, () => undefined),
+      (error: Error) =>
+        error instanceof BoatError &&
+        error.code === "boat_network_policy_refused" &&
+        error.boatCode === code,
+    );
+    assert.deepEqual(calls, ["create"], code);
+  }
+  // Any other refusal keeps its own code.
+  const other = scriptedBoat({ createRefused: new BoatError("boat_request_failed", 500) });
+  await assert.rejects(
+    probe(other.boat, name, () => undefined),
+    /^BoatError: boat_request_failed 500$/u,
+  );
 });

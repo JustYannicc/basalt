@@ -206,12 +206,13 @@ test("one small machine is created with the hard lifetime and the test's label, 
   assert.equal(body.snapshots, false);
   assert.equal(body.noEnv, true, "the account's secrets attach to the machine");
   assert.equal(body.monitoring, false, "Boat keeps the command history");
-  // A policy on create needs network.write, which the run's key doesn't carry.
-  assert.equal(body.network, undefined);
+  // The run's own policy, on its own machine only: open both ways, as the gateway needs.
+  assert.deepEqual(body.network, { mode: "open", inbound: "open" });
   assert.deepEqual(Object.keys(body).sort(), [
     "labels",
     "monitoring",
     "name",
+    "network",
     "noEnv",
     "setupScript",
     "snapshots",
