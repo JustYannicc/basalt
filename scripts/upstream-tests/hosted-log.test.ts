@@ -123,10 +123,8 @@ test("a printed record keeps nested message parts, annotations and joined string
 
 // Real line shapes from a Cloud run's log, with made-up identifiers. Workers write these with
 // `console.log(JSON.stringify(...))`, so they carry no message.
-const inventoryEnd =
-  '[Api] {"inventory":"host-v1","run":"3f6d1c2a-7b4e-4c1d-9a8f-2e5b6c7d8e9f","event":"end","complete":true,"sha256":"' +
-  "ab".repeat(32) +
-  '","chunks":2,"bytes":8651,"coverage":["accounts","accountAccess","accountGroups","appAccess","appGroups","groups","groupMembers","members","links","connections","connectionAccess","connectionGroups","workflowAccounts","webhookAccounts","webhooks","defaults","pools"],"excluded":["home-state","durable-object-state"],"migrationGo":false}';
+const ownershipLine =
+  '[Api] {"inventory":"pool-ownership-v1","run":"3f6d1c2a-7b4e-4c1d-9a8f-2e5b6c7d8e9f","snapshot":"2026-11-22 12:24:01.123456+00","complete":true,"covers":["records","pool-app-copies"],"pairs":2,"counts":{"owned":2,"organization-missing":0,"deleted-pool":0,"foreign-owner":0,"no-record":0,"invalid-metadata":0},"notObservable":["cleared-association","other-organization"],"invalidMetadataOrganizations":0,"refusing":[],"refusingOmitted":0,"migrationGo":false}';
 const compilerPhase =
   '[AppCompiler] {"type":"executor.compiler.phase","traceId":"0123456789abcdef0123456789abcdef","attempt":"11111111-2222-4333-8444-555555555555","isolate":"66666666-7777-4888-8999-aaaaaaaaaaaa","sourceDigest":null,"phase":"received","elapsedMs":0}';
 const runnerProgress =
@@ -139,23 +137,23 @@ const requestContext = inspected("Api", [
 ]);
 
 test("a JSON line with no message survives as its text, and reads as its record", () => {
-  const text = [...requestContext, inventoryEnd, "plain Alchemy text"].join("\n");
+  const text = [...requestContext, ownershipLine, "plain Alchemy text"].join("\n");
   const entries = readHostedLog(text);
   assert.deepEqual(
     entries.map((entry: { text: string }) => entry.text),
-    [requestContext.join("\n"), inventoryEnd, "plain Alchemy text"],
+    [requestContext.join("\n"), ownershipLine, "plain Alchemy text"],
   );
-  // What `logMessages` returns: the inventory line is kept as written, not dropped for having no
+  // What `logMessages` returns: the report's line is kept as written, not dropped for having no
   // message.
   assert.deepEqual(entries.flatMap(entryTexts), [
     "executor.request.context",
-    inventoryEnd,
+    ownershipLine,
     "plain Alchemy text",
   ]);
-  const [, inventory] = hostedRecords(text);
-  assert.equal(inventory.inventory, "host-v1");
-  assert.equal(inventory.event, "end");
-  assert.equal(inventory.run, "3f6d1c2a-7b4e-4c1d-9a8f-2e5b6c7d8e9f");
+  const [, report] = hostedRecords(text);
+  assert.equal(report.inventory, "pool-ownership-v1");
+  assert.equal(report.complete, true);
+  assert.equal(report.run, "3f6d1c2a-7b4e-4c1d-9a8f-2e5b6c7d8e9f");
 });
 
 test("compiler phase and runner progress lines read as their records, every field intact", () => {
@@ -176,14 +174,15 @@ test("compiler phase and runner progress lines read as their records, every fiel
 });
 
 test("a reader that finds no report says how much of the log it saw and could not decode", () => {
-  const cut = '[Api] {"inventory":"host-v1","run":"3f6d1c2a-7b4e-4c1d-9a8f-2e5b6c7d8e9f","event":';
+  const cut =
+    '[Api] {"inventory":"pool-ownership-v1","run":"3f6d1c2a-7b4e-4c1d-9a8f-2e5b6c7d8e9f","snapshot":';
   assert.equal(
-    noReport("inventory report", [...requestContext, cut].join("\n"), "host-v1", 0),
-    "No inventory report in 7 hosted log lines; 1 of 1 lines naming it could not be decoded",
+    noReport("pool ownership report", [...requestContext, cut].join("\n"), "pool-ownership-v1", 0),
+    "No pool ownership report in 7 hosted log lines; 1 of 1 lines naming it could not be decoded",
   );
   assert.equal(
-    noReport("inventory report", inventoryEnd, "host-v1", 1),
-    "No inventory report in 1 hosted log lines; 0 of 1 lines naming it could not be decoded",
+    noReport("pool ownership report", ownershipLine, "pool-ownership-v1", 1),
+    "No pool ownership report in 1 hosted log lines; 0 of 1 lines naming it could not be decoded",
   );
   assert.equal(
     noReport("new 10_profile_app_copies summary", "", "Data step pass finished: ", 0),

@@ -495,7 +495,16 @@ export class PoolRuntimeFleet {
     if (!this.deps.schedule) return;
     const permission = await this.configuration.inspect();
     const now = Date.now();
-    if (await this.deps.handoff.selected()) await this.deps.schedule(now + recoveryPassMs);
+    // A fenced or retiring root refuses its selection. Its recovery pass isn't armed for it: it
+    // would only refuse, so with no cells it would be an alarm every pass that does nothing, and an
+    // unfence arms it again. The fence brakes the root alone: the cells' own deadlines are
+    // scheduled as in any other state, and each of their passes runs the root's pass, which refuses
+    // and writes nothing.
+    const selected = await this.deps.handoff.selected().catch((error: unknown) => {
+      if (error instanceof SlotRefused && error.reason === "selection") return undefined;
+      throw error;
+    });
+    if (selected) await this.deps.schedule(now + recoveryPassMs);
     if (!permission) return;
     const at = fleetWakeUp(
       await this.state.inspect(),

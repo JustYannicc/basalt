@@ -1,3 +1,8 @@
+import {
+  quotaCollectInterval,
+  readingOverdueMs,
+  reportingCadence,
+} from "../../../apps/pool/reading-cadence.ts";
 import { migratePolicies, policyChanges, type PolicyMemory } from "./policy-memory.ts";
 import type {
   CapacityAggregate,
@@ -20,8 +25,12 @@ const hourMs = 3_600_000;
 const dayMs = 24 * hourMs;
 const weekHours = 7 * 24;
 const maxDemandSampleGap = 15 * 60_000;
-// Fixed-window deltas span the 30-minute collector cadence plus one sampler tick.
-const maxFixedSourceGap = 35 * 60_000;
+// Fixed-window deltas span the collector's re-read age plus one sampler tick: an idle account's
+// source changes only that often.
+const maxSourceGap = quotaCollectInterval + reportingCadence;
+// The rolling 5-hour chain pairs readings across any gap short of the collector being late, so a
+// sampler pass a cooldown skipped doesn't break it; a broken chain waits for a full window.
+const maxRollingGap = readingOverdueMs;
 const fixedDemandWindow = (reading: CapacityReading) =>
   reading.windowSeconds === 604_800 || reading.mode?.toLowerCase() === "fixed";
 const retainedHours = 400 * 24;
@@ -975,7 +984,7 @@ export class CapacityHistory {
             prior.resetAt === reading.resetAt &&
             prior.at === old.observedAt &&
             elapsed > 0 &&
-            elapsed <= 15 * 60_000
+            elapsed <= maxRollingGap
           ) {
             const expired = events.filter(
               (event) =>
@@ -1011,7 +1020,7 @@ export class CapacityHistory {
               prior?.complete &&
               old &&
               elapsed > 0 &&
-              elapsed <= 15 * 60_000 &&
+              elapsed <= maxRollingGap &&
               prior.revision === reading.revision &&
               prior.full === reading.full &&
               prior.resetAt === reading.resetAt &&
@@ -1079,7 +1088,7 @@ export class CapacityHistory {
                 kind: "observed",
               });
             const elapsed = reading.observedAt - old.resetAt;
-            if (elapsed > 0 && reading.observedAt - old.observedAt <= maxFixedSourceGap) {
+            if (elapsed > 0 && reading.observedAt - old.observedAt <= maxSourceGap) {
               const items = intervals.get(group) ?? [];
               items.push({
                 reading,
@@ -1098,7 +1107,7 @@ export class CapacityHistory {
         const elapsed = reading.observedAt - old.observedAt;
         if (
           elapsed < 1_000 ||
-          elapsed > (fixedDemandWindow(reading) ? maxFixedSourceGap : maxDemandSampleGap)
+          elapsed > (fixedDemandWindow(reading) ? maxSourceGap : maxDemandSampleGap)
         )
           continue;
         if (reading.remaining > old.remaining) {
@@ -1412,7 +1421,7 @@ export class CapacityHistory {
             .filter((reading) => fixedDemandWindow(reading) && sourceEligible(reading))
             .filter(
               (reading) =>
-                snapshot.at - reading.observedAt <= maxFixedSourceGap &&
+                snapshot.at - reading.observedAt <= maxSourceGap &&
                 !currentSources.has(accountWindowKey(reading)) &&
                 currentStates.get(accountWindowKey(reading))?.sourceContinuous === true,
             ),

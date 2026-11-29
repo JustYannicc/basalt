@@ -552,6 +552,15 @@
             "mode": "manual",
             "requires": "Carry 0828 lets a node whose Home subscription ended on its own, such as a heartbeat that came late, fence new dispatches and wait for the ones already sent to settle before it closes its connections, including when it switches to another Home of its cluster: the switch only retargets the next lifetime, and the lifetime is taken over with the executions already running. A dispatch still pending at carry 0827's settle bound is closed as before. It builds on carry 0827's settle bound and carry 0516's dispatch timing. Retire with carry 0827, or when the pinned node settles issued dispatches before it closes or switches a lapsed subscription and passes the subscription-lapse, heartbeat-switch and timing-branch regressions."
           }
+        },
+        {
+          "identity": "cliproxy-node-plugin-response-hooks-fast",
+          "file": "0831-node-plugin-response-hooks-fast.patch",
+          "sha256": "2dd76955babd79c9a68aa5a637523331058056edaec05cda6364bcb40b25c1a0",
+          "retirement": {
+            "mode": "manual",
+            "requires": "Carry 0831 lets every stream chunk skip the plugin host's walk of its active plugins, taken under the host lock and allocated per call, when no plugin in the snapshot in force implements a response hook: the chunk still gets its copy, as before. The check reads the live snapshot on every call, so a plugin that brings a response hook later, loaded or reloaded at runtime, runs from the next chunk, and one that leaves stops. Retire when the pinned node skips the walk the same way and passes the one-copy-per-chunk and plugin-loaded-later regressions."
+          }
         }
       ]
     }

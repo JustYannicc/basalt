@@ -1,7 +1,12 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Schema } from "effect";
-import { runtimeRecoveryPath, runtimeRecoveryPrefix } from "../../src/pool/runtime-recovery.ts";
+import {
+  legacyRestartReplyMs,
+  recoveryApprovalLifeMs,
+  runtimeRecoveryPath,
+  runtimeRecoveryPrefix,
+} from "../../src/pool/runtime-recovery.ts";
 import { signEnvelope } from "../../src/pool/token.ts";
 import { providerPins, observedPlan, pinDrift } from "./inventory.ts";
 import { recoveryPlanDigest, RecoveryWorkflowRefusal, type RecoveryPlan } from "./plan.ts";
@@ -160,7 +165,7 @@ export async function runReviewedRecovery(
     imageHash: plan.imageHash,
     bootId: plan.bootId,
     at,
-    expiresAt: at + 60_000,
+    expiresAt: at + recoveryApprovalLifeMs,
     ...deps.automatic,
   });
   let receipt: Receipt;
@@ -171,7 +176,7 @@ export async function runReviewedRecovery(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ envelope }),
-        signal: AbortSignal.timeout(195_000),
+        signal: AbortSignal.timeout(legacyRestartReplyMs),
       }),
     );
     if (!response.ok) {
