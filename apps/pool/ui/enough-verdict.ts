@@ -98,8 +98,8 @@ const patternWeeks = 2;
  * sentence (src/pool/capacity/overview.ts `reasonText`); older replies send the bare code.
  */
 const waits: Record<string, string> = {
-  "A current account balance is missing or older than 15 minutes.":
-    "a current reading from every account",
+  "An account balance is missing, or its limit reset since it was read.":
+    "a reading from every account",
   "Some hours have too little comparable coverage to train the forecast.":
     "a full week of readings without gaps",
   "Some account readings are missing from the demand history.": "readings that cover every account",
@@ -109,7 +109,7 @@ const waits: Record<string, string> = {
   "There are not enough held-out weeks to check the forecast yet.":
     "more weeks of readings to check the forecast against",
   "An active account has no observed quota-window inventory.": "a limit reading from every account",
-  "missing-account-reading": "a current reading from every account",
+  "missing-account-reading": "a reading from every account",
   "history-gap": "a full week of readings without gaps",
   "partial-account-coverage": "readings that cover every account",
   "incomplete-current-week": "this week to finish",
@@ -162,6 +162,8 @@ export function labVerdict(input: {
   summary: PoolUsageSummaryResult | undefined;
   /** The usage read failed, so no capacity read will follow it. */
   failed: boolean;
+  /** The page's clock: a run-out already past is the last reading's expectation, not a fact. */
+  now: number;
 }): LabVerdict | null {
   const { lab, weekly, capacity, summary } = input;
   const history = refusalText(limitRefusals(summary, lab), input.name);
@@ -195,17 +197,21 @@ export function labVerdict(input: {
   const runOut = [...week, ...short]
     .filter((entry) => entry.status === "estimated" && entry.runsOutAt !== null)
     .sort((a, b) => a.runsOutAt! - b.runsOutAt!)[0];
-  if (runOut)
+  if (runOut) {
+    const when = whenText(runOut.runsOutAt!);
+    const passed = runOut.runsOutAt! <= input.now;
+    const five = runOut.windowSeconds === fiveHourSeconds;
     return {
       chip: "Tight",
       tone: "warn",
       title: left,
       text: withHistory(
-        runOut.windowSeconds === fiveHourSeconds
-          ? `The 5-hour limit is projected to run out ~${whenText(runOut.runsOutAt!)}.`
-          : `Projected to run out ~${whenText(runOut.runsOutAt!)}.`,
+        passed
+          ? `${five ? "The 5-hour limit was expected" : "Expected"} to run out ~${when} by the last reading; not confirmed.`
+          : `${five ? "The 5-hour limit is projected" : "Projected"} to run out ~${when}.`,
       ),
     };
+  }
   if (week.length > 0 && week.every((entry) => entry.status === "estimated")) {
     const days = horizonDays(week[0]!, capacity.value.to);
     return {

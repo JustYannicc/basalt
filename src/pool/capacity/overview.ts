@@ -15,26 +15,15 @@ import type { CapacityReading } from "./normalize.ts";
 
 const hourMs = 3_600_000;
 const weekMs = 7 * 24 * hourMs;
-const maxAccountReadingAge = 15 * 60_000;
+/**
+ * A balance counts at its last-read value until its own window resets; after that it is unread
+ * until read again. Its age never drops it. Without a reset time it is held at most the window's
+ * own length from when it was read.
+ */
+const holds = (reading: CapacityReading, now: number) =>
+  now < (reading.resetAt ?? reading.observedAt + reading.windowSeconds * 1_000);
 const groupId = (provider: string, windowSeconds: number, mode: string | null, unitId: string) =>
   JSON.stringify([provider, windowSeconds, mode, unitId]);
-const weekStart = (at: number) => {
-  const date = new Date(at);
-  return (
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) -
-    ((date.getUTCDay() + 6) % 7) * 86_400_000
-  );
-};
-const completedWeeksAt = (since: number | null, at: number) =>
-  since === null
-    ? 0
-    : Math.max(
-        0,
-        Math.floor(
-          (weekStart(at) - weekStart(since) - (since > weekStart(since) ? 7 * 86_400_000 : 0)) /
-            weekMs,
-        ),
-      );
 const reasonText: Record<string, string> = {
   "insufficient-history": "Forecasts start after two completed weeks of comparable readings.",
   "history-gap": "Some hours have too little comparable coverage to train the forecast.",
@@ -42,7 +31,7 @@ const reasonText: Record<string, string> = {
   "partial-exposure-estimate":
     "Small missing sample intervals are estimated from the observed exposure in the same hour.",
   "incomplete-current-week": "The current week is still in progress.",
-  "missing-account-reading": "A current account balance is missing or older than 15 minutes.",
+  "missing-account-reading": "An account balance is missing, or its limit reset since it was read.",
   "unknown-account-weight": "An account has no verified weight in this unit.",
   "missing-reset-time": "A usable account has no observed reset time.",
   "unhealthy-account": "An account cannot currently serve requests.",
@@ -142,7 +131,10 @@ function accountInputs(
   );
   const weekly = new Map(
     data.latestReadings
-      .filter((reading) => reading.provider === provider && reading.windowSeconds === 604_800)
+      .filter(
+        (reading) =>
+          reading.provider === provider && reading.windowSeconds === 604_800 && holds(reading, now),
+      )
       .map((reading) => [reading.account, reading]),
   );
   const totals = new Map<string, number>();
@@ -155,12 +147,12 @@ function accountInputs(
   const totalDemand = [...totals.values()].reduce((sum, value) => sum + value, 0);
   const inputs: ForecastAccount[] = readings.map((reading) => {
     const state = stateById.get(reading.account);
-    const recent = now - reading.observedAt <= maxAccountReadingAge && now >= reading.observedAt;
     const weeklyReading = weekly.get(reading.account);
+    // The chain's use is known up to the reading's own instant, where the projection starts, only
+    // once the chain has reached this exact reading; after a sampler gap it hasn't.
     const chain = data.rollingComplete[cohort]?.[reading.account];
     const rollingHistoryComplete =
-      windowSeconds !== 18_000 ||
-      (chain?.complete === true && now - chain.at <= maxAccountReadingAge);
+      windowSeconds !== 18_000 || (chain?.complete === true && chain.at === reading.observedAt);
     const rollingUse = rollingHistoryComplete
       ? (data.rollingUse[cohort]?.[reading.account] ?? []).filter(
           (use) => use.at > reading.observedAt - 18_000_000 && use.at <= reading.observedAt,
@@ -174,10 +166,12 @@ function accountInputs(
       label: reading.plan ?? "Unknown plan",
       capacity: reading.full,
       knownWeight: reading.knownWeight,
-      remaining: recent ? reading.remaining : null,
+      remaining: holds(reading, now) ? reading.remaining : null,
+      observedAt: reading.observedAt,
       resetAt: reading.resetAt,
       windowSeconds,
-      usable: recent && state?.usable === true,
+      // Whether it can serve comes from its own state; how old its reading is says nothing.
+      usable: state?.usable === true,
       share: totalDemand > 0 ? (totals.get(reading.account) ?? 0) / totalDemand : 0,
       shareKnown: totalDemand > 0,
       ...(rollingMode
@@ -187,7 +181,9 @@ function accountInputs(
         ? {
             weeklyUsable:
               weeklyTimeline ??
-              (weeklyReading ? [{ at: now, usable: weeklyReading.remaining > 0 }] : []),
+              (weeklyReading
+                ? [{ at: weeklyReading.observedAt, usable: weeklyReading.remaining > 0 }]
+                : []),
             weeklyUsabilityComplete: weeklyTimeline !== undefined && weeklyReading !== undefined,
           }
         : {}),
@@ -405,11 +401,15 @@ function forecastGroup(
 ) {
   const { from, demand } = normalizedDemand(data, provider, windowSeconds, mode, unitId, now);
   const accounts = accountInputs(data, provider, windowSeconds, mode, unitId, now, weeklyTimelines);
-  const candidate = candidateFor(
-    data.latestReadings.filter((reading) =>
-      readMatches(reading, provider, windowSeconds, mode, unitId),
-    ),
+  const cohort = data.latestReadings.filter((reading) =>
+    readMatches(reading, provider, windowSeconds, mode, unitId),
   );
+  const candidate = candidateFor(cohort);
+  // The projection starts at the newest balance read. An older one counts at its last-read value,
+  // so one account that stopped being read can't drag the whole lab's run-out back.
+  const read = cohort
+    .filter((reading) => holds(reading, now) && reading.observedAt <= now)
+    .map((reading) => reading.observedAt);
   const core = forecastCapacity({
     provider,
     mode,
@@ -417,6 +417,7 @@ function forecastGroup(
     windowSeconds,
     historyFrom: from,
     now,
+    ...(read.length === 0 ? {} : { readAt: Math.max(...read) }),
     demand,
     accounts,
     candidateAccount: candidate,
@@ -433,7 +434,8 @@ function weeklyUsability(
   const result = new Map<string, { at: number; usable: boolean }[]>();
   const slots = accountSlots(data, provider);
   const readings = data.latestReadings.filter(
-    (reading) => reading.provider === provider && reading.windowSeconds === 604_800,
+    (reading) =>
+      reading.provider === provider && reading.windowSeconds === 604_800 && holds(reading, now),
   );
   for (const reading of readings) {
     const slot = slots.get(reading.account);
@@ -454,12 +456,11 @@ function weeklyUsability(
     const times = [
       ...new Set(timelines.flatMap((entries) => entries.map((entry) => entry.at))),
     ].sort((a, b) => a - b);
+    const own = readings.filter((entry) => entry.account === reading.account);
     const entries: { at: number; usable: boolean }[] = [
       {
-        at: now,
-        usable: readings
-          .filter((entry) => entry.account === reading.account)
-          .every((entry) => entry.remaining > 0),
+        at: Math.min(...own.map((entry) => entry.observedAt)),
+        usable: own.every((entry) => entry.remaining > 0),
       },
     ];
     for (const at of times) {
@@ -482,24 +483,19 @@ export async function capacityOverview(
   history: CapacityHistory,
   pool: string,
   from: number,
-  to: number,
+  asked: number,
 ): Promise<PoolCapacityHistory> {
-  const now = to;
-  const demandFrom = Math.floor((now - 12 * weekMs) / hourMs) * hourMs;
+  const demandFrom = Math.floor((asked - 12 * weekMs) / hourMs) * hourMs;
   // CapacityHistory enqueues both calls synchronously on one UsageQueue, so an observe cannot split this read.
-  const [points, loaded] = await Promise.all([
-    history.read(pool, { from, to }),
+  const [points, data] = await Promise.all([
+    history.read(pool, { from, to: asked }),
     history.demandData(pool, demandFrom),
   ]);
-  const data: CapacityDemandData =
-    loaded.readAt !== null && loaded.readAt > to
-      ? {
-          ...loaded,
-          latestReadings: [],
-          accountStates: [],
-          points: loaded.points.filter((point) => point.sourceAt.to <= to),
-        }
-      : loaded;
+  // The asking page's clock and a sample's stamp come from different machines, and the pool only
+  // accepts an end within its last 5 minutes. A sample stamped after that end is still the latest
+  // reading, so the answer is as of it instead of without any reading.
+  const to = data.readAt !== null && data.readAt > asked ? data.readAt : asked;
+  const now = to;
   const groups = new Map<
     string,
     {
@@ -593,12 +589,9 @@ export async function capacityOverview(
   return {
     from,
     to,
-    readAt: data.readAt !== null && data.readAt > to ? null : data.readAt,
+    readAt: data.readAt,
     trackingSince: data.trackingSince,
-    completedWeeks:
-      data.readAt !== null && data.readAt > to
-        ? completedWeeksAt(data.trackingSince, to)
-        : data.completedWeeks,
+    completedWeeks: data.completedWeeks,
     points,
     forecasts,
     refillEvents: [...observed, ...expected].sort(
