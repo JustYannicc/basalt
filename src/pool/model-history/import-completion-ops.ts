@@ -1,12 +1,22 @@
 import { Schema } from "effect";
+import { digest } from "../backend-users.ts";
+import { boundedLog } from "../bounded-log.ts";
+import { json, object, readBody } from "../json.ts";
 import { openEnvelope } from "../token.ts";
 import { withHistoryDatabase } from "./database.ts";
+import { homeHistorySource } from "./home.ts";
 import {
+  completionHash,
   importCompletionRequest,
   type CompletionScope,
   type CompletionTerms,
 } from "./import-completion-contract.ts";
-import { reconcileBudgetMs, runImportCompletion, savedCompletion } from "./import-completion.ts";
+import {
+  certificateKeys,
+  runImportCompletion,
+  sameCertificate,
+  savedCompletion,
+} from "./import-completion.ts";
 import { importCompletionOpsName } from "./import-completion-ops-paths.ts";
 import { inLimitedTransaction } from "./import-reconcile.ts";
 import { HistoryInputError } from "./record.ts";
@@ -27,63 +37,38 @@ const Signed = Schema.Struct({
   }),
 });
 
+type Reason = "method" | "request_invalid" | "unauthenticated" | "go_mismatch" | "live_source";
 class Refused extends Error {
   readonly status: number;
-  readonly error: string;
-  constructor(status: number, error: string) {
-    super(error);
+  readonly reason: Reason;
+  constructor(status: number, reason: Reason) {
+    super(reason);
     this.status = status;
-    this.error = error;
+    this.reason = reason;
   }
 }
 
-const answer = (body: unknown, status = 200) =>
-  Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
-
-const certificateKeys = [
-  "frozenFrom",
-  "frozenTo",
-  "upperSourceId",
-  "manifestDigest",
-  "accountMappingDigest",
-  "idsDigest",
-  "verifiedRows",
-] as const;
+/** Live capture's sources are never an import, so nothing may certify them complete. */
+const liveSources = Promise.all([digest(homeHistorySource), digest("pool-gateway-v1")]);
 
 /** The stored certificate, read in its own read-only snapshot, and whether it is exactly this one. */
 async function certificate(db: HistoryDatabase, scope: CompletionScope, terms: CompletionTerms) {
   const row = await inLimitedTransaction(db, "BEGIN TRANSACTION READ ONLY", () =>
     savedCompletion(db, scope),
   );
-  if (row === null) return { certificate: null, matches: false };
-  const stored = Object.fromEntries(certificateKeys.map((key) => [key, String(row[key])]));
   return {
-    certificate: stored,
-    matches: certificateKeys.every((key) => stored[key] === terms[key]),
+    certificate:
+      row === null ? null : Object.fromEntries(certificateKeys.map((key) => [key, row[key]])),
+    matches: sameCertificate(row, terms),
   };
 }
 
-async function boundedText(request: Request) {
-  const reader = request.body?.getReader();
-  if (!reader) throw new Refused(400, "request_invalid");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) break;
-      size += next.value.byteLength;
-      if (size > 32_768) {
-        await reader.cancel();
-        throw new Refused(413, "request_invalid");
-      }
-      chunks.push(next.value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
+/** Only a stale plan digest, with the certificate already standing: the repeat of an applied plan. */
+const onlyPlanDigest = (refusal: Record<string, unknown>) =>
+  Array.isArray(refusal.differences) &&
+  refusal.differences.length === 1 &&
+  object(refusal.differences[0]) &&
+  refusal.differences[0].field === "planDigest";
 
 /**
  * The production-ops lane's entry to import completion. Only the release signer's envelope has
@@ -101,17 +86,17 @@ export async function handleImportCompletionOps(
   const started = Date.now();
   try {
     if (request.method !== "POST") throw new Refused(405, "method");
+    const bytes = await readBody(request, 32_768);
+    if (bytes === undefined) throw new Refused(413, "request_invalid");
     let body: unknown;
     try {
-      body = JSON.parse(await boundedText(request));
-    } catch (error) {
-      if (error instanceof Refused) throw error;
+      body = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
       throw new Refused(400, "request_invalid");
     }
-    const envelope =
-      typeof body === "object" && body !== null && "envelope" in body ? body.envelope : undefined;
-    if (typeof envelope !== "string") throw new Refused(400, "request_invalid");
-    const decoded = await openEnvelope(secret, "sbops1", envelope).catch(() => undefined);
+    if (!object(body) || typeof body.envelope !== "string")
+      throw new Refused(400, "request_invalid");
+    const decoded = await openEnvelope(secret, "sbops1", body.envelope).catch(() => undefined);
     if (decoded === null || decoded === undefined) throw new Refused(401, "unauthenticated");
     const signed = Schema.decodeUnknownOption(Signed)(decoded);
     const now = Date.now();
@@ -127,27 +112,25 @@ export async function handleImportCompletionOps(
     const { action, planSha256, go } = signed.value.operation;
     const terms = importCompletionRequest(signed.value.operation.request);
     const scope = { pool: terms.poolScope, source: terms.sourceScope };
-    if (
-      action === "apply" &&
-      (planSha256 === undefined || !/^[a-f0-9]{64}$/.test(planSha256) || go !== `GO ${planSha256}`)
-    )
+    if ((await liveSources).includes(scope.source)) throw new Refused(400, "live_source");
+    if (action === "apply" && (!completionHash(planSha256) || go !== `GO ${planSha256}`))
       throw new Refused(400, "go_mismatch");
     return await withHistoryDatabase(connectionString, async (db) => {
-      if (action === "verify") return answer({ action, ...(await certificate(db, scope, terms)) });
-      const response = await runImportCompletion(
-        db,
-        { selection: terms, scope, apply: action === "apply", digest: planSha256 },
+      if (action === "verify") return json({ action, ...(await certificate(db, scope, terms)) });
+      const response = await runImportCompletion(db, {
+        selection: terms,
+        scope,
+        apply: action === "apply",
+        digest: planSha256,
         started,
-        options.budgetMs ?? reconcileBudgetMs,
-      );
+        budgetMs: options.budgetMs,
+      });
       const result = (await response.json()) as Record<string, unknown>;
       if (action === "dry-run")
         return response.status === 202
-          ? answer({ action, ...result }, 202)
-          : answer({
+          ? json({ action, ...result }, 202)
+          : json({
               action,
-              status: "planned",
-              progressWrites: true,
               planSha256: result.digest,
               reconciled: result.reconciled,
               contiguous: result.contiguous,
@@ -156,34 +139,25 @@ export async function handleImportCompletionOps(
               current: result.current,
               actual: result.actual,
             });
-      if (response.status === 200) {
-        const read = await certificate(db, scope, terms);
-        return answer({
-          action,
-          status: "complete",
-          planSha256,
-          writes: result.alreadyComplete === true ? 0 : 1,
-          repeated: result.alreadyComplete === true,
-          ...read,
-        });
-      }
-      // The first apply changed the plan it was approved with, so its repeat cannot match it;
-      // the certificate already standing for exactly this request is a repeat, and writes nothing.
+      if (response.status !== 200 && !(response.status === 409 && onlyPlanDigest(result)))
+        return json(result, response.status);
+      // An applied plan changes the plan it was approved with, so its repeat differs only there.
       const read = await certificate(db, scope, terms);
-      if (read.matches)
-        return answer({
-          action,
-          status: "complete",
-          planSha256,
-          writes: 0,
-          repeated: true,
-          ...read,
-        });
-      return answer(result, response.status);
+      if (response.status !== 200 && !read.matches) return json(result, response.status);
+      const wrote = response.status === 200 && result.alreadyComplete !== true;
+      return json({ action, planSha256, writes: wrote ? 1 : 0, repeated: !wrote, ...read });
     });
   } catch (error) {
-    if (error instanceof Refused) return answer({ error: error.error }, error.status);
-    if (error instanceof HistoryInputError) return answer({ error: "request_invalid" }, 400);
-    return answer({ error: "unavailable" }, 503);
+    const refusal =
+      error instanceof Refused
+        ? error
+        : error instanceof HistoryInputError
+          ? new Refused(400, "request_invalid")
+          : undefined;
+    // Fixed words only: never the request, the envelope or a driver's error.
+    boundedLog("POOL_IMPORT_COMPLETION_REFUSED", { reason: refusal?.reason ?? "unavailable" });
+    return refusal
+      ? json({ error: refusal.reason }, refusal.status)
+      : json({ error: "unavailable" }, 503);
   }
 }

@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { productionOperation } from "../production-ops/client.ts";
+import { importCompletionOperation } from "../production-ops/import-completion.ts";
 import { failureReceipt, OperationFailure } from "../production-ops/failure.ts";
 import { handleImportCompletionOps } from "../../src/pool/model-history/import-completion-ops.ts";
 import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
 import { importCompletionScope } from "../../src/pool/model-history/import-completion-contract.ts";
+import { digest } from "../../src/pool/backend-users.ts";
 import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 import { pool, seriesFixture } from "./series-fixture.ts";
 
@@ -53,10 +55,20 @@ async function requestFor(ids: string[]) {
 }
 
 /** The lane's own client, against the pool's real handler and route over the fixture database. */
-function lane(schema: string, options: { budgetMs?: number; signingKey?: string } = {}) {
+function lane(
+  schema: string,
+  options: {
+    budgetMs?: number;
+    signingKey?: string;
+    /** Through production-ops' own dispatch, with the lane's real pacing (only for no-call cases). */
+    viaClient?: boolean;
+    beforeCall?: () => Promise<unknown>;
+  } = {},
+) {
   let calls = 0;
   const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
     calls++;
+    await options.beforeCall?.();
     return handleImportCompletionOps(new Request(url, init), connection(schema), key, target, {
       budgetMs: options.budgetMs ?? Number.POSITIVE_INFINITY,
     });
@@ -66,22 +78,23 @@ function lane(schema: string, options: { budgetMs?: number; signingKey?: string 
     mode: "dry-run" | "apply",
     request: unknown,
     apply: { previous?: unknown; planSha256?: string; go?: string } = {},
-  ) =>
-    productionOperation(
-      {
-        target,
-        signingKey: options.signingKey ?? key,
-        action,
-        mode,
-        selection: importCompletionOpsName,
-        request: JSON.stringify(request),
-        recipient: "",
-        planSha256: apply.planSha256 ?? "",
-        go: apply.go ?? "",
-        ...(apply.previous === undefined ? {} : { previous: apply.previous }),
-      },
-      fetcher,
-    );
+  ) => {
+    const input = {
+      target,
+      signingKey: options.signingKey ?? key,
+      action,
+      mode,
+      selection: importCompletionOpsName,
+      request: JSON.stringify(request),
+      recipient: "",
+      planSha256: apply.planSha256 ?? "",
+      go: apply.go ?? "",
+      ...(apply.previous === undefined ? {} : { previous: apply.previous }),
+    };
+    return options.viaClient
+      ? productionOperation(input, fetcher)
+      : importCompletionOperation(input, fetcher, { pauseMs: 0, retryMs: 0 });
+  };
   return { run, calls: () => calls };
 }
 const goFor = (plan: Record<string, unknown>) => ({
@@ -162,6 +175,13 @@ test("the lane reconciles across calls, writes one certificate, reads it back, a
       { certificate: verified.certificate, matches: verified.matches },
       { certificate: terms, matches: true },
     );
+
+    // A row added later: the certificate still stands, but an apply is no repeat and deletes nothing.
+    await insert({ source: scope.source });
+    const grown = await refusal(ops.run("migrate", "apply", request, goFor(plan)));
+    assert.equal(grown.completion?.differences?.[0]?.field, "reconciledRanges");
+    const kept = await db.query("SELECT count(*)::int AS n FROM basalt_model_import_reconcile");
+    assert.equal(kept.rows[0]!.n, reconcileRanges);
   });
 });
 
@@ -217,6 +237,8 @@ test("an apply whose plan went stale is refused and writes nothing; a mismatched
       },
     ]);
     assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
+    const kept = await db.query("SELECT count(*)::int AS n FROM basalt_model_import_reconcile");
+    assert.equal(kept.rows[0]!.n, reconcileRanges);
   });
 });
 
@@ -226,7 +248,7 @@ test("a request with any other key, or naming the pool itself, is refused before
     const ids = (await insert({ source: scope.source })).map((entry) => entry.id);
     const request = await requestFor(ids);
     const { poolScope: _scope, ...unscoped } = request;
-    const ops = lane(schema);
+    const ops = lane(schema, { viaClient: true });
     for (const wrong of [
       { ...request, note: "x" },
       { ...unscoped, pool },
@@ -246,5 +268,25 @@ test("a request with any other key, or naming the pool itself, is refused before
     const forged = lane(schema, { signingKey: "c".repeat(64) });
     const receipt = await refusal(forged.run("migrate", "dry-run", request));
     assert.equal(receipt.completion?.reason, "unauthenticated");
+
+    // Live capture's own sources are never certified.
+    for (const live of ["home-local-v1", "pool-gateway-v1"]) {
+      const liveRequest = { ...request, sourceScope: await digest(live) };
+      const refused = await refusal(lane(schema).run("migrate", "dry-run", liveRequest));
+      assert.equal(refused.completion?.reason, "live_source");
+    }
+  });
+});
+
+test("a source that keeps changing while it reconciles is refused after one restart", async () => {
+  await seriesFixture(async ({ db, schema, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source })).map((entry) => entry.id);
+    // One range per call, and a row written into the source before every call.
+    const ops = lane(schema, { budgetMs: 0, beforeCall: () => insert({ source: scope.source }) });
+    const receipt = await refusal(ops.run("migrate", "dry-run", await requestFor(ids)));
+    assert.equal(receipt.completion?.reason, "source_changed");
+    assert.ok(ops.calls() > 2 * reconcileRanges && ops.calls() < 3 * reconcileRanges + 3);
+    assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
   });
 });

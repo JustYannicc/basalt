@@ -9,6 +9,7 @@ import {
   completionDifferences,
   type CompletionDifference,
 } from "../../src/pool/model-history/import-completion-contract.ts";
+import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 
 const categories = [
   "config",
@@ -171,8 +172,10 @@ const completionReasons = [
   "previous_mismatch",
   "unauthenticated",
   "go_mismatch",
+  "live_source",
   "differences",
   "reconciling",
+  "source_changed",
   "readback",
   "unreachable",
   "unavailable",
@@ -200,7 +203,7 @@ const completionDiagnostic = (value: unknown): CompletionDiagnostic | undefined 
     typeof row.ranges === "number" &&
     Number.isSafeInteger(row.ranges) &&
     row.ranges >= 0 &&
-    row.ranges <= 256
+    row.ranges <= reconcileRanges
       ? row.ranges
       : undefined;
   return {

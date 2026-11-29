@@ -72,7 +72,7 @@ export interface ImportCompletionRequest extends CompletionTerms {
   poolScope: string;
   sourceScope: string;
 }
-export const importCompletionRequestKeys = [
+const importCompletionRequestKeys = [
   "poolScope",
   "sourceScope",
   "frozenFrom",

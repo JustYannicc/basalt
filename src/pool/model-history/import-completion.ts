@@ -19,7 +19,23 @@ import {
   resetReconcile,
 } from "./import-reconcile.ts";
 
-export const reconcileBudgetMs = 8_000;
+const reconcileBudgetMs = 8_000;
+
+/** The certificate's own values; a stored row is this certificate when all of them are equal. */
+export const certificateKeys = [
+  "frozenFrom",
+  "frozenTo",
+  "upperSourceId",
+  "manifestDigest",
+  "accountMappingDigest",
+  "idsDigest",
+  "verifiedRows",
+] as const;
+export const sameCertificate = (
+  row: Record<string, unknown> | null,
+  terms: CompletionTerms,
+): row is Record<string, unknown> =>
+  row !== null && certificateKeys.every((key) => row[key] === terms[key]);
 
 export async function savedCompletion(db: HistoryDatabase, scope: CompletionScope) {
   return (
@@ -54,17 +70,7 @@ async function planScopedCompletion(
     actual.idsDigest === selection.idsDigest &&
     actual.frozenFrom === selection.frozenFrom &&
     actual.frozenTo === selection.frozenTo;
-  const same =
-    current !== null &&
-    [
-      "frozenFrom",
-      "frozenTo",
-      "upperSourceId",
-      "manifestDigest",
-      "accountMappingDigest",
-      "idsDigest",
-      "verifiedRows",
-    ].every((key) => current[key] === selection[key as keyof CompletionTerms]);
+  const same = sameCertificate(current, selection);
   const contiguous =
     current === null
       ? selection.afterSourceId === "0"
@@ -235,18 +241,19 @@ export async function handleImportCompletion(
   options: { budgetMs?: number } = {},
 ): Promise<Response> {
   const started = Date.now();
-  const budgetMs = options.budgetMs ?? reconcileBudgetMs;
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const raw = historyObject(await request.json()),
     selection = importCompletionSelection(raw.selection);
   const apply = raw.go === true;
   if (apply && !completionHash(raw.digest)) throw new HistoryInputError();
-  return runImportCompletion(
-    db,
-    { selection, scope: await importCompletionScope(selection), apply, digest: raw.digest },
+  return runImportCompletion(db, {
+    selection,
+    scope: await importCompletionScope(selection),
+    apply,
+    digest: raw.digest,
     started,
-    budgetMs,
-  );
+    budgetMs: options.budgetMs,
+  });
 }
 
 /**
@@ -255,11 +262,18 @@ export async function handleImportCompletion(
  */
 export async function runImportCompletion(
   db: HistoryDatabase,
-  call: { selection: CompletionTerms; scope: CompletionScope; apply: boolean; digest?: unknown },
-  started: number,
-  budgetMs: number,
+  call: {
+    selection: CompletionTerms;
+    scope: CompletionScope;
+    apply: boolean;
+    digest?: unknown;
+    started?: number;
+    budgetMs?: number;
+  },
 ): Promise<Response> {
   const { selection, scope, apply } = call;
+  const started = call.started ?? Date.now();
+  const budgetMs = call.budgetMs ?? reconcileBudgetMs;
   const reconciling = (ranges: number) =>
     Response.json(
       { status: "reconciling", progressWrites: true, ranges, totalRanges: reconcileRanges },
@@ -273,7 +287,8 @@ export async function runImportCompletion(
     }
     const outcome = await settle(db, call.digest, selection, scope, apply);
     if (!(outcome instanceof ReconcileIncomplete)) return outcome;
-    if (outcome.ranges === 0) await resetReconcile(db, scope);
+    // Only a dry run starts reconciliation over; an apply writes nothing but the certificate.
+    if (outcome.ranges === 0 && !apply) await resetReconcile(db, scope);
     // A small source that grew since its last plan reconciles again within the same call; a large
     // one answers 202 rather than spend a second fence inside the session deadline.
     if (!apply && attempt === 0 && Date.now() - started < budgetMs / 4) continue;

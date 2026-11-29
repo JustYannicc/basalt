@@ -6,6 +6,7 @@ import { productionOperation } from "./client.ts";
 import { failure, failureReceipt, OperationFailure, type FailureReceipt } from "./failure.ts";
 import { completionDifferenceText } from "../../src/pool/model-history/import-completion-contract.ts";
 import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
+import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 
 const output = resolve(process.env.OPS_OUTPUT_DIRECTORY ?? ".generated/production-ops");
 let phase: FailureReceipt["phase"] = "config";
@@ -134,7 +135,9 @@ try {
       }\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`,
     );
   process.stdout.write(
-    "Production operation completed; encrypted artifact and safe summary saved.\n",
+    result.selection === importCompletionOpsName
+      ? "Production operation completed; summary saved.\n"
+      : "Production operation completed; encrypted artifact and safe summary saved.\n",
   );
 } catch (error) {
   const receipt =
@@ -172,8 +175,10 @@ try {
       differences ? ` ${completionDifferenceText(differences)}.` : ""
     }${
       reason === "reconciling"
-        ? ` ${ranges ?? 0} of 256 ranges stored; progress is kept, dispatch the same dry run again to continue.`
-        : ""
+        ? ` ${ranges ?? 0} of ${reconcileRanges} ranges stored; progress is kept, dispatch the same dry run again to continue.`
+        : reason === "source_changed"
+          ? " The source changed twice while it reconciled; dry-run again once nothing writes into it."
+          : ""
     }`;
     process.stderr.write(`::error::${detail}\n`);
     if (process.env.GITHUB_STEP_SUMMARY)
