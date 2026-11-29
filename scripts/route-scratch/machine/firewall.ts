@@ -37,9 +37,15 @@ export function parseFirewall(stdout: string): FirewallView | undefined {
     .map((line) => line.trim())
     .filter((line) => line && line !== "}" && !/^(?:table|chain) .*\{$/u.test(line));
   const tunnel = /^\d{1,5}$/u.exec(parts[2]!.trim())?.[0];
-  const published = [...parts[3]!.matchAll(/:(\d{1,5})->\d{1,5}\/(tcp|udp)/gu)].map(
-    ([, port, protocol]) => `${port}/${protocol}`,
-  );
+  // Every mapping Docker prints with "->" is a published port. One this can't read as a single
+  // port (a range such as `5000-5001->5000-5001/tcp`) makes the whole view unreadable, so the
+  // run refuses the machine rather than miss an opening.
+  const published: string[] = [];
+  for (const mapping of parts[3]!.split(/[,\s]+/u).filter((entry) => entry.includes("->"))) {
+    const single = /:(\d{1,5})->\d{1,5}\/(tcp|udp)$/u.exec(mapping);
+    if (!single) return undefined;
+    published.push(`${single[1]}/${single[2]}`);
+  }
   return {
     chain,
     boatTunnelPort: tunnel === undefined ? undefined : Number(tunnel),

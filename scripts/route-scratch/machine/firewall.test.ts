@@ -86,3 +86,15 @@ test("output the run can't read is no view at all", () => {
   assert.equal(parseFirewall("Error: No such file or directory"), undefined);
   assert.equal(parseFirewall(""), undefined);
 });
+
+test("a published port range, or any mapping it can't read as one port, makes the view unreadable", () => {
+  for (const published of [
+    "0.0.0.0:5000-5001->5000-5001/tcp",
+    "0.0.0.0:41641->41641/udp, [::]:5000-5001->5000-5001/udp",
+    "0.0.0.0:41641->41641/sctp",
+  ])
+    assert.equal(parseFirewall(machineOutput({ published })), undefined, published);
+  // A port a container only exposes, with nothing published, is no opening.
+  const exposed = parseFirewall(machineOutput({ published: "8080/tcp" }));
+  assert.deepEqual(exposed?.published, []);
+});
