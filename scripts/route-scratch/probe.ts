@@ -6,6 +6,7 @@
  * deletes whatever is left. It prints the step names and codes only.
  */
 import { BoatError, boatClient, networkPolicyRefusals, type BoatClient } from "./boat.ts";
+import { recordMachine } from "./machine-ids.ts";
 import { machineName } from "./settings.ts";
 
 /**
@@ -95,6 +96,8 @@ if (import.meta.main) {
         token: () => key,
         now: Date.now,
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        // A probe machine whose delete failed is found by id by the final sweep.
+        onCreated: (id) => recordMachine(process.env.RUNNER_TEMP, id),
       }),
       name,
       (line) => console.log(line),

@@ -31,6 +31,10 @@ export interface SimulatedOptions {
   readonly scannerIn?: string;
   /** Thawing the exit fails, and the exit stays frozen. */
   readonly thawFails?: boolean;
+  /** Starting the exit again after the stopped case fails, and it stays stopped. */
+  readonly restartFails?: boolean;
+  /** Approving the exit's routes again after the revoked case fails. */
+  readonly approveFails?: boolean;
 }
 
 export function simulatedStage(options: SimulatedOptions = {}) {
@@ -153,6 +157,7 @@ export function simulatedStage(options: SimulatedOptions = {}) {
       exit.deleted = true;
     },
     async setExitRoutes(_name, approvedRoutes) {
+      if (approvedRoutes && options.approveFails) throw new Error("machine_exit_failed");
       exit.revoked = !approvedRoutes;
     },
     echo: {
@@ -199,17 +204,21 @@ export function simulatedStage(options: SimulatedOptions = {}) {
       async reference() {
         arrive("exit-address");
       },
+      // As the real exit's `kill -STOP` and `-CONT` do, a stopped exit can be neither frozen nor
+      // thawed: its pid file is gone.
       async freeze() {
+        if (exit.stopped) throw new Error("machine_exit_failed");
         exit.frozen = true;
       },
       async thaw() {
-        if (options.thawFails) throw new Error("machine_exit_failed");
+        if (options.thawFails || exit.stopped) throw new Error("machine_exit_failed");
         exit.frozen = false;
       },
       async stop() {
         exit.stopped = true;
       },
       async restart() {
+        if (options.restartFails) throw new Error("machine_exit_failed");
         exit.stopped = false;
       },
       async relayOnly(on) {

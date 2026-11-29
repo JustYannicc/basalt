@@ -13,6 +13,7 @@ import {
   setUpThenCheck,
   type SetUpMachine,
 } from "./exit-run.ts";
+import { operationStack } from "./run.ts";
 import { StackCut } from "./stack-child.ts";
 import { MachineError } from "./machine/command.ts";
 import type { FirewallView } from "./machine/firewall.ts";
@@ -348,4 +349,24 @@ test("the destroy step's Boat client can't send a command, and reads the machine
   await exit.reachedByDestroy((line) => lines.push(line));
   assert.deepEqual(lines, []);
   assert.ok(sent.length > 0 && sent.every((line) => line === "GET /api/v1/sandboxes"), sent.join());
+});
+
+test("only stage 2's deploy goes through the cut; stage 1's stack is passed through unchanged", async () => {
+  const seen: Array<number | undefined> = [];
+  const stack = async (
+    _action: "deploy" | "destroy",
+    _stage: string,
+    _key: string,
+    endAt?: number,
+  ) => {
+    seen.push(endAt);
+  };
+  await operationStack(stack, false)("deploy", "test-route-scratch-1", "key");
+  await operationStack(stack, true)("deploy", "test-route-scratch-2", "key");
+  assert.equal(seen[0], undefined, "stage 1's deploy keeps its own bound");
+  assert.ok(
+    typeof seen[1] === "number" && seen[1] > Date.now() + 29 * 60_000,
+    "stage 2's deploy is cut",
+  );
+  assert.equal(operationStack(stack, false), stack);
 });

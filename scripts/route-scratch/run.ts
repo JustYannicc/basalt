@@ -7,9 +7,9 @@
 import { fileURLToPath } from "node:url";
 import { defaultIdleMs, runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
-import { exitRun, exitStage } from "./exit-run.ts";
+import { cutDeploy, exitRun, exitStage } from "./exit-run.ts";
 import { operate, publicFailure } from "./operate.ts";
-import { exitRunLimits, guard, type Stage } from "./settings.ts";
+import { guard, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
 
 const cloud = fileURLToPath(new URL("../../.upstream/apps/hosted/cloud", import.meta.url));
@@ -56,6 +56,14 @@ export function releaseStack(
   };
 }
 
+/**
+ * The stack one operation runs. Stage 2's deploy builds the pool image and is cut at its own limit
+ * (`cutDeploy`), so the run step's worst case is that limit plus the summed check deadlines.
+ * Stage 1's stack is passed through unchanged.
+ */
+export const operationStack = (stack: ReturnType<typeof releaseStack>, exitNode: boolean) =>
+  exitNode ? cutDeploy(stack) : stack;
+
 // Only the workflow's own run operates the stage; an import (a test's) starts nothing.
 if (import.meta.main) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -79,18 +87,7 @@ if (import.meta.main) {
           },
           stage,
         ),
-        // Stage 2's deploy builds the pool image; it is cut at its own limit, so the run step's
-        // worst case is that limit plus the summed check deadlines. Stage 1's deploy is unchanged.
-        stack: exit
-          ? (action, at, key, endAt) =>
-              stack(
-                action,
-                at,
-                key,
-                endAt ??
-                  (action === "deploy" ? Date.now() + exitRunLimits.deploy * 60_000 : undefined),
-              )
-          : stack,
+        stack: operationStack(stack, exit !== undefined),
         checks: (origin, key) =>
           exit?.prepared
             ? exitRun({

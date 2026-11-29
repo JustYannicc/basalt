@@ -22,6 +22,7 @@ import { exitSchedule, kindOf } from "./exit-checks.ts";
 import type { OperateDependencies } from "./operate.ts";
 import { StackCut } from "./stack-child.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
+import { recordedMachines } from "./machine-ids.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
 import { MachineError } from "./machine/command.ts";
 import { agentFact } from "./machine/agent.ts";
@@ -69,7 +70,7 @@ export interface ExitRunInput {
  * own public address.
  */
 export const setupChecks = {
-  capped: `setup: Boat stops the machine ${maxLifetimeSeconds / 60} minutes after its creation, whatever the run does`,
+  capped: `setup: Boat stops the machine by itself, no sooner than ${maxLifetimeSeconds / 60} minutes after its creation and no later than ${maxLifetimeSeconds / 60} minutes from now`,
   firewall:
     "setup: the machine's firewall lets in only the control server, STUN, the exit's WireGuard port, the echo and Boat's own agent and tunnel",
   control: "setup: the control server starts with the run's certificate",
@@ -267,10 +268,11 @@ export const settleMs = 150_000;
 export const teardownMs = 200_000;
 /**
  * The reads around the schedule that no check's deadline holds, each request capped at 30 s:
- * operate's two inventories (about 90 s each), the stage's origin, and Boat's find, policy and two
- * cap reads: 300 s.
+ * operate's inventory before the deploy (120 s: the registry's pull credential is minted first,
+ * then the catalog and two tag lists), the one after it (90 s), the stage's origin, and Boat's
+ * find, policy and last stop-time read: 330 s. The setup's own cap read is inside its row.
  */
-export const accountReadsMs = 300_000;
+export const accountReadsMs = 330_000;
 
 /**
  * The setup rows, then the route's, on one schedule. Only the verdict's rows are returned; steps 6
@@ -374,7 +376,7 @@ export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: E
       JSON.stringify({
         fact: "Boat's stop time for the machine, since setup",
         moved:
-          typeof firstStop !== "string" || typeof last !== "string"
+          Number.isNaN(timeOf(firstStop)) || Number.isNaN(timeOf(last))
             ? "unread"
             : timeOf(last) > timeOf(firstStop) + capSlackMs,
       }),
@@ -399,6 +401,12 @@ export function policyFact(network: unknown) {
 export function machineState(state: unknown) {
   if (typeof state !== "string") return undefined;
   return ["archiving", "archived", "error", "cancelled"].includes(state) ? "stopped" : "running";
+}
+
+/** Whether Boat still holds any of these machines, in any state; only "not found" reads as gone. */
+export async function anyHeld(boat: Pick<BoatClient, "read">, ids: readonly string[]) {
+  for (const id of ids) if ((await boat.read(id)) !== undefined) return true;
+  return false;
 }
 
 /** The read-back after the stack's destroy: Boat holds no machine of this run's name. */
@@ -456,11 +464,17 @@ export async function exitStage(
         );
       if (state) log(JSON.stringify({ machineWhenTheDestroyReachedIt: state }));
     },
+    // By name through the label list, and by each id this job recorded: a list that skipped a
+    // stopped machine can't read it as gone.
     outside: {
-      remains: async () => !(await machineGone(boat, name)),
+      remains: async () =>
+        !(await machineGone(boat, name)) ||
+        (await anyHeld(boat, await recordedMachines(env.RUNNER_TEMP))),
       remove: async () => {
         const found = await boat.findByName(name);
         if (found) await boat.remove(found.sandboxId);
+        for (const id of await recordedMachines(env.RUNNER_TEMP))
+          if (await boat.read(id)) await boat.remove(id);
       },
     },
   };

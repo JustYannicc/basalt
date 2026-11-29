@@ -3,6 +3,7 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import { Config, Effect, Redacted } from "effect";
 import { boatClient, BoatError, type BoatClient, type Machine } from "./boat.ts";
+import { recordMachine } from "./machine-ids.ts";
 
 export interface BoatMachineProps {
   /** `basalt-route-scratch-<run>-<attempt>`, unique per create. */
@@ -43,11 +44,12 @@ export const BoatMachineProvider = (client?: BoatClient) =>
     Effect.gen(function* () {
       // A missing key ends the deploy before any request; the error names the variable only. The
       // destroy step's stack only deletes: its client can't send what needs a running machine.
-      const { key, mode } = client
-        ? { key: undefined, mode: "" }
+      const { key, mode, runnerTemp } = client
+        ? { key: undefined, mode: "", runnerTemp: "" }
         : yield* Config.all({
             key: Config.Redacted("BOAT_API_TOKEN"),
             mode: Config.String("ROUTE_SCRATCH_MODE").pipe(Config.withDefault("")),
+            runnerTemp: Config.String("RUNNER_TEMP").pipe(Config.withDefault("")),
           }).pipe(Effect.orDie);
       const boat =
         client ??
@@ -57,6 +59,8 @@ export const BoatMachineProvider = (client?: BoatClient) =>
           now: Date.now,
           sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
           destroyOnly: mode === "destroy",
+          // The destroy and the sweep look each machine up by this id, not by a label list alone.
+          onCreated: (id) => recordMachine(runnerTemp, id),
         });
       return {
         list: () => Effect.succeed([]),

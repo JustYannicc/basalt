@@ -567,3 +567,33 @@ test("a destroy-only client finds, reads and deletes a machine Boat stopped at i
     assert.ok(onlyDestroySent(), `${name} sent only what a destroy may`);
   }
 });
+
+test("a new machine's id is handed over the moment Boat accepts it, and a failed hand-over deletes the machine", async () => {
+  const fake = fakeBoat();
+  const told: string[] = [];
+  const handing = (onCreated: (id: string) => Promise<void>) => {
+    let now = 0;
+    return boatClient({
+      fetch: fake.fetch,
+      token: () => token,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      onCreated,
+    });
+  };
+  const machine = await handing(async (id) => {
+    told.push(id);
+  }).create({ name: "basalt-route-scratch-run8-1", setupScript });
+  assert.deepEqual(told, [machine.sandboxId]);
+  await failure(
+    handing(async () => {
+      throw new Error("disk full");
+    }).create({ name: "basalt-route-scratch-run8-2", setupScript }),
+  );
+  assert.ok(
+    ![...fake.sandboxes.values()].some((sandbox) => sandbox.name === "basalt-route-scratch-run8-2"),
+    "the machine whose id could not be kept is deleted",
+  );
+});

@@ -130,6 +130,24 @@ test("a failed move prints its own line, and every row behind it reads not run, 
   );
 });
 
+test("whichever move fails, every verdict row behind it reads not run, never failed", async () => {
+  for (const [knob, failed] of [
+    ["restartFails", moves.restartStopped],
+    ["approveFails", moves.approveRoutes],
+  ] as const) {
+    const { results, steps } = await runStage({ [knob]: true });
+    assert.equal(steps[failed], "failed", knob);
+    const red = Object.entries(results).filter(([, result]) => result !== "passed");
+    assert.ok(red.length > 0, knob);
+    assert.deepEqual(
+      red.filter(([, result]) => result !== "not run"),
+      [],
+      `${knob}: a row behind the failed move read red on its own`,
+    );
+    assert.equal(results[passTable.fallback], "not run", knob);
+  }
+});
+
 test("a scanner calling a path the run never uses is a stray and fails nothing", async () => {
   const { results } = await runStage({ scannerIn: "routed-20" });
   assert.equal(results[passTable.routed], "passed");

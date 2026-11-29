@@ -550,7 +550,8 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
       // containers can share an egress address, so it can't decide the row.
       name: passTable.fallback,
       deadlineMs: 120_000,
-      needs: up,
+      // The exit has to be back from the stop cases before it can be frozen for the fallback.
+      needs: [...up, moves.approveRoutes],
       work: async (signal) => {
         const select = await client.acquire(signal, "select", { exitId, whenDown: "direct" });
         if (select.status !== 200) return false;
@@ -573,7 +574,7 @@ export function exitSchedule(deps: ExitCheckDependencies, needs: readonly string
         return fellBack && ok === 5 && verdict.requests.exit === 0 && verdict.requests.other >= 5;
       },
     },
-    move(moves.thawFallback, 45_000, () => machine.exit.thaw()),
+    move(moves.thawFallback, 45_000, () => machine.exit.thaw(), [moves.approveRoutes]),
     {
       name: moves.stopAgain,
       deadlineMs: 90_000,

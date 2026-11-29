@@ -66,7 +66,8 @@ export type BoatErrorCode =
   | "boat_exec_truncated"
   | "boat_network_policy_unexpected"
   | "boat_network_policy_refused"
-  | "boat_destroy_refused";
+  | "boat_destroy_refused"
+  | "boat_id_not_kept";
 
 /** Its message carries the code, the HTTP status and Boat's own error code, and nothing else. */
 export class BoatError extends Error {
@@ -93,6 +94,11 @@ export interface BoatDependencies {
    * anything else, so nothing in that step needs a machine that is running.
    */
   readonly destroyOnly?: boolean;
+  /**
+   * Told each new machine's id the moment Boat accepts its create, before it is ready, so a later
+   * step can look it up by id. If it throws, the create fails and the machine is deleted.
+   */
+  readonly onCreated?: (id: string) => Promise<void>;
 }
 
 /** What a destroy-only client may send: a machine stopped at its cap answers all of it. */
@@ -422,6 +428,10 @@ export function boatClient(deps: BoatDependencies) {
         if (typeof createdId !== "string" || !sandboxId.test(createdId))
           throw new BoatError("boat_response_invalid");
         id = createdId;
+        // Its error may name a path; only a code leaves the client.
+        await deps.onCreated?.(id).catch(() => {
+          throw new BoatError("boat_id_not_kept");
+        });
         const deadline = deps.now() + readyTimeoutMs;
         for (;;) {
           const sandbox = await get(id);
