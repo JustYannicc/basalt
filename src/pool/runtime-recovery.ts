@@ -11,6 +11,8 @@ import {
   type AutomaticApproval,
 } from "./recovery-approval.ts";
 export {
+  recoveryApprovalLifeMs,
+  recoveryApprovalSkewMs,
   runtimeRecoveryPath,
   runtimeRecoveryPrefix,
   RecoveryRefused,

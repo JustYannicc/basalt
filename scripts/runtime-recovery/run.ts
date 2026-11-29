@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Schema } from "effect";
 import {
   legacyRestartReplyMs,
+  recoveryApprovalLifeMs,
   runtimeRecoveryPath,
   runtimeRecoveryPrefix,
 } from "../../src/pool/runtime-recovery.ts";
@@ -164,7 +165,7 @@ export async function runReviewedRecovery(
     imageHash: plan.imageHash,
     bootId: plan.bootId,
     at,
-    expiresAt: at + 60_000,
+    expiresAt: at + recoveryApprovalLifeMs,
     ...deps.automatic,
   });
   let receipt: Receipt;

@@ -5,6 +5,8 @@ import { poolLifecycle } from "./lifecycle.ts";
 import { policyHealthLeaseMs } from "./runtime-health.ts";
 import {
   legacyRestartReplyMs,
+  recoveryApprovalLifeMs,
+  recoveryApprovalSkewMs,
   recoveryReplyMarginMs,
   RuntimeRecovery,
 } from "./runtime-recovery.ts";
@@ -46,13 +48,15 @@ const answer = (boot: string) =>
  * - its container ignores SIGTERM;
  * - each health read answers one clock step before its lease window closes;
  * - after the restart, Home refuses until a last readiness read that starts one step before the
- *   startup deadline, and with `neverReady` that read never answers at all.
+ *   startup deadline, and with `neverReady` that read never answers at all;
+ * - before it, the first boot's readiness reads refuse until `answersFrom`.
  */
 async function slowestRoot(neverReady: boolean) {
   const values = new Map<string, unknown>();
   let running = false;
   let boot = 0;
   let restarted = false;
+  let answersFrom = 0;
   let firstRead: number | undefined;
   let exit = () => {};
   let exited = Promise.resolve();
@@ -77,6 +81,7 @@ async function slowestRoot(neverReady: boolean) {
     getTcpPort: () => ({
       async fetch() {
         if (!restarted || boot === 1) {
+          if (Date.now() < answersFrom) return new Response(null, { status: 503 });
           await wait(policyHealthLeaseMs - stepMs);
           return answer(bootId());
         }
@@ -143,6 +148,9 @@ async function slowestRoot(neverReady: boolean) {
     slowFromNow: () => {
       restarted = true;
     },
+    firstBootAnswersFrom: (at: number) => {
+      answersFrom = at;
+    },
   };
 }
 
@@ -158,14 +166,43 @@ async function timed<T>(context: TestContext, work: () => Promise<T>) {
   return { value: await result, elapsedMs: Date.now() - began };
 }
 
+const cases = {
+  replies: { neverReady: false, unserved: false },
+  fails: { neverReady: true, unserved: false },
+  "replies after an unserved warm that runs to the approval's expiry": {
+    neverReady: false,
+    unserved: true,
+  },
+  "fails after an unserved warm that runs to the approval's expiry": {
+    neverReady: true,
+    unserved: true,
+  },
+};
+
 for (const action of ["restart-automatic", "restart-reviewed"] as const)
-  for (const neverReady of [false, true])
-    test(`a ${action} whose every wait runs to its limit ${neverReady ? "fails" : "replies"} inside the workflow's budget`, async (context) => {
+  for (const [name, { neverReady, unserved }] of Object.entries(cases))
+    test(`a ${action} whose every wait runs to its limit ${name} inside the workflow's budget`, async (context) => {
       context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
       const root = await slowestRoot(neverReady);
-      await timed(context, () => root.lifecycle.warm());
+      if (unserved) {
+        // A first start that never answered leaves the container running and the lifecycle
+        // unserved, so a warm runs a whole readiness loop.
+        root.firstBootAnswersFrom(Number.POSITIVE_INFINITY);
+        await timed(context, () => root.lifecycle.warm().catch(() => {}));
+      } else await timed(context, () => root.lifecycle.warm());
       root.slowFromNow();
-      const at = Date.now();
+      // The POST arrives now, signed as far ahead of this clock as the decoder admits, so the
+      // approval lives as long as it can.
+      const at = Date.now() + recoveryApprovalSkewMs;
+      const expiresAt = at + recoveryApprovalLifeMs;
+      if (unserved) {
+        // The warm in flight answers as late as still lets the approval admit the stop: after it
+        // the check and the boot read run, then the approval's last check a clock step before its
+        // expiry.
+        const afterWarmMs =
+          (action === "restart-automatic" ? probeBudgetMs : 0) + policyHealthLeaseMs;
+        root.firstBootAnswersFrom(expiresAt - afterWarmMs - policyHealthLeaseMs - stepMs);
+      }
       const { value, elapsedMs } = await timed(context, () => {
         // A model request's warm is in flight when the restart arrives; the restart waits it out.
         void root.lifecycle.warm().catch(() => {});
@@ -176,7 +213,7 @@ for (const action of ["restart-automatic", "restart-reviewed"] as const)
           ...identity,
           bootId: root.bootId(),
           at,
-          expiresAt: at + 60_000,
+          expiresAt,
           ...(action === "restart-automatic"
             ? { pool: "0123456789abcdef", selection: "d".repeat(64), samples: [] }
             : {}),
