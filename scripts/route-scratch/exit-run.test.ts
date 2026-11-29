@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Redacted } from "effect";
-import { setupChecks, setUpThenCheck, type SetUpMachine } from "./exit-run.ts";
+import { policyFact, setupChecks, setUpThenCheck, type SetUpMachine } from "./exit-run.ts";
 import { MachineError } from "./machine/command.ts";
 import type { FirewallView } from "./machine/firewall.ts";
 
@@ -147,4 +147,23 @@ test("a machine whose firewall lets in anything else is refused before the contr
       failAt,
     );
   }
+});
+
+test("the machine's network policy is reported in Boat's own values only", () => {
+  assert.deepEqual(
+    policyFact({ mode: "open", inbound: "open", source: "sandbox", status: "none" }),
+    {
+      fact: "the machine's network policy",
+      open: true,
+      source: "sandbox",
+      status: "none",
+    },
+  );
+  assert.deepEqual(policyFact({ mode: "allow", allow: ["192.0.2.10"], source: "x", status: 3 }), {
+    fact: "the machine's network policy",
+    open: false,
+    source: "unknown",
+    status: "unknown",
+  });
+  assert.equal(policyFact(undefined).open, false);
 });

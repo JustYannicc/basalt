@@ -90,7 +90,7 @@ export function admitsOnly(
       /^ct state (?:established,related|\{ established, related \}) accept$/u.test(rule) ||
       (/^icmpv6 type .* accept$/u.test(rule) && !rule.includes("echo-request")) ||
       rule === "udp sport 67 udp dport 68 accept" ||
-      rule === "udp sport 547 udp dport 546 accept" ||
+      rule === "ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept" ||
       / (?:drop|reject)$/u.test(rule)
     )
       continue;

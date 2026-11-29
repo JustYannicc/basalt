@@ -16,6 +16,7 @@ import { gatewayImageContext } from "./gateway-image.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
 import { MachineError } from "./machine/command.ts";
 import { admitsOnly } from "./machine/firewall.ts";
+import { openPolicy } from "./probe.ts";
 import { echoPort, machineName, type Mode, type Stage } from "./settings.ts";
 import { stageClient } from "./stage-client.ts";
 
@@ -60,7 +61,7 @@ export interface ExitRunInput {
  */
 export const setupChecks = {
   firewall:
-    "setup: the machine's firewall lets in only the control server, STUN, the exit's WireGuard port and the echo",
+    "setup: the machine's firewall lets in only the control server, STUN, the exit's WireGuard port, the echo and Boat's own agent and tunnel",
   control: "setup: the control server starts with the run's certificate",
   join: "setup: the exit node joins with its one-use key",
   published:
@@ -181,6 +182,9 @@ export async function exitRun({
   if (!found || !found.address) throw new Error("route_scratch_machine_missing");
   const machine = scratchMachine(boat, found.sandboxId, { echoPort });
   const address = Redacted.make(found.address);
+  // Only the probe's machine is held to the policy; this one's is reported, so a policy Boat has
+  // not applied yet shows as itself rather than as a failed setup or route.
+  log(JSON.stringify(policyFact(await boat.networkPolicy(found.sandboxId).catch(() => undefined))));
   return setUpThenCheck({
     machine,
     authority: stage.authority,
@@ -200,6 +204,19 @@ export async function exitRun({
         })
       ).results,
   });
+}
+
+/** The machine's network policy as a log fact: Boat's own enum values only, nothing else. */
+export function policyFact(network: unknown) {
+  const policy = network as { source?: unknown; status?: unknown } | null | undefined;
+  const known = (value: unknown, values: readonly string[]) =>
+    typeof value === "string" && values.includes(value) ? value : "unknown";
+  return {
+    fact: "the machine's network policy",
+    open: openPolicy(network),
+    source: known(policy?.source, ["sandbox", "environment", "default"]),
+    status: known(policy?.status, ["enforced", "pending", "none"]),
+  };
 }
 
 /** The read-back after the stack's destroy: Boat holds no machine of this run's name. */

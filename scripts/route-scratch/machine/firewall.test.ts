@@ -16,7 +16,7 @@ function machineOutput(options: { extraRule?: string; policy?: string; published
     "\t\tct state invalid drop",
     "\t\ticmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept",
     "\t\tudp sport 67 udp dport 68 accept",
-    "\t\tudp sport 547 udp dport 546 accept",
+    "\t\tip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept",
     "\t\ttcp dport 8911 accept",
     `\t\ttcp dport { 443, ${echoPort} } accept`,
     "\t\tudp dport { 3478, 41641 } accept",
@@ -97,4 +97,9 @@ test("a published port range, or any mapping it can't read as one port, makes th
   // A port a container only exposes, with nothing published, is no opening.
   const exposed = parseFirewall(machineOutput({ published: "8080/tcp" }));
   assert.deepEqual(exposed?.published, []);
+});
+
+test("a DHCPv6 answer is let in only from the link, never from any source", () => {
+  const open = view({ extraRule: "udp sport 547 udp dport 546 accept" });
+  assert.equal(admitsOnly(open, { echoPort, exitRunning: false }), false);
 });

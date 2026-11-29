@@ -231,7 +231,8 @@ table inet route_scratch {
     # IPv6 itself stops working without neighbour discovery, and address leases without DHCP.
     icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, packet-too-big, destination-unreachable, time-exceeded, parameter-problem } accept
     udp sport 67 udp dport 68 accept
-    udp sport 547 udp dport 546 accept
+    # DHCPv6 answers come only from the link, as ufw's own default allows them.
+    ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept
     tcp dport ${boatAgentPort} accept
     tcp dport { 443, ${echoPort} } accept
     udp dport { 3478, ${exitWireGuardPort} } accept
