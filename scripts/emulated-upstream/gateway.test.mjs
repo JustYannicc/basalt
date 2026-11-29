@@ -1,12 +1,13 @@
 // The stage Worker's key gate, its two account profiles and profile b's control, run against a
 // stand-in for aimock behind the container's port.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   chaosFrom,
   forward,
   gate,
-  leased,
+  leaseRefusal,
   leaseOpen,
   mockCalls,
   profileControlPath,
@@ -542,28 +543,33 @@ test("every page of the record names its recorder", async () => {
   assert.equal((await answer.json()).recorder, "terminal-v1");
 });
 
-test("after its lease the stage refuses every call before the key gate, and the mock is never reached", async () => {
+test("after its lease the stage refuses every call, and before it refuses nothing", async () => {
   const deleteBy = String(Date.UTC(2026, 10, 28, 23, 50, 47));
-  let reached = 0;
-  const next = async () => {
-    reached++;
-    return new Response("mock");
-  };
-  const at = (ms) => leased(deleteBy, ms, next);
-  // Before the lease: the call goes on to the key gate and the mock.
-  assert.equal((await at(Number(deleteBy) - 1)).status, 200);
-  assert.equal(reached, 1);
-  // At and after it: refused, keyed or not, and nothing behind it runs.
+  assert.equal(leaseRefusal(deleteBy, Number(deleteBy) - 1), undefined);
   for (const ms of [Number(deleteBy), Number(deleteBy) + 3_600_000]) {
-    const refused = await at(ms);
-    assert.equal(refused.status, 410);
-    assert.deepEqual(await refused.json(), { error: { type: "lease_ended" } });
+    const refused = leaseRefusal(deleteBy, ms);
+    assert.equal(refused?.status, 410);
+    assert.deepEqual(await refused?.json(), { error: { type: "lease_ended" } });
   }
-  assert.equal(reached, 1, "no call after the lease reached the gate or the mock");
   // A missing or malformed lease is no lease: refused, never open-ended.
   for (const value of [undefined, "", "soon", "1.5", "-1"])
-    assert.equal((await leased(value, 0, next)).status, 410, String(value));
-  assert.equal(reached, 1);
+    assert.equal(leaseRefusal(value, 0)?.status, 410, String(value));
   assert.equal(leaseOpen(deleteBy, Number(deleteBy) - 1), true);
   assert.equal(leaseOpen(deleteBy, Number(deleteBy)), false);
+});
+
+test("the Worker's fetch asks the lease first, before the key gate or the mock", () => {
+  // The Worker imports the runtime, so node can't run it; its source must call the refusal first.
+  const source = readFileSync(new URL("./worker.ts", import.meta.url), "utf8");
+  const handler =
+    /export default \{\s*fetch: \(request: Request, env: Environment\) =>\s*([\s\S]*?)\n\} satisfies ExportedHandler<Environment>;/u.exec(
+      source,
+    )?.[1];
+  assert.ok(handler, "the Worker's default fetch is where this test expects it");
+  assert.match(
+    handler.replace(/\s+/gu, " ").trim(),
+    /^leaseRefusal\(env\.DELETE_BY, Date\.now\(\)\) \?\? gate\(request, env\.MOCK_KEY, /u,
+    "fetch must answer the lease's refusal before anything else runs",
+  );
+  assert.equal(source.match(/mock\(env\)\.fetch/gu)?.length, 1, "the mock is reached only there");
 });

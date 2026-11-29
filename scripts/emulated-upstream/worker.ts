@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { calm, chaosFrom, gate, leased, mockCalls, type Chaos } from "./gateway.ts";
+import { calm, chaosFrom, gate, leaseRefusal, mockCalls, type Chaos } from "./gateway.ts";
 import { mockStarter, port } from "./mock-start.ts";
 import { durableSends } from "./sends.ts";
 
@@ -54,7 +54,6 @@ const mock = (env: Environment) => env.Mock.getByName("mock");
 
 export default {
   fetch: (request: Request, env: Environment) =>
-    leased(env.DELETE_BY, Date.now(), () =>
-      gate(request, env.MOCK_KEY, (keyed) => mock(env).fetch(keyed)),
-    ),
+    leaseRefusal(env.DELETE_BY, Date.now()) ??
+    gate(request, env.MOCK_KEY, (keyed) => mock(env).fetch(keyed)),
 } satisfies ExportedHandler<Environment>;

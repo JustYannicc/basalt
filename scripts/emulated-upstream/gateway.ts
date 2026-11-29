@@ -63,19 +63,15 @@ export const leaseOpen = (deleteBy: string | undefined, now: number) => {
 };
 
 /**
- * The stage's own end: once its lease has passed, every call is refused here, before the key gate
- * and before anything wakes the mock. So the container's inactivity timeout stops it, and nothing
- * starts it again, whenever the scheduled expiry runs. A missing or malformed lease is no lease.
+ * The stage's own end: once its lease has passed, every call is refused, before the key gate and
+ * before anything wakes the mock. So the container's inactivity timeout stops it, and nothing starts
+ * it again, whenever the scheduled expiry runs. A missing or malformed lease is no lease. The
+ * Worker's fetch calls this first (gateway.test.mjs reads that from its source).
  */
-export async function leased(
-  deleteBy: string | undefined,
-  now: number,
-  next: () => Promise<Response>,
-): Promise<Response> {
-  if (!leaseOpen(deleteBy, now))
-    return Response.json({ error: { type: "lease_ended" } }, { status: 410 });
-  return next();
-}
+export const leaseRefusal = (deleteBy: string | undefined, now: number): Response | undefined =>
+  leaseOpen(deleteBy, now)
+    ? undefined
+    : Response.json({ error: { type: "lease_ended" } }, { status: 410 });
 
 export async function gate(
   request: Request,
