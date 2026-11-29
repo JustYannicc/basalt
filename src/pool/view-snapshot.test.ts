@@ -685,3 +685,82 @@ test("a background save that a write overtakes tries again once writes pause", a
   assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 3");
   await Promise.all(jobs);
 });
+
+/** A seeded generator, so a red schedule can be run again by its seed. */
+function seeded(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+test("generated write bursts with an open page: once writes stop the view is saved, with a bounded number of reads", async (t) => {
+  const red: string[] = [];
+  const only = process.env.GEN_SEED === undefined ? undefined : Number(process.env.GEN_SEED);
+  for (let seed = only ?? 1; seed <= (only ?? 200); seed++) {
+    await t.test(`seed ${seed}`, async (run) => {
+      run.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+      const random = seeded(seed);
+      const between = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+      const jobs: Promise<void>[] = [];
+      const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+      let reads = 0;
+      /** Each read's span, to tell which a write overtook. */
+      const spans: Array<{ start: number; end: number }> = [];
+      const read = async () => {
+        reads++;
+        const span = { start: Date.now(), end: Infinity };
+        spans.push(span);
+        await new Promise((resolve) => setTimeout(resolve, between(5, 30) * 100));
+        span.end = Date.now();
+        return data(`Read ${reads}`);
+      };
+      const settle = async () => {
+        for (let index = 0; index < 30; index++)
+          await new Promise((resolve) => setImmediate(resolve));
+      };
+      // Writes through the pool come in bursts; after each, the open page reads once its own
+      // readings settle. The first page read is the mount's.
+      const period = between(25, 60) * 100;
+      const pageDelay = between(20, 35) * 100;
+      // Half the schedules close the page after a few bursts while the writes go on.
+      const closesAt = random() < 0.5 ? between(1, 4) * period : Infinity;
+      const pageReads: number[] = [0];
+      for (let at = period; at < 30_000; at += period)
+        if (at < closesAt) pageReads.push(at + pageDelay);
+      const writes = new Set<number>();
+      for (let at = period; at < 30_000; at += period)
+        for (let index = 0; index < between(1, 3); index++) writes.add(at + index * 300);
+      const lastPageRead = Math.max(...pageReads);
+      const writeTimes: number[] = [];
+      let readsAfterPage = 0;
+      for (let ms = 0; ms < 60_000; ms += 100) {
+        if (writes.has(ms)) {
+          writeTimes.push(Date.now());
+          void cache.invalidate();
+        }
+        if (pageReads.includes(ms)) void cache.view("a", true, read).catch(() => {});
+        if (ms === lastPageRead) readsAfterPage = reads;
+        run.mock.timers.tick(100);
+        await settle();
+      }
+      // A write during the last read owes a save; a last read no write overtook saved itself.
+      const last = spans.at(-1);
+      const owed =
+        last !== undefined && writeTimes.some((write) => write > last.start && write < last.end);
+      if (owed && (await cache.retained("a")) === undefined)
+        red.push(
+          `seed ${seed}: LIVENESS nothing saved 30 s after the last write (period ${period}, page ${pageDelay}, closes ${closesAt})`,
+        );
+      // After the page's last read, only a save reads, at most its three tries.
+      if (reads - readsAfterPage > 3)
+        red.push(`seed ${seed}: BOUND ${reads - readsAfterPage} reads after the page's last read`);
+      await Promise.all(jobs);
+    });
+  }
+  assert.deepEqual(red.slice(0, 10), [], `${red.length} schedules red`);
+});

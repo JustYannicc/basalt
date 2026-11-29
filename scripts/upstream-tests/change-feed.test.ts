@@ -3,6 +3,18 @@ import { test, type TestContext } from "node:test";
 import { makeChangeFeed } from "../../.upstream/packages/apps/src/browser/change-feed.ts";
 import { viewReads } from "../../apps/pool/ui/view-reads.ts";
 import { capacityReads, summaryReads, versionOf } from "../../apps/pool/ui/summary-snapshot.ts";
+import {
+  initialPoolState,
+  poolViewController,
+  type PoolState,
+} from "../../apps/pool/ui/pool-view-controller.ts";
+import {
+  summaryController,
+  type SummaryQuery,
+  type SummarySnapshot,
+} from "../../apps/pool/ui/summary-controller.ts";
+import { defaultRange, rangeKey } from "../../apps/pool/ui/summary-model.ts";
+import type { PoolApi } from "../../apps/pool/ui/api.ts";
 
 // The real feed and fence; only fetch, the stream body, page activity and clocks are stand-ins.
 const STREAM = "/changes";
@@ -29,7 +41,9 @@ function backend() {
     currentReads: 0,
     moving: false,
     /** A head read answers with the heads as they were when it was asked, this much later. */
-    currentLatency: 0,
+    currentLatency: 0 as number | (() => number),
+    /** Whether the next head read answers 503. */
+    currentFails: () => false,
   };
   const streams: Array<{
     controller: ReadableStreamDefaultController<Uint8Array>;
@@ -59,8 +73,11 @@ function backend() {
     state.currentReads++;
     if (state.moving) heads.set("accounts", String(Number(heads.get("accounts")) + 1));
     const asked = revisions();
-    if (state.currentLatency > 0)
-      await new Promise((resolve) => setTimeout(resolve, state.currentLatency));
+    const latency =
+      typeof state.currentLatency === "function" ? state.currentLatency() : state.currentLatency;
+    const fails = state.currentFails();
+    if (latency > 0) await new Promise((resolve) => setTimeout(resolve, latency));
+    if (fails) return new Response(null, { status: 503 });
     return new Response(
       JSON.stringify({
         revisions: asked,
@@ -1273,4 +1290,253 @@ test("a settling watch is not failed by hints on topics it does not follow that 
   }
   assert.deepEqual(failed, [], "no attempt failed for usage it does not show");
   assert.equal(shown, 1, "it was shown from its first read and not read again");
+});
+
+/** A seeded generator, so a red schedule can be run again by its seed. */
+function seeded(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+type Schedule = {
+  readonly seed: number;
+  readonly role: "manager" | "member";
+  /** `mixed`: every kind of move, latency and failure; the others move one topic only. */
+  readonly kind: "mixed" | "usage" | "readings";
+};
+
+/**
+ * One App-tab page load against the real feed and the real view and summary controllers. The
+ * fake pool's bodies carry the members, readings and usage they were read under.
+ */
+async function pageLoad(t: TestContext, schedule: Schedule) {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  const random = seeded(schedule.seed);
+  const between = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+  const mixed = schedule.kind === "mixed";
+  for (const topic of ["membership", "apps", "pool-readings", "pool-samples", "pool-prices"])
+    server.heads.set(topic, "1");
+  let failing = mixed;
+  server.state.currentLatency = () => between(0, 6) * 50;
+  server.state.currentFails = () => failing && random() < 0.04;
+  const truth = () => ({
+    members: server.heads.get("membership")!,
+    readings: server.heads.get("pool-readings")!,
+    usage: server.heads.get("pool-usage")!,
+  });
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const counts = { home: 0, summary: 0, capacity: 0, personal: 0 };
+  const fails = () => failing && random() < 0.04;
+  const unavailable = { ok: false, error: "backend_unavailable", message: "unavailable" } as const;
+  const api = {
+    changes: () => feed,
+    view: async (options: { fresh?: boolean; saved?: boolean } = {}) => {
+      if (options.saved) return { ok: false, error: "no_saved_view", message: "none" };
+      counts.home++;
+      const read = truth();
+      await sleep(between(5, 20) * 100);
+      if (fails()) return unavailable;
+      return { ok: true, value: { accounts: [], reading: { source: "live" }, ...read } };
+    },
+    summary: async (input: { from: string; to: string }) => {
+      counts.summary++;
+      const read = truth();
+      await sleep(between(10, 40) * 100);
+      if (fails()) return unavailable;
+      if (schedule.role === "member")
+        return { ok: false, error: "unauthorized", message: "Managers only" };
+      return {
+        ok: true,
+        value: {
+          from: input.from,
+          to: input.to,
+          homeCapture: { completeHours: [], capturedAt: null },
+          requestsByHour: [],
+          ...read,
+        },
+      };
+    },
+    personalOverview: async () => {
+      counts.personal++;
+      const read = truth();
+      await sleep(between(5, 20) * 100);
+      if (fails()) return unavailable;
+      return { ok: true, value: read };
+    },
+    capacity: async (_days: number, now: number) => {
+      counts.capacity++;
+      const read = truth();
+      await sleep(between(2, 10) * 100);
+      if (fails()) return unavailable;
+      return { ok: true, value: { to: now, points: [], ...read } };
+    },
+  } as unknown as PoolApi;
+  const incoherent: string[] = [];
+  let view: PoolState = initialPoolState;
+  let snapshot: SummarySnapshot | undefined;
+  let reading: object | undefined;
+  let failedMessage: string | undefined;
+  const members = (value: unknown) =>
+    (value as { ok?: boolean; value?: { members?: string } } | undefined)?.ok === true
+      ? (value as { value: { members: string } }).value.members
+      : undefined;
+  const views = poolViewController(api, (update) => {
+    view = update(view);
+  });
+  const summaries = summaryController({
+    range: defaultRange,
+    now: () => Date.now(),
+    setSnapshot: (update) => {
+      snapshot = typeof update === "function" ? update(snapshot) : update;
+      const value = snapshot?.value;
+      const capacity = members(value?.capacity);
+      const beside = members(value?.summary) ?? members(value?.personal);
+      if (capacity !== undefined && beside !== undefined && capacity !== beside)
+        incoherent.push(
+          `${Date.now() - START} ms: capacity under ${capacity}, usage under ${beside}`,
+        );
+    },
+    setReading: (update) => {
+      reading = typeof update === "function" ? update(reading) : update;
+    },
+    setFailed: (failed) => {
+      failedMessage = failed?.message;
+    },
+  });
+  const query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
+  const stopView = views.start();
+  const stopSummary = summaries.start(query);
+  t.after(() => {
+    stopView();
+    stopSummary();
+  });
+  const settle = async () => {
+    for (let index = 0; index < 50; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await settle();
+  const headsBefore = server.state.currentReads;
+  server.handshake();
+  await settle();
+  const painted = () =>
+    view.view !== undefined &&
+    snapshot?.value.capacity !== undefined &&
+    (schedule.role === "manager"
+      ? snapshot.value.summary !== undefined
+      : snapshot.value.personal !== undefined);
+  let headsAtPaint: number | undefined;
+  const active = 20_000;
+  const quiet = 25_000;
+  const odds =
+    schedule.kind === "usage"
+      ? { readings: 0, usage: 0.5, membership: 0 }
+      : schedule.kind === "readings"
+        ? { readings: 0.5, usage: 0, membership: 0 }
+        : { readings: random() * 0.6, usage: random() * 0.6, membership: 0.015 };
+  for (let ms = 100; ms <= active + quiet; ms += 100) {
+    if (ms <= active) {
+      if (random() < odds.readings)
+        server.commit("pool-readings", String(Number(truth().readings) + 1));
+      if (random() < odds.usage) server.commit("pool-usage", String(Number(truth().usage) + 1));
+      if (random() < odds.membership)
+        server.commit("membership", String(Number(truth().members) + 1));
+    } else failing = false;
+    if (ms % 5_000 === 0) server.heartbeat();
+    t.mock.timers.tick(100);
+    await settle();
+    if (headsAtPaint === undefined && painted())
+      headsAtPaint = server.state.currentReads - headsBefore;
+  }
+  return {
+    truth: truth(),
+    view,
+    snapshot,
+    reading,
+    failedMessage,
+    counts,
+    incoherent,
+    headsAtPaint,
+  };
+}
+
+/** What a panel shows is current, or it says it could not be confirmed. */
+const current = (shown: unknown, truth: Record<string, string>, fields: readonly string[]) => {
+  const value = shown as { ok?: boolean; value?: Record<string, string> } | undefined;
+  return value?.ok === true && fields.every((field) => value.value?.[field] === truth[field]);
+};
+
+const schedules: Schedule[] = [];
+// GEN_SEED=<n> runs that seed alone, both roles, to look at a red schedule again.
+const only = process.env.GEN_SEED === undefined ? undefined : Number(process.env.GEN_SEED);
+for (let seed = only ?? 1; schedules.length < (only === undefined ? 240 : 2); seed++)
+  for (const role of ["manager", "member"] as const)
+    schedules.push({
+      seed,
+      role,
+      kind: seed % 6 === 0 ? "usage" : seed % 6 === 3 ? "readings" : "mixed",
+    });
+
+test("generated page loads: coherence, liveness and bounds hold over every schedule", async (t) => {
+  const red: string[] = [];
+  for (const schedule of schedules) {
+    await t.test(`seed ${schedule.seed} ${schedule.role} ${schedule.kind}`, async (run) => {
+      const load = await pageLoad(run, schedule);
+      const where = `seed ${schedule.seed} (${schedule.role}, ${schedule.kind})`;
+      // COHERENCE: nothing is ever drawn from two different members side by side.
+      if (load.incoherent.length) red.push(`${where} COHERENCE ${load.incoherent[0]}`);
+      // LIVENESS: once hints stop, every panel shows the latest, or says it could not.
+      const view = load.view;
+      if (
+        !(
+          view.error !== undefined ||
+          current(view.view && { ok: true, value: view.view }, load.truth, ["members", "readings"])
+        )
+      )
+        red.push(
+          `${where} LIVENESS view ${JSON.stringify(view.view)} truth ${JSON.stringify(load.truth)}`,
+        );
+      const value = load.snapshot?.value;
+      const usagePanel = schedule.role === "manager" ? value?.summary : value?.personal;
+      // The summary panel says it could not confirm the latest.
+      const unconfirmed = load.failedMessage !== undefined;
+      const usageOk =
+        unconfirmed ||
+        current(usagePanel, load.truth, ["members", "usage"]) ||
+        (usagePanel !== undefined &&
+          (usagePanel as { ok: boolean }).ok === false &&
+          schedule.role === "manager");
+      if (!usageOk)
+        red.push(
+          `${where} LIVENESS usage ${JSON.stringify(usagePanel)} truth ${JSON.stringify(load.truth)}`,
+        );
+      if (
+        !(
+          unconfirmed ||
+          current(value?.capacity, load.truth, ["members", "readings"]) ||
+          (value?.capacity as { ok?: boolean } | undefined)?.ok === false
+        )
+      )
+        red.push(
+          `${where} LIVENESS capacity ${JSON.stringify(value?.capacity)} truth ${JSON.stringify(load.truth)}`,
+        );
+      // BOUND: traffic on topics a part does not follow costs it no read.
+      if (schedule.kind === "usage" && load.counts.home !== 1)
+        red.push(`${where} BOUND view read Home ${load.counts.home} times under usage only`);
+      if (schedule.kind === "readings" && load.counts.summary !== 1)
+        red.push(`${where} BOUND summary read ${load.counts.summary} times under readings only`);
+      const paintBound = schedule.role === "manager" ? 4 : 6;
+      if (schedule.kind !== "mixed" && (load.headsAtPaint ?? Infinity) > paintBound)
+        red.push(
+          `${where} BOUND ${load.headsAtPaint} head reads before paint, more than ${paintBound}`,
+        );
+    });
+  }
+  if (process.env.GEN_DUMP) console.error("GEN-RED\\n" + red.join("\\n"));
+  assert.deepEqual(red.slice(0, 10), [], `${red.length} of ${schedules.length} schedules red`);
 });
