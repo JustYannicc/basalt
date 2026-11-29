@@ -480,8 +480,12 @@ test("the longest gap counts an outage at the start and the end, and long runs d
 });
 
 test("a counting run that is stopped names no call as its stop", async () => {
-  const pool = await stage([streamed({ content: "NO" }), streamed()]);
   const stop = new AbortController();
+  const stopThenServe: Answer = (response, path) => {
+    stop.abort("SIGTERM");
+    return streamed()(response, path);
+  };
+  const pool = await stage([streamed({ content: "NO" }), stopThenServe]);
   try {
     const lines: string[] = [];
     await runLoadFromEnvironment(
@@ -498,12 +502,11 @@ test("a counting run that is stopped names no call as its stop", async () => {
         POOL_LOAD_OUTPUT_DIRECTORY: await mkdtemp(join(tmpdir(), "pool-load-")),
       },
       pool.client,
-      (line) => {
-        lines.push(line);
-        if (!stop.signal.aborted) stop.abort("SIGTERM");
-      },
+      (line) => lines.push(line),
       { stop: stop.signal, stopWaitMs: 50 },
     );
+    assert.equal(pool.seen.length, 2, "the stop came with the second call");
+    assert.ok(lines[0]!.startsWith("load status=counted"));
     assert.ok(!lines.some((line) => line.startsWith("load stopped_by")));
   } finally {
     pool.close();
