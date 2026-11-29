@@ -58,10 +58,10 @@
 +                      .then(() =>
 +                        overview
 +                          .getByRole("region", { name: "Do we have enough accounts?", exact: true })
-+                          .getByText(
-+                            "No capacity readings in the last 7 days. Readings start once a connected subscription reports its limits.",
-+                            { exact: true },
-+                          )
++                          // Each lab's row says what its limit forecast still waits for; a pool
++                          // without readings never reads as having nothing to show.
++                          .getByText(/Waiting for /u)
++                          .first()
 +                          .waitFor(),
 +                      );
 +              }),

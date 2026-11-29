@@ -26,6 +26,7 @@ from .child_signals import (
     privacy_audit_line as privacy_audit_line,
 )
 from .output import OUTPUT, emit
+from .cpu_minute import CpuMinute
 from .crash_tail import MAX_INPUT_CHARS, HomeCrashTail
 from .policy_monitor import FirstReady, PolicyHealthMonitor
 from .pool_contract import (
@@ -582,12 +583,27 @@ def main(stop: threading.Event | None = None) -> int:
             spawn_resume_layer,
             lambda child, exit_code: report_exit(child, exit_code, FailureCategory.RUNTIME),
         )
+        cpu_minute = CpuMinute()
         while not stop.wait(2):
             observed_at = time.monotonic()
             running = resume.tick()
             readiness.set_resume_available(
                 resume.observe_health(running and resume_layer_healthy())
             )
+            # Diagnostic only: a child it cannot name or whose pid it cannot read is not counted,
+            # and nothing it does may end the cell, so any failure only skips that tick.
+            try:
+                pids: dict[str, int | None] = {"supervisor": os.getpid()}
+                for child in [*children, resume.child]:
+                    name = getattr(child, "name", None)
+                    pid = getattr(getattr(child, "process", None), "pid", None)
+                    if isinstance(name, str) and isinstance(pid, int):
+                        pids[name] = pid
+                minute = cpu_minute.tick(pids)
+                if minute is not None:
+                    readiness.set_cpu_minute(minute)
+            except Exception:
+                pass
             failed = [(child, child.process.poll()) for child in children]
             failed = [(child, code) for child, code in failed if code is not None]
             if failed:
