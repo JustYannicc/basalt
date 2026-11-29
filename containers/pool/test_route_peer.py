@@ -24,6 +24,10 @@ def exact(connection: socket.socket, size: int) -> bytes:
     return bytes(data)
 
 
+def nodelay(connection: socket.socket) -> bool:
+    return connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+
+
 def connect_request(host: str, port: int) -> bytes:
     name = host.encode("ascii")
     return b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", port)
@@ -94,6 +98,20 @@ class RoutePeerTests(unittest.TestCase):
         # The name travels to the gateway unresolved, so the lookup happens on the exit side.
         self.assertEqual(connects, [{"route": ROUTED, "host": "localhost", "port": self.provider_port, "refused": False}])
         self.assertEqual(self.provider_calls, 1)
+
+    def test_a_tunnel_sends_each_write_at_once_on_both_its_tcp_sockets(self):
+        # Every chunk of a routed credential's stream crosses the node's socket and the route wire.
+        wires = []
+        open_tunnel = self.peers.open_tunnel
+        self.peers.open_tunnel = lambda route_id: wires.append(open_tunnel(route_id)) or wires[-1]
+        connection = self.client()
+        self.assertEqual(exact(connection, 2), b"\x01\x00")
+        connection.sendall(connect_request("localhost", self.provider_port))
+        self.assertEqual(exact(connection, 10)[:2], b"\x05\x00")
+        with self.peers.lock:
+            accepted = [peer for peer in self.peers.connections if peer.family != socket.AF_UNIX]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual([nodelay(peer) for peer in [*accepted, wires[0].connection]], [True, True])
 
     def assert_refused_before_any_dial(self, user: str) -> None:
         connection = self.client(user)
