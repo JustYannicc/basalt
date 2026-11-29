@@ -12,6 +12,21 @@ export interface ChangedFiles {
   readonly files: ReadonlySet<string>;
   /** The upstream pin moved, so prepared files no patch names can differ too. */
   readonly upstreamPin: boolean;
+  /**
+   * For each changed dependency patch in the prepared tree (`.upstream/patches/<name>@<version>.patch`)
+   * that a changed carry rewrites: the package files the carry's changed lines fall in, and whether
+   * some changed line sat in no file section the carry shows, so its file is unknown.
+   */
+  readonly dependencyPatches: ReadonlyMap<
+    string,
+    { readonly files: readonly string[]; readonly unknown: boolean }
+  >;
+  /** Where `files` came from: the commits' own diff, changed carries' targets, the stamps. */
+  readonly counts: {
+    readonly byCommit: number;
+    readonly fromCarries: number;
+    readonly stamps: number;
+  };
 }
 
 const SHA = /^[a-f0-9]{40}$/u;
@@ -111,6 +126,54 @@ export const carryTargets = (before: string | undefined, after: string | undefin
   );
 };
 
+/** A dependency patch by Bun's `patches/<name>@<version>.patch` naming, as a carry targets it. */
+const dependencyPatch = /^patches\/[^/]+@[^/]+\.patch$/u;
+
+/**
+ * Inside a carry that rewrites a dependency patch, its changed lines by the package file they fall
+ * in: a nested `diff --git` header in the carry's hunk names the file the lines after it belong to.
+ * Lines before any header the hunk shows go under "", a file that is not known.
+ */
+const nestedChanges = (carry: string, target: string) => {
+  const changes = new Map<string, string>();
+  // format-patch's signature (`-- ` then the git version) is no changed line of any file.
+  const body = carry.replace(/\n-- \n[^\n]*\n*$/u, "\n");
+  let located = false;
+  for (const section of body.split(/^(?=diff --git )/mu)) {
+    const header = /^diff --git a\/(\S+) b\/(\S+)$/mu.exec(section);
+    if (!header || (header[1] !== target && header[2] !== target)) continue;
+    located = true;
+    for (const hunk of section.split(/^@@[^\n]*\n/mu).slice(1)) {
+      let file = "";
+      for (const line of hunk.split("\n")) {
+        const nested = /^.diff --git a\/(\S+) b\/\S+$/u.exec(line);
+        if (nested) file = nested[1]!;
+        if (line.startsWith("+") || line.startsWith("-"))
+          changes.set(file, `${changes.get(file) ?? ""}${line}\n`);
+      }
+    }
+  }
+  // A carry without git headers still names this target (carryTargets' fallback), but no section
+  // here holds its lines: what it changes inside the dependency patch is not known.
+  if (!located) changes.set("", body);
+  return changes;
+};
+
+/** The package files two versions of one carry change differently inside a dependency patch. */
+export const nestedTargets = (
+  before: string | undefined,
+  after: string | undefined,
+  target: string,
+) => {
+  const [from, to] = [before, after].map((text) =>
+    text === undefined ? new Map<string, string>() : nestedChanges(text, target),
+  );
+  const differ = [...new Set([...from!.keys(), ...to!.keys()])].filter(
+    (file) => from!.get(file) !== to!.get(file),
+  );
+  return { files: differ.filter(Boolean).sort(), unknown: differ.includes("") };
+};
+
 class OutOfTime extends Error {}
 
 /**
@@ -159,14 +222,26 @@ export function changedFiles(
     return undefined;
   }
   const files = new Set(names);
+  const dependencyPatches = new Map<string, { files: string[]; unknown: boolean }>();
   try {
-    carries(names, from, to, git, deadline, files);
+    carries(names, from, to, git, deadline, files, dependencyPatches);
   } catch {
     // Out of time: a partial set would name too few files, so none is named.
     return undefined;
   }
+  const fromCarries = files.size - names.length;
   if (from !== to) for (const file of perReleaseFiles) files.add(file);
-  return { deployed: from, files, upstreamPin: names.includes("upstream.json") };
+  return {
+    deployed: from,
+    files,
+    upstreamPin: names.includes("upstream.json"),
+    dependencyPatches,
+    counts: {
+      byCommit: names.length,
+      fromCarries,
+      stamps: files.size - names.length - fromCarries,
+    },
+  };
 }
 
 function carries(
@@ -176,6 +251,7 @@ function carries(
   git: (...args: string[]) => string,
   deadline: number,
   files: Set<string>,
+  dependencyPatches: Map<string, { files: string[]; unknown: boolean }>,
 ) {
   for (const name of names) {
     if (!/^patches\/[^/]+\.patch$/u.test(name)) continue;
@@ -188,6 +264,15 @@ function carries(
         return undefined;
       }
     });
-    for (const target of carryTargets(before, after)) files.add(`.upstream/${target}`);
+    for (const target of carryTargets(before, after)) {
+      files.add(`.upstream/${target}`);
+      if (!dependencyPatch.test(target)) continue;
+      const nested = nestedTargets(before, after, target);
+      const known = dependencyPatches.get(`.upstream/${target}`);
+      dependencyPatches.set(`.upstream/${target}`, {
+        files: [...new Set([...(known?.files ?? []), ...nested.files])].sort(),
+        unknown: Boolean(known?.unknown) || nested.unknown,
+      });
+    }
   }
 }
