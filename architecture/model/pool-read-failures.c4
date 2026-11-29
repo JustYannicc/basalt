@@ -1,0 +1,7 @@
+model {
+  extend basalt.pool {
+    metadata {
+      constraint "The App tab tells a failed read from a refusal only by the host's own answer. A read the host reports as failed, or a source call whose outcome is unknown, is tried once more, and an account it still withholds is marked as unread, never as refused. Every other answer, including one the host does not name, is a refusal: asked once and withheld unmarked, so the mark never tells a viewer anything about an account withheld from them. When the pool Worker cannot read whose accounts a pool's are, it withholds and marks every account the same way, which every member already sees listed. A lab with a marked account keeps any verdict that account could not change, and says its answer is not known otherwise."
+    }
+  }
+}

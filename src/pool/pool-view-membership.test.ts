@@ -30,6 +30,9 @@ async function wired() {
   let now = 1_000_000;
   let gateReads = 0,
     viewReads = 0;
+  /** The view's own identity reads: the host's membership read, and the gate's saved mapping. */
+  let hostDown = false,
+    storageDown = false;
   /** The saved accounts the host links to the Home credential the pool view lists. */
   let saved = ["saved-account"];
   const snapshot = (pool: string, organization: string): NativeMembershipSnapshot => ({
@@ -62,9 +65,11 @@ async function wired() {
   Object.assign(control.deps, {
     nativeMembership: async (pool: string, organization: string) => {
       viewReads++;
+      if (hostDown) throw new Error("tools service unavailable");
       return snapshot(pool, organization);
     },
-    nativeIdentities: (pool: string) => memberships.identities(pool),
+    nativeIdentities: (pool: string) =>
+      storageDown ? Promise.reject(new Error("storage unavailable")) : memberships.identities(pool),
   });
   control.restart();
   const reserve = async () =>
@@ -96,6 +101,10 @@ async function wired() {
     link: (accounts: string[]) => {
       saved = accounts;
     },
+    fail: (reads: { host?: boolean; storage?: boolean }) => {
+      hostDown = reads.host ?? false;
+      storageDown = reads.storage ?? false;
+    },
     advance: (ms: number) => {
       now += ms;
     },
@@ -104,6 +113,16 @@ async function wired() {
 
 const annotation = (body: PoolView) =>
   body.accounts.find((account) => account.id === "checked")?.nativeAccountId;
+
+/** Drop the saved mapping, as a state saved by the previous release has none. */
+function dropMapping(values: Map<string, unknown>) {
+  const states = values.get("native-pool-memberships-v1") as Record<
+    string,
+    Record<string, unknown>
+  >;
+  delete states["pool-a"]!.identities;
+  values.set("native-pool-memberships-v1", states);
+}
 
 test("a pool view reads membership from the host at most once, and not at all while the gate's state is fresh", async () => {
   const f = await wired();
@@ -123,13 +142,7 @@ test("a state written before the mapping was kept falls back to one host read fo
   const f = await wired();
   await f.reserve();
   await f.view();
-  // Drop the mapping, as a state saved by the previous release has none.
-  const states = f.values.get("native-pool-memberships-v1") as Record<
-    string,
-    Record<string, unknown>
-  >;
-  delete states["pool-a"]!.identities;
-  f.values.set("native-pool-memberships-v1", states);
+  dropMapping(f.values);
   f.advance(2_000);
   const older = await f.view();
   assert.deepEqual([older.gate, older.view], [0, 1], "the view's own host read, as before");
@@ -162,4 +175,29 @@ test("a host read that relinks a Home reference updates the view's mapping, and 
   f.link(["other-account", "saved-account"]);
   await f.memberships.readAll();
   assert.equal(annotation((await f.view()).body), null);
+});
+
+// The pool's own failure says the same of every account, and every viewer is already shown every
+// member, so marking each account tells nobody anything about one of them.
+test("a view whose identity read fails marks every account as a read that failed, never a refusal", async () => {
+  const f = await wired();
+  await f.reserve();
+  await f.view();
+  dropMapping(f.values);
+  const marks = (body: PoolView) =>
+    body.accounts.map((account) => [account.nativeAccountId, account.viewUnavailable]);
+  // No saved mapping and the host's read fails: nobody can tell whose accounts these are.
+  f.fail({ host: true });
+  f.advance(2_000);
+  const failed = await f.view();
+  assert.equal(failed.view, 1);
+  assert.deepEqual(marks(failed.body), [[null, true]]);
+  // Storage failing while the host answers binds the account from the host, unmarked.
+  f.fail({ storage: true });
+  f.advance(2_000);
+  assert.deepEqual(marks((await f.view()).body), [["saved-account", undefined]]);
+  // Both back: the same view binds it again, unmarked.
+  f.fail({});
+  f.advance(2_000);
+  assert.deepEqual(marks((await f.view()).body), [["saved-account", undefined]]);
 });

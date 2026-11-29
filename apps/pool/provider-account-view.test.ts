@@ -134,8 +134,14 @@ test("native identity annotations preserve every pool member and routing state",
     ]),
   );
   assert.equal(ambiguous.accounts[0]?.nativeAccountId, null);
+  assert.equal(exact.accounts[0]?.viewUnavailable, undefined);
+  assert.equal(ambiguous.accounts[0]?.viewUnavailable, undefined);
+  // No identities at all: the read failed, so every account is withheld and marked as failed.
   const unavailable = nativeAccountView(before, undefined);
-  assert.equal(unavailable.accounts[0]?.nativeAccountId, null);
+  assert.deepEqual(
+    [unavailable.accounts[0]?.nativeAccountId, unavailable.accounts[0]?.viewUnavailable],
+    [null, true],
+  );
   for (const candidate of [exact, ambiguous, unavailable]) {
     assert.deepEqual(routing(candidate.accounts), routing(before.accounts));
     assert.deepEqual(candidate.subscriptionAccountIds, before.subscriptionAccountIds);
@@ -278,6 +284,12 @@ const rows: Record<string, Row> = {
     outcome: "marked",
     reads: 2,
     calls: 2,
+  },
+  "FAILURE: the pool couldn't read whose accounts these are, so the Worker's mark stays": {
+    row: { nativeAccountId: null, viewUnavailable: true },
+    outcome: "marked",
+    reads: 0,
+    calls: 0,
   },
   "the retry's answer decides: lost, then refused, is withheld unmarked": {
     read: [raise(readFailed("failed")), raise(readFailed("stale"))],
