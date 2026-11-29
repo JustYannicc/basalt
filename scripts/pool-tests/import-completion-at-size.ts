@@ -136,8 +136,9 @@ async function load() {
 /** Rows the database read from the history table's indexes and heap, across its partitions. */
 async function readsSoFar(client: pg.Client) {
   const result = await client.query(
-    `SELECT COALESCE(sum(idx_tup_read),0)::bigint AS index_rows, COALESCE(sum(seq_tup_read),0)::bigint AS seq_rows,
-      COALESCE(sum(idx_tup_fetch),0)::bigint AS fetched
+    `SELECT (SELECT COALESCE(sum(idx_tup_read),0) FROM pg_stat_user_indexes
+        WHERE schemaname=$1 AND relname LIKE 'basalt\\_model\\_requests%')::bigint AS index_rows,
+      COALESCE(sum(seq_tup_read),0)::bigint AS seq_rows, COALESCE(sum(idx_tup_fetch),0)::bigint AS fetched
      FROM pg_stat_user_tables WHERE schemaname=$1 AND relname LIKE 'basalt\\_model\\_requests%'`,
     [schema],
   );

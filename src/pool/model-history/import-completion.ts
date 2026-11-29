@@ -268,6 +268,8 @@ export async function runImportCompletion(
     digest?: unknown;
     started?: number;
     budgetMs?: number;
+    /** Told before each step, so a failure can say where it ended. */
+    onPhase?: (phase: "reconcile" | "plan" | "apply") => void;
   },
 ): Promise<Response> {
   const { selection, scope, apply } = call;
@@ -280,10 +282,12 @@ export async function runImportCompletion(
     );
   for (let attempt = 0; ; attempt++) {
     if (!apply) {
+      call.onPhase?.("reconcile");
       const step = await reconcileStep(db, scope, budgetMs - (Date.now() - started));
       if (!step.complete || (step.computed && Date.now() - started >= budgetMs))
         return reconciling(step.ranges);
     }
+    call.onPhase?.(apply ? "apply" : "plan");
     const outcome = await settle(db, call.digest, selection, scope, apply);
     if (!(outcome instanceof ReconcileIncomplete)) return outcome;
     // Only a dry run starts reconciliation over; an apply writes nothing but the certificate.

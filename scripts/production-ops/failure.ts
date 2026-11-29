@@ -7,7 +7,9 @@ import {
 } from "../../src/pool/import-removal/diagnostic.ts";
 import {
   completionDifferences,
+  completionStop,
   type CompletionDifference,
+  type CompletionStop,
 } from "../../src/pool/model-history/import-completion-contract.ts";
 import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 
@@ -173,6 +175,7 @@ const completionReasons = [
   "unauthenticated",
   "go_mismatch",
   "live_source",
+  "unguarded",
   "differences",
   "reconciling",
   "source_changed",
@@ -182,7 +185,7 @@ const completionReasons = [
 ] as const;
 export type CompletionReason = (typeof completionReasons)[number];
 /** Import completion's refusal: a fixed reason, and the route's own differences when it named them. */
-interface CompletionDiagnostic {
+interface CompletionDiagnostic extends CompletionStop {
   readonly reason: CompletionReason;
   readonly differences?: readonly CompletionDifference[];
   readonly ranges?: number;
@@ -208,6 +211,7 @@ const completionDiagnostic = (value: unknown): CompletionDiagnostic | undefined 
       : undefined;
   return {
     reason,
+    ...completionStop(row),
     ...(differences === undefined ? {} : { differences }),
     ...(ranges === undefined ? {} : { ranges }),
   };

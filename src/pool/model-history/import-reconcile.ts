@@ -4,13 +4,24 @@ const hex = "0123456789abcdef";
 // IDs and source records match ^[0-9a-f]{64}$ (schema check), so [prefix, next prefix) ranges
 // ending at "g" cover each row exactly once in a deterministic collation; ranges refuse otherwise.
 const bounds = [...[...hex].flatMap((first) => [...hex].map((second) => first + second)), "g"];
-const fenceBounds = [...hex, "g"];
 export const reconcileRanges = bounds.length - 1;
 const rangeBuckets = `SELECT left(id,2) AS bucket, count(*)::bigint AS rows,
     min(timestamp_exact) AS first_at, max(timestamp_exact) AS last_at,
     encode(sha256(convert_to(string_agg(id::text,E'\\n' ORDER BY id),'UTF8')),'hex') AS digest
   FROM basalt_model_requests WHERE pool=$1 AND source=$2 AND id >= $3 AND id < $4 GROUP BY left(id,2)`;
 type Scope = { pool: string; source: string };
+
+/**
+ * The usage rollup's insert trigger. It is the change mark's only writer, so plan and apply refuse
+ * while it is missing or not enabled for every session.
+ */
+export const changeMarkTrigger = "basalt_model_usage_rollup";
+/** The rollup trigger the change mark relies on is missing or not enabled for every session. */
+export class ReconcileUnguarded extends Error {
+  constructor() {
+    super("Import completion has no change mark to rely on");
+  }
+}
 
 /** Missing ranges, or (ranges 0) rows added or rewritten since the first range was stored. */
 export class ReconcileIncomplete extends Error {
@@ -23,7 +34,7 @@ export class ReconcileIncomplete extends Error {
 
 /**
  * The pool connection is transaction-pooled, so every limit is transaction-local. Parallel
- * workers made the fence slices 2.6x slower on the smallest primary (17.8 s vs 6.8 s).
+ * workers made index reads 2.6x slower on the smallest primary (17.8 s vs 6.8 s).
  */
 export async function inLimitedTransaction<T>(
   db: HistoryDatabase,
@@ -43,26 +54,32 @@ export async function inLimitedTransaction<T>(
 }
 
 /**
- * The source's exact row count, from index-only slices of (source, source_record) so each
- * statement stays inside the statement timeout, plus the table's rewrite counter. History rows
- * are append-only (UPDATE, DELETE and TRUNCATE are refused by trigger), so an equal count means
- * no row was added; the rewrite counter turns a bypassed trigger, or a stats reset, into stale.
+ * What moves whenever a row of this pool's source is added, read in the caller's snapshot without
+ * counting the source: the request count the usage rollup keeps for it. The rollup's trigger adds
+ * every inserted row inside the inserting transaction, in every session, replica-mode imports
+ * included, so a snapshot sees the rows and the mark move together. History rows are append-only
+ * (UPDATE, DELETE and TRUNCATE are refused by trigger), so an equal mark means no row was added
+ * since the first range was read, and the table's rewrite counter turns a bypassed trigger, or a
+ * stats reset, into stale. A recompute of an hour can move the mark without an insert; that only
+ * starts reconciliation over. The source's exact count is the stored ranges' sum.
  */
-async function sourceFence(db: HistoryDatabase, scope: Scope) {
-  let rows = 0n;
-  for (let index = 0; index + 1 < fenceBounds.length; index++) {
-    const slice = await db.query(
-      `SELECT count(*)::text AS rows FROM basalt_model_requests
-      WHERE source=$1 AND source_record >= $2 AND source_record < $3`,
-      [scope.source, fenceBounds[index], fenceBounds[index + 1]],
-    );
-    rows += BigInt(String(slice.rows[0]!.rows));
-  }
+async function changeMark(db: HistoryDatabase, scope: Scope) {
+  const trigger = await db.query(
+    `SELECT tgenabled AS enabled FROM pg_trigger
+    WHERE tgrelid = 'basalt_model_requests'::regclass AND tgname = $1 AND NOT tgisinternal`,
+    [changeMarkTrigger],
+  );
+  if (trigger.rows.length !== 1 || trigger.rows[0]!.enabled !== "A") throw new ReconcileUnguarded();
+  const mark = await db.query(
+    `SELECT COALESCE(sum(requests),0)::text AS mark FROM basalt_model_usage_hourly
+    WHERE pool=$1 AND source=$2`,
+    [scope.pool, scope.source],
+  );
   const rewrites = await db.query(
     `SELECT COALESCE(sum(n_tup_upd + n_tup_del),0)::text AS rewrites FROM pg_stat_user_tables
     WHERE schemaname = current_schema() AND relname LIKE 'basalt\\_model\\_requests%'`,
   );
-  return { fence: rows.toString(), rewrites: String(rewrites.rows[0]!.rewrites) };
+  return { fence: String(mark.rows[0]!.mark), rewrites: String(rewrites.rows[0]!.rewrites) };
 }
 
 /**
@@ -84,7 +101,7 @@ export async function reconcileStep(db: HistoryDatabase, scope: Scope, budgetMs:
     : await inLimitedTransaction(
         db,
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
-        () => sourceFence(db, scope),
+        () => changeMark(db, scope),
       );
   const done = new Set(stored.map((row) => Number(row.range_index)));
   let computed = 0;
@@ -155,7 +172,7 @@ export async function reconciledProgress(db: HistoryDatabase, scope: Scope) {
     )
   ).rows[0]!;
   if (Number(row.ranges) !== reconcileRanges) throw new ReconcileIncomplete(Number(row.ranges));
-  const current = await sourceFence(db, scope);
+  const current = await changeMark(db, scope);
   if (Number(row.fences) !== 1 || current.fence !== row.fence || current.rewrites !== row.rewrites)
     throw new ReconcileIncomplete(0);
   return {

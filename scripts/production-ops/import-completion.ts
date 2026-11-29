@@ -4,6 +4,8 @@ import { signEnvelope } from "../../src/pool/token.ts";
 import {
   completionDifferences,
   completionHash,
+  completionStop,
+  type CompletionStop,
   importCompletionRequest,
   type CompletionDifference,
 } from "../../src/pool/model-history/import-completion-contract.ts";
@@ -52,16 +54,21 @@ const defined = (fields: Record<string, unknown>) =>
 
 const refused = (
   reason: CompletionReason,
-  extra: { httpStatus?: number; differences?: CompletionDifference[]; ranges?: number } = {},
+  extra: {
+    httpStatus?: number;
+    differences?: CompletionDifference[];
+    ranges?: number;
+    stop?: CompletionStop;
+  } = {},
 ): OperationFailure => {
-  const { httpStatus, ...completion } = extra;
+  const { httpStatus, stop, ...completion } = extra;
   return new OperationFailure({
     ...failure(
       reason === "unavailable" || reason === "unreachable" ? "unknown" : "refused",
       reason === "request_invalid" || reason === "previous_mismatch" ? "config" : "request",
       httpStatus,
     ),
-    completion: { reason, ...completion },
+    completion: { reason, ...completion, ...stop },
   });
 };
 
@@ -221,6 +228,9 @@ export async function importCompletionOperation(
   const { body } = reply;
   if (reply.status === 202)
     throw refused("reconciling", { httpStatus: 202, ranges: ranges(body.ranges) ?? 0 });
+  const stop = completionStop(body);
+  if (reply.status === 409 && body.error === "unguarded")
+    throw refused("unguarded", { httpStatus: 409, stop });
   if (reply.status === 409)
     throw refused("differences", { httpStatus: 409, ...differencesOf(body.differences) });
   if (reply.status === 400 || reply.status === 401 || reply.status === 413) {
@@ -229,11 +239,11 @@ export async function importCompletionOperation(
       said === "unauthenticated" || said === "go_mismatch" || said === "live_source"
         ? said
         : "request_invalid",
-      { httpStatus: reply.status },
+      { httpStatus: reply.status, stop },
     );
   }
   if (reply.status !== 200 || body.action !== action)
-    throw refused("unavailable", { httpStatus: reply.status });
+    throw refused("unavailable", { httpStatus: reply.status, stop });
 
   const kept = { action, selection: importCompletionOpsName, requestSha256, calls };
   if (action === "verify")

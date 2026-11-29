@@ -4,7 +4,10 @@ import { brand } from "../../brand.ts";
 import { retainedInventory } from "./inventory-pagination.ts";
 import { productionOperation } from "./client.ts";
 import { failure, failureReceipt, OperationFailure, type FailureReceipt } from "./failure.ts";
-import { completionDifferenceText } from "../../src/pool/model-history/import-completion-contract.ts";
+import {
+  completionDifferenceText,
+  completionStopText,
+} from "../../src/pool/model-history/import-completion-contract.ts";
 import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
 import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 
@@ -171,7 +174,8 @@ try {
   }
   if (safe.completion) {
     const { reason, differences, ranges } = safe.completion;
-    const detail = `Import completion refused: ${reason}.${
+    const where = completionStopText(safe.completion);
+    const detail = `Import completion refused: ${reason}${where ? ` (${where})` : ""}.${
       differences ? ` ${completionDifferenceText(differences)}.` : ""
     }${
       reason === "reconciling"

@@ -18,7 +18,8 @@ import {
   savedCompletion,
 } from "./import-completion.ts";
 import { importCompletionOpsName } from "./import-completion-ops-paths.ts";
-import { inLimitedTransaction } from "./import-reconcile.ts";
+import { inLimitedTransaction, ReconcileUnguarded } from "./import-reconcile.ts";
+import { historyTimeoutReason, HistoryTimeoutFailure } from "./series-deadline.ts";
 import { HistoryInputError } from "./record.ts";
 import type { HistoryDatabase } from "./schema.ts";
 
@@ -37,7 +38,13 @@ const Signed = Schema.Struct({
   }),
 });
 
-type Reason = "method" | "request_invalid" | "unauthenticated" | "go_mismatch" | "live_source";
+type Reason =
+  | "method"
+  | "request_invalid"
+  | "unauthenticated"
+  | "go_mismatch"
+  | "live_source"
+  | "unguarded";
 class Refused extends Error {
   readonly status: number;
   readonly reason: Reason;
@@ -63,6 +70,27 @@ async function certificate(db: HistoryDatabase, scope: CompletionScope, terms: C
   };
 }
 
+export type CompletionPhase = "request" | "reconcile" | "plan" | "apply" | "readback" | "verify";
+
+/**
+ * What ended a call that the handler cannot answer: a closed cause, the timeout's own word or the
+ * SQL state's class, never a driver's text. The deadline wraps its timeout, so the chain is read.
+ */
+function causeOf(error: unknown) {
+  for (let item = error, depth = 0; item !== undefined && depth < 4; depth++) {
+    const timeout = historyTimeoutReason(item);
+    if (timeout) return { cause: "timeout" as const, timeout };
+    const code =
+      typeof item === "object" && item !== null && "code" in item ? item.code : undefined;
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code))
+      return { cause: "database" as const, sqlStateClass: code.slice(0, 2) };
+    if (item instanceof SyntaxError) return { cause: "decode" as const };
+    item =
+      item instanceof Error && !(item instanceof HistoryTimeoutFailure) ? item.cause : undefined;
+  }
+  return { cause: "other" as const };
+}
+
 /** Only a stale plan digest, with the certificate already standing: the repeat of an applied plan. */
 const onlyPlanDigest = (refusal: Record<string, unknown>) =>
   Array.isArray(refusal.differences) &&
@@ -81,9 +109,14 @@ export async function handleImportCompletionOps(
   connectionString: string | undefined,
   secret: string,
   target: string,
-  options: { budgetMs?: number } = {},
+  options: {
+    budgetMs?: number;
+    /** A test's own session, so it can read what one call cost the database. */
+    session?: <T>(work: (db: HistoryDatabase) => Promise<T>) => Promise<T>;
+  } = {},
 ): Promise<Response> {
   const started = Date.now();
+  let phase: CompletionPhase = "request";
   try {
     if (request.method !== "POST") throw new Refused(405, "method");
     const bytes = await readBody(request, 32_768);
@@ -115,8 +148,15 @@ export async function handleImportCompletionOps(
     if ((await liveSources).includes(scope.source)) throw new Refused(400, "live_source");
     if (action === "apply" && (!completionHash(planSha256) || go !== `GO ${planSha256}`))
       throw new Refused(400, "go_mismatch");
-    return await withHistoryDatabase(connectionString, async (db) => {
-      if (action === "verify") return json({ action, ...(await certificate(db, scope, terms)) });
+    const session =
+      options.session ??
+      (<T>(work: (db: HistoryDatabase) => Promise<T>) =>
+        withHistoryDatabase(connectionString, work));
+    return await session(async (db) => {
+      if (action === "verify") {
+        phase = "verify";
+        return json({ action, ...(await certificate(db, scope, terms)) });
+      }
       const response = await runImportCompletion(db, {
         selection: terms,
         scope,
@@ -124,6 +164,7 @@ export async function handleImportCompletionOps(
         digest: planSha256,
         started,
         budgetMs: options.budgetMs,
+        onPhase: (next) => (phase = next),
       });
       const result = (await response.json()) as Record<string, unknown>;
       if (action === "dry-run")
@@ -142,6 +183,7 @@ export async function handleImportCompletionOps(
       if (response.status !== 200 && !(response.status === 409 && onlyPlanDigest(result)))
         return json(result, response.status);
       // An applied plan changes the plan it was approved with, so its repeat differs only there.
+      phase = "readback";
       const read = await certificate(db, scope, terms);
       if (response.status !== 200 && !read.matches) return json(result, response.status);
       const wrote = response.status === 200 && result.alreadyComplete !== true;
@@ -153,11 +195,16 @@ export async function handleImportCompletionOps(
         ? error
         : error instanceof HistoryInputError
           ? new Refused(400, "request_invalid")
-          : undefined;
-    // Fixed words only: never the request, the envelope or a driver's error.
-    boundedLog("POOL_IMPORT_COMPLETION_REFUSED", { reason: refusal?.reason ?? "unavailable" });
-    return refusal
-      ? json({ error: refusal.reason }, refusal.status)
-      : json({ error: "unavailable" }, 503);
+          : error instanceof ReconcileUnguarded
+            ? new Refused(409, "unguarded")
+            : undefined;
+    const elapsedMs = Date.now() - started;
+    // Fixed words and numbers only: never the request, the envelope or a driver's error.
+    const detail = refusal
+      ? { reason: refusal.reason, phase, elapsedMs }
+      : { reason: "unavailable", ...causeOf(error), phase, elapsedMs };
+    boundedLog("POOL_IMPORT_COMPLETION_REFUSED", detail);
+    const { reason, ...said } = detail;
+    return json({ error: reason, ...said }, refusal ? refusal.status : 503);
   }
 }

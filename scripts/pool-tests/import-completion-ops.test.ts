@@ -9,6 +9,8 @@ import { importCompletionOpsName } from "../../src/pool/model-history/import-com
 import { importCompletionScope } from "../../src/pool/model-history/import-completion-contract.ts";
 import { digest } from "../../src/pool/backend-users.ts";
 import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
+import { HistoryTimeoutFailure } from "../../src/pool/model-history/series-deadline.ts";
+import type { HistoryDatabase } from "../../src/pool/model-history/schema.ts";
 import { pool, seriesFixture } from "./series-fixture.ts";
 
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -63,15 +65,26 @@ function lane(
     /** Through production-ops' own dispatch, with the lane's real pacing (only for no-call cases). */
     viaClient?: boolean;
     beforeCall?: () => Promise<unknown>;
+    afterCall?: () => Promise<unknown>;
+    session?: <T>(work: (db: HistoryDatabase) => Promise<T>) => Promise<T>;
   } = {},
 ) {
   let calls = 0;
   const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
     calls++;
     await options.beforeCall?.();
-    return handleImportCompletionOps(new Request(url, init), connection(schema), key, target, {
-      budgetMs: options.budgetMs ?? Number.POSITIVE_INFINITY,
-    });
+    const response = await handleImportCompletionOps(
+      new Request(url, init),
+      connection(schema),
+      key,
+      target,
+      {
+        budgetMs: options.budgetMs ?? Number.POSITIVE_INFINITY,
+        ...(options.session ? { session: options.session } : {}),
+      },
+    );
+    await options.afterCall?.();
+    return response;
   }) as typeof fetch;
   const run = (
     action: "inventory" | "migrate",
@@ -288,5 +301,142 @@ test("a source that keeps changing while it reconciles is refused after one rest
     assert.equal(receipt.completion?.reason, "source_changed");
     assert.ok(ops.calls() > 2 * reconcileRanges && ops.calls() < 3 * reconcileRanges + 3);
     assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
+  });
+});
+
+/** Index entries and heap rows read from the history table so far, by this test's own backend. */
+async function historyReads(db: HistoryDatabase) {
+  // Pending counts reach the shared statistics at this statement's end; the next read sees them.
+  await db.query("SELECT pg_stat_force_next_flush()");
+  await db.query("SELECT pg_stat_clear_snapshot()");
+  const row = (
+    await db.query(
+      `SELECT (SELECT COALESCE(sum(idx_tup_read),0) FROM pg_stat_user_indexes
+          WHERE schemaname = current_schema() AND relname LIKE 'basalt\\_model\\_requests%')
+        + (SELECT COALESCE(sum(seq_tup_read),0) FROM pg_stat_user_tables
+          WHERE schemaname = current_schema() AND relname LIKE 'basalt\\_model\\_requests%')
+        AS rows`,
+    )
+  ).rows[0]!;
+  return Number(row.rows);
+}
+
+test("each call reads a bounded share of the history table, however large the source is", async () => {
+  await seriesFixture(async ({ db, schema, client, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const [template] = await insert({ source: scope.source });
+    const size = 50_000;
+    // Synthetic copies of one row, as the bounded test makes them.
+    await client.query(
+      `INSERT INTO basalt_model_requests
+      SELECT (jsonb_populate_record(NULL::basalt_model_requests, to_jsonb(t) || jsonb_build_object(
+        'id', encode(sha256(convert_to('per-call-'||g,'UTF8')),'hex'),
+        'source_record', encode(sha256(convert_to('per-call-record-'||g,'UTF8')),'hex')))).*
+      FROM basalt_model_requests t CROSS JOIN generate_series(2,$2::int) g WHERE t.id=$1`,
+      [template!.id, size],
+    );
+    await client.query("VACUUM ANALYZE basalt_model_requests");
+    const ids = (
+      await db.query("SELECT id::text AS id FROM basalt_model_requests WHERE source=$1", [
+        scope.source,
+      ])
+    ).rows.map((row) => String(row.id));
+    const perCall: number[] = [];
+    let before = await historyReads(db);
+    // One range per call, every call in this test's own session so its reads can be counted.
+    const ops = lane(schema, {
+      budgetMs: 0,
+      session: (work) => work(db),
+      afterCall: async () => {
+        const now = await historyReads(db);
+        perCall.push(now - before);
+        before = now;
+      },
+    });
+    const plan = await ops.run("migrate", "dry-run", await requestFor(ids));
+    assert.equal(plan.reconciled, true);
+    // A range is 1/256 of the table; a call reads at most one, plus the plan's own read of none.
+    const bound = 2 * Math.ceil(size / reconcileRanges) + 64;
+    assert.ok(perCall.length > reconcileRanges);
+    assert.ok(
+      perCall.every((rows) => rows <= bound),
+      `largest call read ${Math.max(...perCall)} rows, bound ${bound}`,
+    );
+  });
+});
+
+test("an insert in replica mode still moves the change mark, so the plan goes stale", async () => {
+  await seriesFixture(async ({ db, schema, client, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source }, { source: scope.source })).map(
+      (entry) => entry.id,
+    );
+    const request = await requestFor(ids);
+    const ops = lane(schema);
+    const plan = await ops.run("migrate", "dry-run", request);
+    await client.query("SET session_replication_role = replica");
+    await insert({ source: scope.source });
+    await client.query("RESET session_replication_role");
+    const receipt = await refusal(ops.run("migrate", "apply", request, goFor(plan)));
+    assert.equal(receipt.completion?.differences?.[0]?.field, "reconciledRanges");
+    assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
+  });
+});
+
+test("without the rollup trigger enabled for every session there is no change mark, and it refuses", async () => {
+  await seriesFixture(async ({ schema, client, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source })).map((entry) => entry.id);
+    const request = await requestFor(ids);
+    for (const state of ["DISABLE", "ENABLE"]) {
+      await client.query(
+        `ALTER TABLE basalt_model_requests ${state} TRIGGER basalt_model_usage_rollup`,
+      );
+      const receipt = await refusal(lane(schema).run("migrate", "dry-run", request));
+      assert.equal(receipt.completion?.reason, "unguarded");
+      assert.equal(receipt.completion?.phase, "reconcile");
+    }
+    await client.query(
+      "ALTER TABLE basalt_model_requests ENABLE ALWAYS TRIGGER basalt_model_usage_rollup",
+    );
+    assert.equal((await lane(schema).run("migrate", "dry-run", request)).reconciled, true);
+  });
+});
+
+test("a call the pool cannot answer says why, where and after how long, in fixed words", async () => {
+  await seriesFixture(async ({ schema, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source })).map((entry) => entry.id);
+    const request = await requestFor(ids);
+    const deadline = lane(schema, {
+      session: () =>
+        Promise.reject(
+          new Error("Model history database deadline exceeded", {
+            cause: new HistoryTimeoutFailure("total_deadline"),
+          }),
+        ),
+    });
+    const timedOut = await refusal(deadline.run("migrate", "dry-run", request));
+    assert.equal(deadline.calls(), 4);
+    assert.deepEqual(
+      { ...timedOut.completion, elapsedMs: typeof timedOut.completion?.elapsedMs },
+      {
+        reason: "unavailable",
+        cause: "timeout",
+        timeout: "total_deadline",
+        phase: "request",
+        elapsedMs: "number",
+      },
+    );
+    const database = lane(schema, {
+      session: () =>
+        Promise.reject(
+          Object.assign(new Error("terminating connection, host db.example"), { code: "57P01" }),
+        ),
+    });
+    const failed = await refusal(database.run("inventory", "dry-run", request));
+    assert.equal(failed.completion?.cause, "database");
+    assert.equal(failed.completion?.sqlStateClass, "57");
+    assert.ok(!JSON.stringify(failed).includes("example"));
   });
 });
