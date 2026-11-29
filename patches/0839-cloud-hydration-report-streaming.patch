@@ -1,0 +1,117 @@
+diff --git a/apps/hosted/cloud/web/src/implementation/error-reporting.tsx b/apps/hosted/cloud/web/src/implementation/error-reporting.tsx
+--- a/apps/hosted/cloud/web/src/implementation/error-reporting.tsx
++++ b/apps/hosted/cloud/web/src/implementation/error-reporting.tsx
+@@ -4,6 +4,8 @@ import { useAtomValue } from "@effect/atom-react";
+ import { sessionAtom } from "@executor-js/hosted-web/contracts/auth";
+ import { AsyncResult } from "effect/reactivity";
+ import { useEffect } from "react";
++import { documentStillStreaming } from "@executor-js/dashboard-start/document-state";
++import { streamReportingHandler } from "./hydration-stream-report.ts";
+ 
+ export { startErrorReporting } from "./error-reporting-client.ts";
+ 
+@@ -27,5 +29,14 @@ const reportReactError = (error: unknown, info: { componentStack?: string | unde
+ export const reactErrorHandlers = {
+   onUncaughtError: reportReactError,
+   onCaughtError: reportReactError,
+-  onRecoverableError: reportReactError,
++  // A hydration mismatch also says whether the document was still streaming its values.
++  onRecoverableError: streamReportingHandler(
++    reportReactError,
++    (tag, run) =>
++      Sentry.withScope((scope) => {
++        scope.setTag(tag.name, tag.value);
++        run();
++      }),
++    documentStillStreaming,
++  ),
+ };
+diff --git a/apps/hosted/cloud/web/src/implementation/hydration-stream-report.ts b/apps/hosted/cloud/web/src/implementation/hydration-stream-report.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/hosted/cloud/web/src/implementation/hydration-stream-report.ts
+@@ -0,0 +1,84 @@
++/**
++ * A hydration mismatch (React #418) reported with whether the document was still streaming its
++ * values when React reported it. A read that rendered before its value arrived and one whose value
++ * was gone by the time it rendered both report #418. React may report a mismatch some time after it
++ * rendered, so "streaming" is conclusive (the document had not finished delivering values) while
++ * "streamed" fits either case. Any other error is reported unchanged.
++ */
++
++const hydrationMismatch = (message: string) =>
++  /^Minified React error #418\b/u.test(message) ||
++  /react\.dev\/errors\/418\b/u.test(message) ||
++  message.startsWith("Hydration failed because");
++
++/** The name of the tag a mismatch carries. */
++export const streamTag = "document_stream";
++
++export interface StreamReport {
++  readonly error: unknown;
++  readonly tag?: { readonly name: typeof streamTag; readonly value: "streaming" | "streamed" };
++}
++
++/**
++ * The report for one recoverable error. Asking whether the document still streams never fails
++ * the report: if that question throws, the error is reported as it came.
++ */
++export const streamReport = (error: unknown, streaming: () => boolean): StreamReport => {
++  const message = error instanceof Error ? error.message : String(error);
++  if (!hydrationMismatch(message)) return { error };
++  let still: boolean;
++  try {
++    still = streaming();
++  } catch {
++    return { error };
++  }
++  const reported = new Error(
++    `${message}${still ? ", reported while the document still streamed" : ", reported after the document had streamed"}`,
++    { cause: error },
++  );
++  // React raises an Error with its own stack; the report keeps that stack, not this wrapper's.
++  if (error instanceof Error && error.stack !== undefined) reported.stack = error.stack;
++  return { error: reported, tag: { name: streamTag, value: still ? "streaming" : "streamed" } };
++};
++
++/**
++ * React's recoverable-error handler around `report`: a mismatch is reported inside `tagged`, a
++ * scope that carries its tag, and everything else as it came. React calls this without catching,
++ * and a throw would drop the rest of that commit's errors, so nothing here throws: a report that
++ * fails goes to `failed` (the console unless given), and a scope that fails reports the error once,
++ * as it came.
++ */
++export const streamReportingHandler =
++  <Info>(
++    report: (error: unknown, info: Info) => void,
++    tagged: (tag: NonNullable<StreamReport["tag"]>, run: () => void) => void,
++    streaming: () => boolean,
++    failed: (failure: unknown, error: unknown) => void = (failure, error) =>
++      console.error("Reporting a recoverable error failed", failure, error),
++  ) =>
++  (error: unknown, info: Info) => {
++    const send = (value: unknown) => {
++      try {
++        report(value, info);
++      } catch (failure) {
++        failed(failure, value);
++      }
++    };
++    let built: StreamReport;
++    try {
++      built = streamReport(error, streaming);
++    } catch {
++      built = { error };
++    }
++    const { tag } = built;
++    if (tag === undefined) return send(built.error);
++    let reported = false;
++    try {
++      tagged(tag, () => {
++        reported = true;
++        send(built.error);
++      });
++    } catch {
++      if (!reported) send(error);
++    }
++  };

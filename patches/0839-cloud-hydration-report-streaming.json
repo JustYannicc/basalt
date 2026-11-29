@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-cloud-hydration-report-streaming",
+  "file": "0839-cloud-hydration-report-streaming.patch",
+  "content_sha256": "0deb445b27e419c0593e051e7484ec752f3e37658ead8f775e58eeb5d8f9fbbd",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}
