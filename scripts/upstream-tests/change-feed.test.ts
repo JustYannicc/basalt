@@ -16,8 +16,9 @@ import {
   summaryController,
   summaryShown,
   type SummaryQuery,
-  type SummarySnapshot,
+  type SummaryParts,
 } from "../../apps/pool/ui/summary-controller.ts";
+import { noParts } from "../../apps/pool/ui/summary-draw.ts";
 import { defaultRange, rangeKey } from "../../apps/pool/ui/summary-model.ts";
 import type { PoolApi } from "../../apps/pool/ui/api.ts";
 
@@ -1453,9 +1454,8 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     red.push(`${kind} ${line}`);
   };
   let view: PoolState = initialPoolState;
-  let snapshot: SummarySnapshot | undefined;
+  let parts: SummaryParts = noParts;
   let reading: object | undefined;
-  let failed: { query: SummaryQuery; message: string } | undefined;
   const okValue = (value: unknown) => {
     const result = value as { ok?: boolean; value?: Partial<Truth> } | undefined;
     return result?.ok === true ? result.value : undefined;
@@ -1468,9 +1468,9 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   const summaries = summaryController({
     range: defaultRange,
     now: () => Date.now(),
-    setSnapshot: (update) => {
-      snapshot = typeof update === "function" ? update(snapshot) : update;
-      const value = snapshot?.value;
+    setParts: (next) => {
+      parts = next;
+      const value = summaryShown(query, parts, reading).state;
       // COHERENCE: capacity is never drawn beside usage read under other members or accounts.
       const capacity = authorityOf(okValue(value?.capacity));
       const beside = authorityOf(okValue(value?.personal) ?? okValue(value?.summary));
@@ -1483,9 +1483,6 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     setReading: (update) => {
       reading = typeof update === "function" ? update(reading) : update;
     },
-    setFailed: (next) => {
-      failed = next;
-    },
   });
   let query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
   const stopView = views.start();
@@ -1497,7 +1494,7 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   /** What the page draws now; a member's page draws their own usage and no capacity. */
   const screen = (): Record<string, Panel> => {
     const pool = poolShown(view);
-    const usage = summaryShown(query, snapshot, reading, failed);
+    const usage = summaryShown(query, parts, reading);
     // The "couldn't confirm" line speaks for what is drawn; a panel with nothing drawn says it
     // could not be read itself.
     const banner = usage.failed !== undefined;

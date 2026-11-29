@@ -64,7 +64,6 @@ export function poolViewController(
       if (!mounted || id !== latest) return;
       // Keep the last accepted view, and say it may be behind.
       const reason = retryReason(error);
-      if (reason === undefined) return;
       // A read parked by hiding resumes after the foreground handshake; nothing failed.
       if (reason === "hidden") {
         setState((previous) => ({ ...previous, updating: false }));
