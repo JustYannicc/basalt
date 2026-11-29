@@ -303,7 +303,9 @@ export function poolWorkerIdentity(root: string) {
   const unseen = new Set(inputs.unseen);
   const entries = poolWorkerLockEntries(root, inputs.packages, unseen);
   const hash = createHash("sha256");
-  for (const path of [...inputs.files, poolWorkerCompatibilityModule])
+  const compatibility = existsSync(join(root, poolWorkerCompatibilityModule));
+  if (!compatibility) unseen.add(poolWorkerCompatibilityModule);
+  for (const path of [...inputs.files, ...(compatibility ? [poolWorkerCompatibilityModule] : [])])
     hash
       .update(path)
       .update("\0")
@@ -312,13 +314,31 @@ export function poolWorkerIdentity(root: string) {
   hash.update("packages\0");
   for (const entry of entries) hash.update(entry).update("\0");
   if (unseen.size) {
+    // Every time it is taken, so a revision that moves with each release is never mistaken for one
+    // that follows content.
+    console.warn(
+      `POOL_WORKER_REVISION_UNSEEN ${JSON.stringify({ count: unseen.size, unseen: [...unseen].sort() })}`,
+    );
     if (!existsSync(join(root, releaseModule)))
       throw new Error(
         `The pool Worker's revision cannot see ${[...unseen].join("; ")}, and no release commit is prepared to stand in for it`,
       );
     hash.update("unseen\0").update(readFileSync(join(root, releaseModule)));
   }
-  return { revision: hash.digest("hex"), unseen: [...unseen].sort() };
+  const revision = hash.digest("hex");
+  return {
+    revision,
+    unseen: [...unseen].sort(),
+    from: unseen.size ? "commit" : "content",
+  } as const;
+}
+
+/** The line every release plan prints: which identity the pool Worker it would upload has. */
+export function poolWorkerIdentityLine(root: string) {
+  const { revision, unseen, from } = poolWorkerIdentity(root);
+  return from === "content"
+    ? `Pool Worker identity: content, revision ${revision}`
+    : `Pool Worker identity: commit, because the revision cannot see ${unseen.length} input(s): ${unseen.slice(0, 3).join("; ")}${unseen.length > 3 ? "; ..." : ""}`;
 }
 
 /** The 40-hex code candidate the controller and its cells record, derived from the revision alone. */
@@ -339,12 +359,18 @@ const revisionSource = (revision: string) =>
 /** The exact module preparation writes; the connector source check compares against it. */
 export const poolWorkerRevisionSource = (root: string) => revisionSource(poolWorkerRevision(root));
 
-/** Run after every generated input the Worker imports. */
+/**
+ * Run after every generated input the Worker imports and every install it bundles from. A revision
+ * that can't see an input stops preparation: once the installs are done no preparation has a
+ * reason to take the fallback, and one that did would drain the controller on every release while
+ * the identity looked like content.
+ */
 export function writePoolWorkerRevision(root: string, upstream: string): string {
   const { revision, unseen } = poolWorkerIdentity(root);
-  // Loud, because the revision then moves with every release and each one drains the controller.
   if (unseen.length)
-    console.warn(`POOL_WORKER_REVISION_UNSEEN ${JSON.stringify({ count: unseen.length, unseen })}`);
+    throw new Error(
+      `The pool Worker's revision cannot see ${unseen.join("; ")}: install what it imports, or teach the revision to follow it`,
+    );
   const target = join(upstream, poolWorkerRevisionPath);
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, revisionSource(revision));

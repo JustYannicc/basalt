@@ -4,6 +4,8 @@ import { openDeploymentReadiness, bounded } from "./database-budget-readiness.ts
 import { handleDeploymentReadiness } from "../src/pool/deployment-readiness.ts";
 const target = { candidate: "a".repeat(40), workerInput: "b".repeat(64), imageHash: "1234abcd" };
 const key = "c".repeat(64);
+// The upload the answering entrypoint runs; a ready controller runs the same one.
+const upload = "11111111-1111-4111-8111-111111111111";
 
 test("the release command uses only the signed private service and strips extra receipt fields", async () => {
   let disposals = 0,
@@ -18,16 +20,24 @@ test("the release command uses only the signed private service and strips extra 
         POOL_OPERATIONS: {
           async fetch(request) {
             assert.equal(new URL(request.url).pathname, "/deployment-readiness");
-            return handleDeploymentReadiness(request, target, key, async () => {
-              warms++;
-              return {
-                ...target,
-                desiredRevisionMatch: true,
-                instanceId: "e".repeat(64),
-                bootId: "fixture-boot",
-                readyAt: Date.now(),
-              };
-            });
+            return handleDeploymentReadiness(
+              request,
+              target,
+              key,
+              async () => {
+                warms++;
+                return {
+                  ...target,
+                  desiredRevisionMatch: true,
+                  instanceId: "e".repeat(64),
+                  version: upload,
+                  bootId: "fixture-boot",
+                  readyAt: Date.now(),
+                };
+              },
+              Date.now,
+              upload,
+            );
           },
         },
       },

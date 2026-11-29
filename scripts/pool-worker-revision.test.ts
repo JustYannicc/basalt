@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   poolWorkerCandidateOf,
   poolWorkerIdentity,
+  poolWorkerIdentityLine,
   poolWorkerRevision,
   poolWorkerRevisionModule,
   poolWorkerSources,
@@ -179,7 +180,8 @@ test("a release commit the Worker doesn't import leaves the revision as it was",
   }
 });
 
-test("an import the revision cannot follow makes it move with every release: it fails closed", () => {
+test("an import the revision cannot follow makes it move with every release: it fails closed", (context) => {
+  const warned = context.mock.method(console, "warn", () => {});
   const stamp = ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
   const unseen = {
     ...worker,
@@ -192,6 +194,15 @@ test("an import the revision cannot follow makes it move with every release: it 
   try {
     const first = poolWorkerIdentity(root);
     assert.deepEqual(first.unseen, ["src/pool/lazy.ts: not-installed"]);
+    assert.equal(first.from, "commit");
+    // Each time it is taken it says why.
+    assert.deepEqual(warned.mock.calls.at(-1)?.arguments, [
+      `POOL_WORKER_REVISION_UNSEEN ${JSON.stringify({ count: 1, unseen: ["src/pool/lazy.ts: not-installed"] })}`,
+    ]);
+    assert.equal(
+      poolWorkerIdentityLine(root),
+      "Pool Worker identity: commit, because the revision cannot see 1 input(s): src/pool/lazy.ts: not-installed",
+    );
     writeFileSync(join(root, stamp), `export const productionOpsRelease = "${"b".repeat(40)}";\n`);
     assert.notEqual(poolWorkerRevision(root), first.revision);
   } finally {
@@ -203,5 +214,39 @@ test("an import the revision cannot follow makes it move with every release: it 
     assert.throws(() => poolWorkerRevision(bare), /cannot see/);
   } finally {
     rmSync(bare, { recursive: true, force: true });
+  }
+});
+
+test("preparation stops when the revision can't see what the Worker bundles, and says why", (context) => {
+  const warned = context.mock.method(console, "warn", () => {});
+  const stamp = ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
+  // The packages the Worker imports aren't installed: as preparation saw them before its installs.
+  const { "node_modules/effect": _effect, ...files } = withPackages;
+  const root = checkout({
+    ...files,
+    [stamp]: `export const productionOpsRelease = "${"a".repeat(40)}";\n`,
+  });
+  try {
+    assert.throws(
+      () => writePoolWorkerRevision(root, join(root, ".upstream")),
+      /cannot see src\/pool\/route\.ts: apps\/tools; src\/pool\/route\.ts: effect/,
+    );
+    assert.match(String(warned.mock.calls[0]?.arguments[0]), /^POOL_WORKER_REVISION_UNSEEN /);
+    // Nothing was written that a release could deploy.
+    assert.throws(() => readFileSync(join(root, poolWorkerRevisionModule), "utf8"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a plan's identity line says content and the revision when the revision sees everything", () => {
+  const root = checkout(worker);
+  try {
+    assert.equal(
+      poolWorkerIdentityLine(root),
+      `Pool Worker identity: content, revision ${poolWorkerRevision(root)}`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

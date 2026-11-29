@@ -17,10 +17,13 @@ import {
 const target = { candidate: "a".repeat(40), workerInput: "b".repeat(64), imageHash: "1234abcd" };
 const key = "c".repeat(64);
 const instanceId = "e".repeat(64);
+// The upload the answering entrypoint runs; a ready controller runs the same one.
+const upload = "11111111-1111-4111-8111-111111111111";
 const runtime = {
   ...target,
   desiredRevisionMatch: true as const,
   instanceId,
+  version: upload,
   bootId: "boot",
   readyAt: 120_000,
 };
@@ -93,6 +96,7 @@ test("readiness waits while the controller object still runs the previous releas
       ...target,
       candidate: runtimeCalls < 3 ? "0".repeat(40) : target.candidate,
       instanceId,
+      version: upload,
     });
     const result = await runDatabaseBudgetCommand(source(path), ["--ready"], {
       now: time.now,
@@ -104,11 +108,18 @@ test("readiness waits while the controller object still runs the previous releas
             env: {
               POOL_OPERATIONS: {
                 fetch: (request) =>
-                  handleDeploymentReadiness(request, target, key, async (phase) => {
-                    if (phase === "adoption") return identity();
-                    runtimeCalls++;
-                    return { ...runtime, ...identity() };
-                  }),
+                  handleDeploymentReadiness(
+                    request,
+                    target,
+                    key,
+                    async (phase) => {
+                      if (phase === "adoption") return identity();
+                      runtimeCalls++;
+                      return { ...runtime, ...identity() };
+                    },
+                    Date.now,
+                    upload,
+                  ),
               },
             },
             dispose: async () => {},
@@ -375,7 +386,14 @@ test("a readiness bridge that fails is opened again inside the deadline, and rea
           (request) => {
             // The first bridge fails in the bridge itself; a fresh one reaches the Worker.
             if (first) throw new Error("Private operations Node bridge exited");
-            return handleDeploymentReadiness(request, target, key, async () => ({ ...runtime }));
+            return handleDeploymentReadiness(
+              request,
+              target,
+              key,
+              async () => ({ ...runtime }),
+              Date.now,
+              upload,
+            );
           },
           () => closed++,
         )(options);
@@ -488,7 +506,14 @@ test("a fresh readiness bridge that fails to open is tried again inside the dead
         return over(
           (request) => {
             if (first) throw new Error("Private operations Node bridge exited");
-            return handleDeploymentReadiness(request, target, key, async () => ({ ...runtime }));
+            return handleDeploymentReadiness(
+              request,
+              target,
+              key,
+              async () => ({ ...runtime }),
+              Date.now,
+              upload,
+            );
           },
           () => {},
         )(options);

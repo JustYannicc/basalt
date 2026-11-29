@@ -868,6 +868,18 @@ try {
           yield* Effect.promise(() =>
             summary(["Why the rows plan:", ...reasons.map((reason) => `- ${reason}`)].join("\n")),
           );
+          // Which identity the pool Worker has, content or the commit fallback, in every plan.
+          const { poolWorkerIdentityLine } = yield* Effect.promise(
+            () => import("../pool-worker-revision.ts"),
+          );
+          const identity = (() => {
+            try {
+              return poolWorkerIdentityLine(root);
+            } catch {
+              return "Pool Worker identity: could not be read for this plan.";
+            }
+          })();
+          yield* Effect.promise(() => summary(identity));
           return { snapshot, digest, planned };
         }
         if (command === "apply" && values["plan-digest"] !== digest)
