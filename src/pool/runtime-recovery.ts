@@ -43,6 +43,10 @@ export const recoveryReplyMarginMs = 15_000;
  * - The readiness retry, 1 s: counted; a fixed timer between failed reads, so it cannot grow.
  * - The margin: counted, not enforced, for the untimed platform calls above.
  * A wait added to the path belongs here; the recovery reply test walks the path at these limits.
+ *
+ * For the workflow it is a reporting wait only: how long it waits before it reports, never what
+ * decides whether recovery may go on. The Worker decides that from the receipt, and a started
+ * receipt older than this bound can't still be running, so it expires (`readRecoveryReceipt`).
  */
 export const legacyRestartReplyMs =
   recoveryApprovalSkewMs +

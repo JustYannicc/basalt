@@ -176,6 +176,8 @@ export async function runReviewedRecovery(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ envelope }),
+        // Only how long this run waits before it reports. A reply past it reads as unconfirmed;
+        // whether recovery may go on stays the Worker's, decided from the receipt.
         signal: AbortSignal.timeout(legacyRestartReplyMs),
       }),
     );
