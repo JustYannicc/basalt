@@ -136,6 +136,9 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
         firstFailure = record.call;
         halt.abort();
       }
+      // The time between one worker's calls; a stop or the run's end cuts it short.
+      if (shape.thinkMs > 0 && !halt.signal.aborted)
+        await clock.sleep(Math.min(shape.thinkMs, end - clock.now()), halt.signal);
     }
   };
   await Promise.all(
@@ -254,7 +257,7 @@ export function summaryLines(run: LoadRun, shape: LoadShape): string[] {
     ? `${shape.ramp.from}+${shape.ramp.step}/${shape.ramp.intervalMs / 1_000}s`
     : "none";
   lines.push(
-    `load shape concurrency=${shape.concurrency} duration_s=${shape.durationMs / 1_000} ramp=${ramp} calls=${shape.calls ?? "unbounded"} mix=${shape.mix.map((kind) => `${kind.name}:${kind.weight}`).join(",")}`,
+    `load shape concurrency=${shape.concurrency} think_s=${shape.thinkMs / 1_000} duration_s=${shape.durationMs / 1_000} ramp=${ramp} calls=${shape.calls ?? "unbounded"} mix=${shape.mix.map((kind) => `${kind.name}:${kind.weight}`).join(",")}`,
   );
   return lines;
 }
