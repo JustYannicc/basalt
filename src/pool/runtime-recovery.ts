@@ -14,6 +14,12 @@ export {
   type RecoveryApproval,
   type RecoveryDrift,
 } from "./recovery-approval.ts";
+
+/** Storage, the operations bridge and the stop's own `destroy()`, around the waits below. */
+export const recoveryReplyMarginMs = 15_000;
+/** How long the legacy recovery workflow waits for a restart's reply. */
+export const legacyRestartReplyMs = 195_000;
+
 export interface RecoveryReceipt {
   operationId: string;
   instanceId: string;

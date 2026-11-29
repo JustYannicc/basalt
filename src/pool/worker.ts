@@ -137,7 +137,7 @@ import { endpointMetadata } from "./model-history/record.ts";
 import { RuntimeProtection } from "./runtime-protection.ts";
 import { readRuntimeHealth } from "./runtime-health.ts";
 import { containerAnswer } from "./controller-unsent.ts";
-import { readinessReadMs } from "./runtime-slots/forced-restart-timing.ts";
+import { readinessReadMs, runtimeStatusReadMs } from "./runtime-slots/forced-restart-timing.ts";
 import { captureAllowanceExpiry, captureError } from "../telemetry/sentry.ts";
 import { brand } from "../../brand.ts";
 import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
@@ -387,7 +387,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
           return readRuntimeHealth(
             ctx.container.getTcpPort(8318),
             env.POOL_MANAGEMENT_KEY,
-            AbortSignal.timeout(2_000),
+            AbortSignal.timeout(runtimeStatusReadMs),
           );
         },
         restart: (beforeStop) =>
