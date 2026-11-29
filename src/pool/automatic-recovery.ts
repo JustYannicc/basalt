@@ -27,7 +27,7 @@ const Attempt = Schema.Struct({
   operationId: uuid,
   instanceId: hex,
   at: timestamp,
-  status: Schema.Literals(["started", "ready", "failed"]),
+  status: Schema.Literals(["started", "ready", "failed", "expired"]),
 });
 const Budget = Schema.Struct({ lastAt: timestamp, attempts: Schema.Array(Attempt) });
 export type AutomaticBudget = typeof Budget.Type;
@@ -77,6 +77,10 @@ export function consumeAutomaticAttempt(
     throw new Error("automatic-recovery-already-consumed");
   if (state.attempts.some((a) => a.status === "started"))
     throw new Error("automatic-recovery-uncertain");
+  // Both limits count every attempt in the day whatever it ended as, an expired one too. A
+  // receipt expires minutes after its start, well inside the half hour, so restarts that resets
+  // keep cutting off follow each other at least half an hour apart on one instance, and the
+  // third in a rolling day ends the run until the oldest leaves the day.
   const recent = state.attempts.filter((a) => now - a.at < day);
   if (recent.some((a) => a.instanceId === target.instanceId && now - a.at < 30 * minute))
     throw new Error("automatic-recovery-cooldown");
@@ -87,13 +91,16 @@ export function consumeAutomaticAttempt(
 export function finishAutomaticAttempt(
   retained: unknown,
   operationId: string,
-  status: "ready" | "failed",
+  status: "ready" | "failed" | "expired",
 ): AutomaticBudget {
   const state = decodeAutomaticBudget(retained);
   if (!state.attempts.some((a) => a.operationId === operationId))
     throw new Error("automatic-recovery-unknown-operation");
+  // Only a started attempt closes, so an outcome that arrives after its expiry can't reopen it.
   return {
     ...state,
-    attempts: state.attempts.map((a) => (a.operationId === operationId ? { ...a, status } : a)),
+    attempts: state.attempts.map((a) =>
+      a.operationId === operationId && a.status === "started" ? { ...a, status } : a,
+    ),
   };
 }

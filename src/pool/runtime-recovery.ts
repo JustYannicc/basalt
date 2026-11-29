@@ -57,7 +57,7 @@ export interface RecoveryReceipt {
   operationId: string;
   instanceId: string;
   imageHash: string;
-  status: "started" | "ready" | "failed";
+  status: "started" | RecoveryOutcome;
   startedAt: number;
   finishedAt?: number;
   bootId?: string;
@@ -65,9 +65,35 @@ export interface RecoveryReceipt {
   previousBootId?: string;
   failure?: "restart-failed" | "boot-unchanged";
 }
+export type RecoveryOutcome = "ready" | "failed" | "expired";
 interface RecoveryStorage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: RecoveryReceipt): Promise<void>;
+}
+const receiptKey = (id: string) => `runtime-recovery-v1:${id}`;
+
+/**
+ * Every read that decides something from a receipt comes through here. A started receipt whose
+ * whole path has run out since it started can't still be running: a reset or a deploy took its
+ * restart, and with it the only write that would have ended it. It ends as `expired`, its own
+ * outcome, once; only `started` becomes `expired`, and a later outcome never replaces it (`run`).
+ * The stopped path's receipts share these keys but not this path's bound, so they read as stored.
+ */
+export async function readRecoveryReceipt(storage: RecoveryStorage, id: string, now: number) {
+  const key = receiptKey(id);
+  const receipt = await storage.get<RecoveryReceipt & { action?: unknown }>(key);
+  if (
+    receipt?.status !== "started" ||
+    receipt.action !== undefined ||
+    !(now - receipt.startedAt > legacyRestartReplyMs)
+  )
+    return receipt;
+  const expired: RecoveryReceipt = { ...receipt, status: "expired" };
+  await storage.put(key, expired);
+  console.warn("POOL_RECOVERY_RECEIPT_EXPIRED", {
+    operationId: operationId.test(id) ? id : "invalid",
+  });
+  return expired;
 }
 interface RecoveryRuntime {
   instanceId: string;
@@ -80,7 +106,7 @@ interface RecoveryRuntime {
 interface AutomaticRecovery {
   check(approval: AutomaticApproval): Promise<void>;
   consume(approval: AutomaticApproval): Promise<void>;
-  finish(operationId: string, status: "ready" | "failed"): Promise<void>;
+  finish(operationId: string, status: RecoveryOutcome): Promise<void>;
 }
 
 /** A durable started receipt consumes the approval even if the object loses the restart result. */
@@ -107,7 +133,7 @@ export class RuntimeRecovery {
     const running = this.runtime.running();
     const health = running ? await this.runtime.status().catch(() => undefined) : undefined;
     const receipt =
-      id === undefined ? undefined : await this.storage.get<RecoveryReceipt>(this.key(id));
+      id === undefined ? undefined : await readRecoveryReceipt(this.storage, id, this.now());
     return {
       instanceId: this.runtime.instanceId,
       imageHash: this.runtime.imageHash,
@@ -137,8 +163,8 @@ export class RuntimeRecovery {
           }));
         throw new RecoveryRefused(409, approval.action !== "restart" ? drift : undefined);
       }
-      const key = this.key(approval.operationId);
-      const previous = await this.storage.get<RecoveryReceipt>(key);
+      const key = receiptKey(approval.operationId);
+      const previous = await readRecoveryReceipt(this.storage, approval.operationId, this.now());
       if (previous) {
         if (
           approval.action !== "restart" &&
@@ -196,7 +222,7 @@ export class RuntimeRecovery {
         await this.storage.put(key, started);
         consumed = true;
       };
-      let receipt: RecoveryReceipt;
+      let receipt: RecoveryReceipt & { status: RecoveryOutcome };
       try {
         // Every route's guard runs inside the lifecycle, after any warm in flight and directly
         // before its stop, so no stop runs on an approval that expired while it waited.
@@ -219,20 +245,19 @@ export class RuntimeRecovery {
           failure: "restart-failed",
         };
       }
-      await this.storage.put(key, receipt);
+      // An outcome that arrives after a reader expired the receipt loses to the expiry, and its
+      // attempt closes the same way. Only this read stands between the check and the write: on
+      // Durable Object storage the input gate holds every other event off while the read runs,
+      // and the write lands in the object's cache as it is called, so nothing expires it between.
+      const stored = await this.storage.get<RecoveryReceipt>(key);
+      if (stored?.status === "expired") receipt = { ...stored, status: "expired" };
+      else await this.storage.put(key, receipt);
       if (approval.action === "restart-automatic")
-        await this.automatic!.finish(
-          approval.operationId,
-          receipt.status === "ready" ? "ready" : "failed",
-        );
+        await this.automatic!.finish(approval.operationId, receipt.status);
       return receipt;
     });
     this.pending = result.catch(() => {});
     return result;
-  }
-
-  private key(id: string) {
-    return `runtime-recovery-v1:${id}`;
   }
 }
 
