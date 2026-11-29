@@ -1,11 +1,13 @@
 diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
+index 7b565719f..c611ec89a 100644
 --- a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
 +++ b/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
-@@ -1,6 +1,11 @@
+@@ -1,7 +1,12 @@
  import { GroupDatabase } from "@executor-js/hosted-server/groups";
 -import { Console, Effect, Schema } from "effect";
 +import { Console, Effect, Exit, Schema } from "effect";
  import { createHash, randomUUID } from "node:crypto";
+ import { jobCompleted, jobFailedWith } from "../contracts/job-outcome.ts";
 +import {
 +  poolOwnershipLine,
 +  readPoolPopulation,
@@ -14,7 +16,7 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
  
  // No caller supplies SQL or a selector. JSON projections stop at known identifier leaves.
  const queries = {
-@@ -61,6 +66,8 @@ class InventoryUnavailable extends Schema.TaggedError<InventoryUnavailable>()(
+@@ -62,6 +67,8 @@ class InventoryUnavailable extends Schema.TaggedError<InventoryUnavailable>()(
  /** A separate internal job never initializes the SDK or enters mutating data steps. */
  export const reportHostPoolInventory = Effect.gen(function* () {
    const run = randomUUID();
@@ -23,7 +25,7 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
    const report = yield* Effect.gen(function* () {
      const sql = yield* Effect.flatten(GroupDatabase);
      return yield* sql.withTransaction(
-@@ -92,6 +99,7 @@ export const reportHostPoolInventory = Effect.gen(function* () {
+@@ -93,6 +100,7 @@ export const reportHostPoolInventory = Effect.gen(function* () {
          const report = { snapshot: identity[0].snapshot, sections };
          if (Buffer.byteLength(JSON.stringify(report)) > 120_000)
            return yield* new InventoryUnavailable();
@@ -31,15 +33,15 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
          return report;
        }),
      );
-@@ -110,6 +118,7 @@ export const reportHostPoolInventory = Effect.gen(function* () {
+@@ -113,6 +121,7 @@ export const reportHostPoolInventory = Effect.gen(function* () {
          migrationGo: false,
        }),
      );
 +    yield* Console.info(poolOwnershipLine(undefined, run, undefined));
-     return;
+     return report.outcome;
    }
    const json = JSON.stringify(report.report);
-@@ -140,4 +149,19 @@ export const reportHostPoolInventory = Effect.gen(function* () {
+@@ -143,5 +152,20 @@ export const reportHostPoolInventory = Effect.gen(function* () {
        migrationGo: false,
      }),
    );
@@ -58,9 +60,11 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
 +      ),
 +    ),
 +  );
+   return jobCompleted;
  }).pipe(Effect.withTracerEnabled(false));
 diff --git a/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts b/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
 new file mode 100644
+index 000000000..53778f959
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
 @@ -0,0 +1,189 @@
@@ -254,6 +258,7 @@ new file mode 100644
 +  });
 +}
 diff --git a/apps/hosted/server/src/implementation/pool-defaults.ts b/apps/hosted/server/src/implementation/pool-defaults.ts
+index e5a02deb0..6c8fa1148 100644
 --- a/apps/hosted/server/src/implementation/pool-defaults.ts
 +++ b/apps/hosted/server/src/implementation/pool-defaults.ts
 @@ -65,7 +65,8 @@ const repairPoolAccess = (
@@ -267,6 +272,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-defaults.ts b/apps/hoste
    commit: null,
  };
 diff --git a/apps/hosted/server/src/implementation/pool-organization.ts b/apps/hosted/server/src/implementation/pool-organization.ts
+index 9651ea245..86fe3c8fa 100644
 --- a/apps/hosted/server/src/implementation/pool-organization.ts
 +++ b/apps/hosted/server/src/implementation/pool-organization.ts
 @@ -17,14 +17,16 @@ const Read = Schema.Struct({

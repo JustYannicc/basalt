@@ -14,6 +14,7 @@
     "patches/0309-normalized-container-resources.*",
     "patches/0311-container-publication-outputs.*",
     "patches/0329-declared-container-instances.*",
+    "patches/0378-dashboard-render-lifetime-diagnostics.*",
     "scripts/release/**",
     "scripts/release-merge/main-candidate.ts",
     "scripts/pool-fleet/**",
@@ -131,7 +132,15 @@
     "scripts/failure/redact.ts",
     "scripts/upstream-cache.ts",
     "scripts/upstream-tests/pool-framework.test.ts",
-    "scripts/worker-startup-tests/*.test.ts"
+    "scripts/worker-startup-tests/*.test.ts",
+    "scripts/framework-registry-build.ts",
+    "scripts/framework-provenance.ts",
+    "scripts/framework-artifacts.ts",
+    "patches/0254-compiler-result-cache.*",
+    "patches/0476-framework-provenance-admission.*",
+    "patches/0615-closed-retained-builds.*",
+    "patches/0616-qualified-framework-registry.*",
+    "patches/0626-app-pages-api-revision-bundle.*"
   ],
   "cuts": [
     {
@@ -161,6 +170,10 @@
     {
       "path": ".upstream/apps/hosted/cloud/src/app-ui.ts",
       "why": "The AppPages Worker's entry, which the stack imports to declare it: deployed code, whose changes show as that Worker's plan row."
+    },
+    {
+      "path": "scripts/upstream-tests/*.build-proof.ts",
+      "why": "Proofs the build runs against the framework it just built: a failing proof stops the release, and nothing a proof imports reaches what the release deploys."
     }
   ],
   "decided": [

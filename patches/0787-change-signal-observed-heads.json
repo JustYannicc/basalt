@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-change-signal-observed-heads",
+  "file": "0787-change-signal-observed-heads.patch",
+  "content_sha256": "a3240858f5355cec9456f0d81d683912d19d2559289e590e37daa79d0c60b7ae",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}

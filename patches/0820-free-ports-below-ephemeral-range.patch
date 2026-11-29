@@ -1,22 +1,21 @@
 diff --git a/e2e/support/ports.ts b/e2e/support/ports.ts
+index 4c8e2f45b..57912e574 100644
 --- a/e2e/support/ports.ts
 +++ b/e2e/support/ports.ts
 @@ -1,6 +1,8 @@
  /** Scoped loopback listeners for isolated ports and real bind-conflict fixtures. */
  import { connect, createServer, type Socket } from "node:net";
--import { Effect } from "effect";
+-import { Effect, Option, Random } from "effect";
 +import * as NodeServices from "@effect/platform-node/NodeServices";
 +import { Effect, FileSystem, Random } from "effect";
 +import { ChildProcess, ChildProcessSpawner } from "effect/process";
  import { driver } from "./platform.ts";
  
  /**
-@@ -28,8 +30,105 @@ export const holdPort = (port: number, onConnection?: (socket: Socket) => void)
+@@ -28,22 +30,104 @@ export const holdPort = (port: number, onConnection?: (socket: Socket) => void)
      );
    });
  
--/** Ask the OS for an available port and release it before returning. */
--export const freePort = Effect.scoped(holdPort(0));
 +const readEphemeralPorts = Effect.gen(function* () {
 +  const processes = yield* ChildProcessSpawner.ChildProcessSpawner;
 +  const numbers = (text: string) => (text.match(/\d+/gu) ?? []).map(Number);
@@ -77,16 +76,23 @@ diff --git a/e2e/support/ports.ts b/e2e/support/ports.ts
 +    : Effect.succeed(ephemeral),
 +);
 +
-+/**
+ /**
+- * Where `freePort` looks: below the ephemeral ranges of Linux (32768-60999), macOS and Windows
+- * (49152-65535). The OS hands ephemeral ports to every socket that binds port zero or connects
+- * out, so a port it chose and this run released can go to another socket, such as one of the
+- * loopback connections a starting Cloud makes by the thousand, before the server it was meant
+- * for binds it. Only explicit binds take ports in this range.
 + * The ports a picker may use: up to 16384 just below the ephemeral range, and everything above
 + * it. Some hosts widen the range to start at 1024, which leaves only the ports above it.
-+ */
+  */
+-const isolatedPorts = { from: 20_000, to: 32_767 } as const;
 +export const pickablePorts = (range: { readonly first: number; readonly last: number }) =>
 +  [
 +    { from: Math.max(1024, range.first - 16_384), to: range.first },
 +    { from: Math.max(1024, range.last + 1), to: 65_536 },
 +  ].filter((window) => window.to > window.from);
-+
+ 
+-/** A loopback port that is free now and that the OS will not hand out, released before returning. */
 +const handedOut = new Set<number>();
 +
 +/**
@@ -96,7 +102,10 @@ diff --git a/e2e/support/ports.ts b/e2e/support/ports.ts
 + * telemetry collector; a port outside the range goes only to a bind that names it. No port is
 + * handed out twice, so two picks in one process never collide.
 + */
-+export const freePort = Effect.gen(function* () {
+ export const freePort = Effect.gen(function* () {
+-  for (let attempt = 0; attempt < 100; attempt++) {
+-    const port = yield* Random.nextIntBetween(isolatedPorts.from, isolatedPorts.to);
+-    if (Option.isSome(yield* Effect.option(Effect.scoped(holdPort(port))))) return port;
 +  const windows = pickablePorts(yield* ephemeralPorts);
 +  const size = windows.reduce((total, window) => total + window.to - window.from, 0);
 +  if (size === 0) return yield* Effect.die("The ephemeral port range leaves no port outside it");
@@ -113,9 +122,9 @@ diff --git a/e2e/support/ports.ts b/e2e/support/ports.ts
 +    if (held._tag === "None") continue;
 +    handedOut.add(port);
 +    return port;
-+  }
+   }
+-  return yield* Effect.die(new Error("No free loopback port outside the ephemeral range"));
 +  return yield* Effect.die("No free port outside the ephemeral range after 100 tries");
-+});
+ });
  
  /**
-  * A loopback port that refuses connections until the owning scope closes. A port released by

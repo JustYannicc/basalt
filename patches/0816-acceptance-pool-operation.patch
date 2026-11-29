@@ -1,15 +1,16 @@
 diff --git a/apps/hosted/cloud/src/implementation/auth-options.ts b/apps/hosted/cloud/src/implementation/auth-options.ts
+index 593ccaa8b..6052717b9 100644
 --- a/apps/hosted/cloud/src/implementation/auth-options.ts
 +++ b/apps/hosted/cloud/src/implementation/auth-options.ts
-@@ -31,6 +31,7 @@ import { cloudSsoPolicy, ssoVerifiedEmail } from "./sso-policy.ts";
- import { chatGptSettings, chatGptSignIn } from "./chatgpt-sign-in.ts";
+@@ -32,6 +32,7 @@ import { chatGptSettings, chatGptSignIn } from "./chatgpt-sign-in.ts";
  import { cloudMemberLimit } from "./member-limit.ts";
+ import { v1HandoffSessions } from "./v1-session-handoff.ts";
  import { CurrentProductBrand } from "@executor-js/utils/product-brand";
 +import { isAcceptanceUser } from "@executor-js/hosted-server/acceptance-pool";
  
  /** The better-auth endpoint that creates accounts from a verified email code. */
  const emailCodeSignInPath = "/sign-in/email-otp";
-@@ -213,10 +214,13 @@ export const cloudAuthOptions = (
+@@ -214,10 +215,13 @@ export const cloudAuthOptions = (
      databaseHooks: {
        account: {
          create: {
@@ -26,7 +27,7 @@ diff --git a/apps/hosted/cloud/src/implementation/auth-options.ts b/apps/hosted/
          },
          update: {
            before: async (account, context) =>
-@@ -268,6 +272,8 @@ export const cloudAuthOptions = (
+@@ -269,6 +273,8 @@ export const cloudAuthOptions = (
              });
            },
            before: async (session, context) => {
@@ -36,6 +37,7 @@ diff --git a/apps/hosted/cloud/src/implementation/auth-options.ts b/apps/hosted/
              const user = await context.context.internalAdapter.findUserById(session.userId);
              if (!user?.emailVerified)
 diff --git a/apps/hosted/cloud/src/implementation/billing-seats.ts b/apps/hosted/cloud/src/implementation/billing-seats.ts
+index 9f1789f59..940144bf1 100644
 --- a/apps/hosted/cloud/src/implementation/billing-seats.ts
 +++ b/apps/hosted/cloud/src/implementation/billing-seats.ts
 @@ -4,6 +4,7 @@
@@ -59,6 +61,7 @@ diff --git a/apps/hosted/cloud/src/implementation/billing-seats.ts b/apps/hosted
      Schema.Array(Schema.Struct({ organization: OrganizationId })),
    )(rows);
 diff --git a/apps/hosted/cloud/src/implementation/billing.ts b/apps/hosted/cloud/src/implementation/billing.ts
+index 80135e7a9..e42ab9980 100644
 --- a/apps/hosted/cloud/src/implementation/billing.ts
 +++ b/apps/hosted/cloud/src/implementation/billing.ts
 @@ -1,4 +1,5 @@
@@ -67,17 +70,18 @@ diff --git a/apps/hosted/cloud/src/implementation/billing.ts b/apps/hosted/cloud
  import { billingMembers } from "../infrastructure/billing-members.ts";
  import {
    Authentication,
-@@ -177,6 +178,8 @@ export const billingLive = Effect.gen(function* () {
+@@ -195,6 +196,8 @@ export const billingLive = Effect.gen(function* () {
      checkoutPlan?: string,
    ) =>
      Effect.gen(function* () {
 +      // The acceptance identity is never a billing customer.
 +      if (isAcceptanceOrganization(organization)) return;
+       // The import syncs a held organization's seats once its subscription is carried over.
+       if ((yield* hold(organization)) !== null) return;
        let current: { readonly count: number; readonly synced: number | null } | undefined =
-         yield* members.use(seatCounts(organization));
-       if (current === undefined) return yield* new BillingUnavailable();
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/cloud.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/cloud.ts
 new file mode 100644
+index 000000000..68dd32b2a
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/cloud.ts
 @@ -0,0 +1,82 @@
@@ -165,6 +169,7 @@ new file mode 100644
 +});
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/contracts.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/contracts.ts
 new file mode 100644
+index 000000000..a0d93a8c9
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/contracts.ts
 @@ -0,0 +1,55 @@
@@ -225,6 +230,7 @@ new file mode 100644
 +export const isRetryable = (reason: AcceptanceRefusalReason) => retryable.has(reason);
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/guard.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/guard.ts
 new file mode 100644
+index 000000000..17e45ee77
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/guard.ts
 @@ -0,0 +1,63 @@
@@ -293,6 +299,7 @@ new file mode 100644
 +});
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/http.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/http.ts
 new file mode 100644
+index 000000000..e0bf57752
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/http.ts
 @@ -0,0 +1,122 @@
@@ -420,6 +427,7 @@ new file mode 100644
 +  );
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/identity.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/identity.ts
 new file mode 100644
+index 000000000..09a02d661
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/identity.ts
 @@ -0,0 +1,154 @@
@@ -579,6 +587,7 @@ new file mode 100644
 +});
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/plan.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/plan.ts
 new file mode 100644
+index 000000000..63dd29b97
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/plan.ts
 @@ -0,0 +1,108 @@
@@ -692,6 +701,7 @@ new file mode 100644
 +  });
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/product.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/product.ts
 new file mode 100644
+index 000000000..a7d157f44
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/product.ts
 @@ -0,0 +1,101 @@
@@ -798,6 +808,7 @@ new file mode 100644
 +export const digest = (value: unknown) => sha256(`${canonical(value)}\n`);
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/receipt.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/receipt.ts
 new file mode 100644
+index 000000000..fe152bc42
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/receipt.ts
 @@ -0,0 +1,226 @@
@@ -1029,6 +1040,7 @@ new file mode 100644
 +  });
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/request.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/request.ts
 new file mode 100644
+index 000000000..7040eab58
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/request.ts
 @@ -0,0 +1,51 @@
@@ -1085,6 +1097,7 @@ new file mode 100644
 +  kind === "setup" ? Effect.asVoid(setupRequest(request)) : Effect.asVoid(teardownRequest(request));
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/runner.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/runner.ts
 new file mode 100644
+index 000000000..17f96c78b
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/runner.ts
 @@ -0,0 +1,322 @@
@@ -1412,6 +1425,7 @@ new file mode 100644
 +  });
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/setup.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/setup.ts
 new file mode 100644
+index 000000000..9aab4a4fc
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/setup.ts
 @@ -0,0 +1,218 @@
@@ -1635,6 +1649,7 @@ new file mode 100644
 +};
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/steps.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/steps.ts
 new file mode 100644
+index 000000000..36d19d89b
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/steps.ts
 @@ -0,0 +1,28 @@
@@ -1668,6 +1683,7 @@ new file mode 100644
 +};
 diff --git a/apps/hosted/cloud/src/infrastructure/acceptance-pool/teardown.ts b/apps/hosted/cloud/src/infrastructure/acceptance-pool/teardown.ts
 new file mode 100644
+index 000000000..3cb281808
 --- /dev/null
 +++ b/apps/hosted/cloud/src/infrastructure/acceptance-pool/teardown.ts
 @@ -0,0 +1,279 @@
@@ -1951,6 +1967,7 @@ new file mode 100644
 +  return { inspect, run, verify, describe };
 +};
 diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
+index f41a9b82b..ae6903feb 100644
 --- a/apps/hosted/cloud/src/main.ts
 +++ b/apps/hosted/cloud/src/main.ts
 @@ -52,6 +52,11 @@ import { AppWorkflows } from "./infrastructure/workflows.ts";
@@ -1965,7 +1982,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
  import { expireIdleAgentGrants } from "@executor-js/app-management/data-steps";
  import { GroupDatabase } from "@executor-js/hosted-server/groups";
  import {
-@@ -245,6 +250,8 @@ export default Api.make(
+@@ -258,6 +263,8 @@ export default Api.make(
          // Every deployed stage lists production's official app feed.
          ...(origin === undefined ? {} : yield* appCatalogBinding),
          ...(yield* productBrandBindings),
@@ -1974,7 +1991,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
        },
        build: workerBuild("api"),
        // Auth callbacks and the dashboard share the configured canonical origin.
-@@ -598,6 +605,16 @@ export default Api.make(
+@@ -637,6 +644,19 @@ export default Api.make(
      );
      // Only framework lookups and the published skills read the large authoring reference.
      const authoring = yield* cloudAuthoringReference;
@@ -1983,7 +2000,10 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
 +      document.document,
 +      catalogFeedUrl === undefined
 +        ? egress
-+        : { ...egress, client: cachedFeedClient(apiOrigin, catalogFeedUrl, egress.client) },
++        : {
++            ...egress,
++            client: yield* cachedFeedClient(apiOrigin, catalogFeedUrl, egress.client),
++          },
 +      clientMetadata,
 +      apiOrigin,
 +      catalogFeedUrl,
@@ -1991,7 +2011,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
      const api = cloudApi(document).pipe(
        Layer.provide(localWorkflowStatusFaults.layer),
        HttpRouter.provideRequest(Layer.succeed(McpAppSandbox, appSandboxAddress(appBase))),
-@@ -606,17 +623,7 @@ export default Api.make(
+@@ -645,20 +665,7 @@ export default Api.make(
        HttpRouter.provideRequest(yield* cloudSourceFormatter),
        Layer.provide(appUi.dashboard),
        Layer.provide(requestServices(auth.appSessions).layer),
@@ -2000,7 +2020,10 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
 -          document.document,
 -          catalogFeedUrl === undefined
 -            ? egress
--            : { ...egress, client: cachedFeedClient(apiOrigin, catalogFeedUrl, egress.client) },
+-            : {
+-                ...egress,
+-                client: yield* cachedFeedClient(apiOrigin, catalogFeedUrl, egress.client),
+-              },
 -          clientMetadata,
 -          apiOrigin,
 -          catalogFeedUrl,
@@ -2010,7 +2033,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
        // Each release sweeps this feed's installed copies, so Settings says those take its updates.
        HttpRouter.provideRequest(Layer.succeed(CatalogAppFeed, catalogFeedUrl)),
        Layer.provide(schedules.layer),
-@@ -714,6 +721,7 @@ export default Api.make(
+@@ -756,6 +763,7 @@ export default Api.make(
        HttpRouter.add("POST", "/api/:channel/submit", errorTunnel),
      );
      const productionOps = yield* cloudProductionOps;
@@ -2018,7 +2041,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
      const routes = Layer.mergeAll(
        HttpRouter.add("GET", organizationChangesPath, organizationChanges.events).pipe(
          HttpRouter.provideRequest(executor),
-@@ -739,6 +747,13 @@ export default Api.make(
+@@ -781,6 +789,13 @@ export default Api.make(
        HttpRouter.add("POST", productionOpsPath, productionOps).pipe(
          HttpRouter.provideRequest(executor),
        ),
@@ -2033,6 +2056,7 @@ diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
          HttpRouter.provideRequest(executor),
        ),
 diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
+index 843c8f01e..130bab0ea 100644
 --- a/apps/hosted/server/package.json
 +++ b/apps/hosted/server/package.json
 @@ -59,6 +59,8 @@
@@ -2046,6 +2070,7 @@ diff --git a/apps/hosted/server/package.json b/apps/hosted/server/package.json
      "./hosted-routes/contracts": "./src/contracts/hosted-routes.ts",
 diff --git a/apps/hosted/server/src/contracts/acceptance-pool.ts b/apps/hosted/server/src/contracts/acceptance-pool.ts
 new file mode 100644
+index 000000000..97e0361ab
 --- /dev/null
 +++ b/apps/hosted/server/src/contracts/acceptance-pool.ts
 @@ -0,0 +1,134 @@
@@ -2185,6 +2210,7 @@ new file mode 100644
 +}
 diff --git a/apps/hosted/server/src/implementation/acceptance-pool.ts b/apps/hosted/server/src/implementation/acceptance-pool.ts
 new file mode 100644
+index 000000000..5d2313252
 --- /dev/null
 +++ b/apps/hosted/server/src/implementation/acceptance-pool.ts
 @@ -0,0 +1,188 @@
@@ -2377,6 +2403,7 @@ new file mode 100644
 +    };
 +  });
 diff --git a/apps/hosted/server/src/implementation/app-account-links.ts b/apps/hosted/server/src/implementation/app-account-links.ts
+index 188c8d383..842dcc2a4 100644
 --- a/apps/hosted/server/src/implementation/app-account-links.ts
 +++ b/apps/hosted/server/src/implementation/app-account-links.ts
 @@ -489,7 +489,7 @@ const connect = (
@@ -2399,6 +2426,7 @@ diff --git a/apps/hosted/server/src/implementation/app-account-links.ts b/apps/h
    source?: AppAccountSource,
  ) =>
 diff --git a/apps/hosted/server/src/implementation/catalog-app-upgrades.ts b/apps/hosted/server/src/implementation/catalog-app-upgrades.ts
+index 8d242999b..2b4def1fc 100644
 --- a/apps/hosted/server/src/implementation/catalog-app-upgrades.ts
 +++ b/apps/hosted/server/src/implementation/catalog-app-upgrades.ts
 @@ -2,6 +2,7 @@ import { Clock, Effect } from "effect";
@@ -2434,6 +2462,7 @@ diff --git a/apps/hosted/server/src/implementation/catalog-app-upgrades.ts b/app
        }),
      );
 diff --git a/apps/hosted/server/src/implementation/pool-app-upgrades.ts b/apps/hosted/server/src/implementation/pool-app-upgrades.ts
+index eb034b535..6c7aa38cf 100644
 --- a/apps/hosted/server/src/implementation/pool-app-upgrades.ts
 +++ b/apps/hosted/server/src/implementation/pool-app-upgrades.ts
 @@ -6,6 +6,7 @@ import {
@@ -2464,6 +2493,7 @@ diff --git a/apps/hosted/server/src/implementation/pool-app-upgrades.ts b/apps/h
      // Fresh isolates read only the journal when both rollouts have already completed.
 diff --git a/e2e/support/acceptance-pool-client.ts b/e2e/support/acceptance-pool-client.ts
 new file mode 100644
+index 000000000..dad021cbc
 --- /dev/null
 +++ b/e2e/support/acceptance-pool-client.ts
 @@ -0,0 +1,79 @@
@@ -2547,9 +2577,10 @@ new file mode 100644
 +  return { origin, recipient, upstreamOriginSha256, sign, post, request, open };
 +});
 diff --git a/e2e/support/cloud-environment.ts b/e2e/support/cloud-environment.ts
+index d2f1ec818..d054dec3b 100644
 --- a/e2e/support/cloud-environment.ts
 +++ b/e2e/support/cloud-environment.ts
-@@ -44,7 +44,11 @@ import { productionOpsDatabaseFixture } from "./production-ops-database-fixture.
+@@ -46,7 +46,11 @@ import { productionOpsDatabaseFixture } from "./production-ops-database-fixture.
  import { productionOpsDatabaseProxy } from "./production-ops-database-proxy.ts";
  import { statementBatchProxy } from "./statement-batch-proxy.ts";
  import { sqlLatencyProxy } from "./sql-latency-proxy.ts";
@@ -2562,7 +2593,7 @@ diff --git a/e2e/support/cloud-environment.ts b/e2e/support/cloud-environment.ts
  import { cloudNativeStack } from "./cloud-native-stack.ts";
  import { startMapsRoutesEmulator } from "./maps-routes-emulator.ts";
  import {
-@@ -425,6 +429,11 @@ export const startCloudEnvironment = (input: {
+@@ -438,6 +442,11 @@ export const startCloudEnvironment = (input: {
        ...(process.env.BASALT_E2E_PRODUCTION_OPS === "1" || poolBackend
          ? { POOL_APP_SIGNING_KEY: poolFixtureSigningKey }
          : {}),
@@ -2575,6 +2606,7 @@ diff --git a/e2e/support/cloud-environment.ts b/e2e/support/cloud-environment.ts
        EXECUTOR_BUILD_VERSION: input.commit,
        POSTHOG_LOCAL_TEST_PORT: String(analyticsPort),
 diff --git a/e2e/support/cloud-pool-gateway.ts b/e2e/support/cloud-pool-gateway.ts
+index f1ff25236..332f27856 100644
 --- a/e2e/support/cloud-pool-gateway.ts
 +++ b/e2e/support/cloud-pool-gateway.ts
 @@ -23,6 +23,8 @@ import { poolReceiverFaults } from "./pool-receiver-faults.ts";
@@ -2596,6 +2628,7 @@ diff --git a/e2e/support/cloud-pool-gateway.ts b/e2e/support/cloud-pool-gateway.
          .readFileString(path.resolve("..", "src/catalog/provider-apps", `${lab}.json`))
          .pipe(Effect.map((source) => ({ lab, source }))),
 diff --git a/e2e/support/provider-account-backend.ts b/e2e/support/provider-account-backend.ts
+index 59c62211e..de7e457ac 100644
 --- a/e2e/support/provider-account-backend.ts
 +++ b/e2e/support/provider-account-backend.ts
 @@ -10,7 +10,10 @@ const Mirror = Schema.Struct({
@@ -2628,6 +2661,7 @@ diff --git a/e2e/support/provider-account-backend.ts b/e2e/support/provider-acco
            if (yield* Ref.getAndSet(failNext, false))
 diff --git a/e2e/tests/acceptance-pool-operation.spec.ts b/e2e/tests/acceptance-pool-operation.spec.ts
 new file mode 100644
+index 000000000..b4523f05a
 --- /dev/null
 +++ b/e2e/tests/acceptance-pool-operation.spec.ts
 @@ -0,0 +1,243 @@

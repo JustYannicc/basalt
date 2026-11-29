@@ -1,11 +1,13 @@
 diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
+index c611ec89a..6ac34f098 100644
 --- a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
 +++ b/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
-@@ -1,11 +1,7 @@
+@@ -1,12 +1,8 @@
  import { GroupDatabase } from "@executor-js/hosted-server/groups";
 -import { Console, Effect, Exit, Schema } from "effect";
 +import { Cause, Console, Effect, Exit, Option, Schema } from "effect";
  import { createHash, randomUUID } from "node:crypto";
+ import { jobCompleted, jobFailedWith } from "../contracts/job-outcome.ts";
 -import {
 -  poolOwnershipLine,
 -  readPoolPopulation,
@@ -15,7 +17,7 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
  
  // No caller supplies SQL or a selector. JSON projections stop at known identifier leaves.
  const queries = {
-@@ -58,18 +54,49 @@ const queries = {
+@@ -59,18 +55,49 @@ const queries = {
  } as const;
  
  const Rows = Schema.Array(Schema.Record(Schema.String, Schema.NullOr(Schema.String)));
@@ -68,7 +70,7 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
      return yield* sql.withTransaction(
        Effect.gen(function* () {
          yield* sql`set transaction isolation level repeatable read read only`;
-@@ -79,33 +106,35 @@ export const reportHostPoolInventory = Effect.gen(function* () {
+@@ -80,34 +107,38 @@ export const reportHostPoolInventory = Effect.gen(function* () {
          const identity =
            yield* sql`select current_setting('transaction_read_only') as read_only, transaction_timestamp()::text as snapshot`;
          if (identity[0]?.read_only !== "on" || typeof identity[0]?.snapshot !== "string") {
@@ -107,14 +109,17 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
      );
    }).pipe(
      Effect.map((report) => ({ ok: true as const, report })),
--    Effect.catchCause(() => Effect.succeed({ ok: false as const })),
-+    Effect.catchCause((cause) =>
-+      Effect.succeed({ ok: false as const, failure: failureOf(cause, connected) }),
-+    ),
+     Effect.catchCause((cause) =>
+-      Effect.succeed({ ok: false as const, outcome: jobFailedWith(cause) }),
++      Effect.succeed({
++        ok: false as const,
++        failure: failureOf(cause, connected),
++        outcome: jobFailedWith(cause),
++      }),
+     ),
    );
    if (!report.ok) {
-     yield* Console.info(
-@@ -115,10 +144,13 @@ export const reportHostPoolInventory = Effect.gen(function* () {
+@@ -118,10 +149,13 @@ export const reportHostPoolInventory = Effect.gen(function* () {
          event: "end",
          complete: false,
          reason: "query_failed",
@@ -126,10 +131,10 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
      );
 -    yield* Console.info(poolOwnershipLine(undefined, run, undefined));
 +    yield* populationLine(run);
-     return;
+     return report.outcome;
    }
    const json = JSON.stringify(report.report);
-@@ -149,19 +181,38 @@ export const reportHostPoolInventory = Effect.gen(function* () {
+@@ -152,20 +186,39 @@ export const reportHostPoolInventory = Effect.gen(function* () {
        migrationGo: false,
      }),
    );
@@ -139,8 +144,18 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
 -      Effect.orElseSucceed(() =>
 -        JSON.stringify({
 -          inventory: "pool-ownership-v1",
+-          run,
+-          snapshot: report.report.snapshot,
+-          complete: false,
+-          reason: "report_failed",
+-          migrationGo: false,
+-        }),
+-      ),
+-    ),
+-  );
 +  yield* populationLine(run);
-+}).pipe(Effect.withTracerEnabled(false));
+   return jobCompleted;
+ }).pipe(Effect.withTracerEnabled(false));
 +
 +/**
 + * The pool ownership report's one line, after the inventory's own lines, whatever the inventory's
@@ -157,12 +172,7 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
 +      yield* Effect.try(() =>
 +        poolOwnershipLine(
 +          Exit.map(read, (alone) => alone.facts),
-           run,
--          snapshot: report.report.snapshot,
--          complete: false,
--          reason: "report_failed",
--          migrationGo: false,
--        }),
++          run,
 +          snapshot,
 +        ),
 +      ).pipe(
@@ -176,13 +186,11 @@ diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hoste
 +            migrationGo: false,
 +          }),
 +        ),
-       ),
--    ),
--  );
--}).pipe(Effect.withTracerEnabled(false));
++      ),
 +    );
 +  });
 diff --git a/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts b/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
+index 53778f959..9884e942b 100644
 --- a/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
 +++ b/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
 @@ -6,8 +6,8 @@ import { Effect, Exit, Schema } from "effect";

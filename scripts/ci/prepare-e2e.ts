@@ -14,6 +14,7 @@ export function e2eCorrections(root: string) {
     "retained-pool-overview",
     "enough-accounts-presentation",
     "topic-scoped-pool-fixtures",
+    "executor-v2-fixtures",
     "embedded-app-assertion-diagnostics",
     "embedded-browser-boundaries",
     "setup-http-status",
