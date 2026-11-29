@@ -4,9 +4,11 @@ import {
   handleRuntimeRecovery,
   RuntimeRecovery,
   runtimeRecoveryPrefix,
+  recoveryApprovalSkewMs,
   type RecoveryApproval,
   type RecoveryReceipt,
 } from "./runtime-recovery.ts";
+import { decodeRecoveryApproval } from "./recovery-approval.ts";
 import { signEnvelope } from "./token.ts";
 
 const secret = "ab".repeat(32);
@@ -23,7 +25,9 @@ function fixture(now = start) {
     status: async () => {
       throw new Error("synthetic private health failure");
     },
-    restart: async () => {
+    // As the lifecycle does: the guard runs directly before the stop.
+    restart: async (beforeStop?: () => Promise<void>) => {
+      await beforeStop?.();
       restarts++;
       return { boot_id: "new-boot", started_at: "2026-11-04T00:00:00Z" };
     },
@@ -68,7 +72,8 @@ test("a started receipt is durable before destruction, and an unknown or failed 
   for (const fail of [false, true]) {
     const f = fixture();
     let calls = 0;
-    f.runtime.restart = async () => {
+    f.runtime.restart = async (beforeStop?: () => Promise<void>) => {
+      await beforeStop?.();
       calls++;
       assert.equal((await f.recovery.inspect(f.approval.operationId)).receipt?.status, "started");
       throw new Error("private-response-sentinel");
@@ -143,4 +148,20 @@ test("the private HTTP operation requires a short-lived recovery signature and r
   );
   assert.equal((await read.json()).receipt.status, "ready");
   assert.equal(f.restarts(), 1);
+});
+
+test("an approval may be signed at most the clock allowance ahead of the Worker", async () => {
+  const f = fixture();
+  const sign = (at: number) =>
+    signEnvelope(secret, runtimeRecoveryPrefix, { ...f.approval, at, expiresAt: at + 60_000 });
+  const accepted = await decodeRecoveryApproval(
+    secret,
+    await sign(start + recoveryApprovalSkewMs),
+    start,
+  );
+  assert.equal(accepted.at, start + recoveryApprovalSkewMs);
+  await assert.rejects(
+    decodeRecoveryApproval(secret, await sign(start + recoveryApprovalSkewMs + 1), start),
+    (error: unknown) => error instanceof Error && "status" in error && error.status === 401,
+  );
 });

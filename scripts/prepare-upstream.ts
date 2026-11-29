@@ -20,7 +20,7 @@ import { writePoolWorkerRevision } from "./pool-worker-revision.ts";
 import { prepareTestPlans } from "./ci/declarations.ts";
 import { prepareE2e } from "./ci/prepare-e2e.ts";
 import { requirePreparedBun } from "./upstream-inputs.ts";
-import { checkRuntimeEnvironment } from "./ci/dependency-lifecycles.ts";
+import { checkRuntimeEnvironment, omitsReleaseDownloads } from "./ci/dependency-lifecycles.ts";
 import {
   obsidianPluginVersionPath,
   obsidianPluginVersionSource,
@@ -29,6 +29,8 @@ import { oauthClientIdRulePath, oauthClientIdRuleSource } from "./oauth-client-i
 import { wholeListIssuersPath, wholeListIssuersSource } from "./oauth-whole-list-issuers-source.ts";
 
 requirePreparedBun();
+// A misspelt download flag stops preparation here, before anything below rewrites the tree.
+omitsReleaseDownloads();
 
 const root =
   process.argv[2] === "--root" && process.argv[3]
@@ -73,7 +75,7 @@ const dependencies = await installUpstreamDependencies(
   pin.commit,
   process.argv.includes("--cache-hit-only"),
 );
-if (process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS === "true" && process.env.GITHUB_ENV) {
+if (omitsReleaseDownloads() && process.env.GITHUB_ENV) {
   for (const [key, value] of Object.entries(checkRuntimeEnvironment(upstream)))
     appendFileSync(process.env.GITHUB_ENV, `${key}=${value}\n`);
 }

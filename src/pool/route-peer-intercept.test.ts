@@ -135,3 +135,36 @@ test("an install that fails after its bound is never an unhandled rejection", as
   assert.deepEqual(unhandled, []);
   assert.equal(pending(errors.mock.calls), 1);
 });
+
+const installedLines = (calls: ReadonlyArray<{ arguments: unknown[] }>) =>
+  calls.filter((call) => call.arguments[0] === "POOL_ROUTE_PEER_INTERCEPT_INSTALLED");
+
+test("an install that answers says so once, with how long it took and nothing that names the pool", async (context) => {
+  const logs = context.mock.method(console, "log", () => {});
+  const errors = context.mock.method(console, "error", () => {});
+  await installRoutePeer(container(() => Promise.resolve()).ctx, "pool-1");
+  const lines = installedLines(logs.mock.calls);
+  assert.equal(lines.length, 1);
+  const detail = JSON.parse(String(lines[0]!.arguments[1])) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(detail), ["ms"]);
+  assert.ok(typeof detail.ms === "number" && detail.ms >= 0 && detail.ms < routePeerInstallMs);
+  assert.ok(!JSON.stringify(lines).includes("pool-1"));
+  assert.equal(pending(errors.mock.calls), 0);
+});
+
+test("an install that fails or never answers logs PENDING and never the installed line", async (context) => {
+  const logs = context.mock.method(console, "log", () => {});
+  const errors = context.mock.method(console, "error", () => {});
+  for (const answer of [
+    () => Promise.reject(new Error("intercept refused")),
+    () => new Promise<void>(() => {}),
+  ]) {
+    errors.mock.resetCalls();
+    await installRoutePeer(container(answer).ctx, "pool-1", 20);
+    assert.equal(pending(errors.mock.calls), 1);
+  }
+  assert.equal(installedLines(logs.mock.calls).length, 0);
+  // Nor when nothing is installed at all.
+  await installRoutePeer(container(() => Promise.resolve(), "PoolRoutePeers").ctx, "pool-1");
+  assert.equal(installedLines(logs.mock.calls).length, 0);
+});

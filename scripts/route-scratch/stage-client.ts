@@ -3,9 +3,14 @@
  * calls and the route's own tunnel, each over the stage's signed doors. The echo's address is used
  * only inside a CONNECT request on the tunnel and is never returned or printed.
  */
-import { scratchClient, tunnel } from "./checks.ts";
+import { setTimeout as pause } from "node:timers/promises";
+import { scratchClient } from "./checks.ts";
 import type { CellAnswer, StageClient } from "./exit-checks.ts";
 import { scratchRoute } from "./identity.ts";
+import { tunnel } from "./tunnel.ts";
+
+const within = (signal: AbortSignal, ms: number) =>
+  AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
 /** Counts Anthropic SSE deltas as they arrive; `completed` once `message_stop` came. */
 export function sseCounter() {
@@ -48,11 +53,26 @@ export function stageClient(
   key: string,
   echo: { readonly address: string; readonly port: number },
 ): StageClient {
-  const { acquire, harness, answers } = scratchClient(origin, key);
+  const { acquire, harness } = scratchClient(origin, key);
   return {
-    answers,
+    /** A fresh workers.dev name can take a moment to route; the receiver's own refusal proves it does. */
+    async answers(signal) {
+      while (!signal.aborted) {
+        const response = await fetch(`${origin}/route/v1/acquisitions`, {
+          method: "POST",
+          body: "{}",
+          signal: within(signal, 10_000),
+        }).catch(() => undefined);
+        const body = (await response?.json().catch(() => undefined)) as
+          | { error?: string }
+          | undefined;
+        if (response?.status === 400 && body?.error === "bad_request") return true;
+        await pause(2_000, undefined, { signal }).catch(() => {});
+      }
+      return false;
+    },
     acquire,
-    async cell(model, options = {}) {
+    async cell(model, options) {
       const started = performance.now();
       const response = await fetch(await harness("/cell/v1/messages", "http"), {
         method: "POST",
@@ -63,7 +83,7 @@ export function stageClient(
           stream: options.stream === true,
           messages: [{ role: "user", content: "scratch" }],
         }),
-        signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
+        signal: within(options.signal, options.timeoutMs ?? 60_000),
       });
       const reader = response.body?.getReader();
       const counter = sseCounter();
@@ -83,22 +103,22 @@ export function stageClient(
       };
       return answer;
     },
-    async killGateway() {
+    async killGateway(signal) {
       const response = await fetch(await harness("/kill", "http"), {
-        signal: AbortSignal.timeout(60_000),
+        signal: within(signal, 60_000),
       });
       await response.body?.cancel();
       return response.ok;
     },
-    async restartCell() {
+    async restartCell(signal) {
       const response = await fetch(await harness("/cell/restart", "http"), {
-        signal: AbortSignal.timeout(60_000),
+        signal: within(signal, 60_000),
       });
       await response.body?.cancel();
       return response.ok;
     },
-    async bulk(bytes) {
-      const t = tunnel(await harness(`/peer/${scratchRoute}`));
+    async bulk(bytes, signal) {
+      const t = tunnel(await harness(`/peer/${scratchRoute}`), signal);
       await t.opened;
       await t.write(Buffer.from([5, 1, 0]));
       const greeting = await t.read(2);

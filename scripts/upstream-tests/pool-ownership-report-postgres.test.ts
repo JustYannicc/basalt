@@ -6,29 +6,18 @@ import { Console, Effect, Exit, ManagedRuntime, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import pg from "pg";
 import { GroupDatabase } from "../../.upstream/apps/hosted/server/src/contracts/groups.ts";
-import { reportHostPoolInventory } from "../../.upstream/apps/hosted/cloud/src/infrastructure/pool-inventory.ts";
 import {
   poolOwnershipLine,
   readPoolPopulation,
+  reportPoolOwnership,
 } from "../../.upstream/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts";
 import { postgresUrl } from "./org-lock-postgres-fixture.ts";
 
-/** Every table the hourly inventory reads, with only the columns it reads, all as text. */
+/**
+ * Every table the hourly job reads, with only the columns it reads. Only the ownership report's
+ * two: a job that read any other table would fail its read here.
+ */
 const tables = [
-  "create table executor_accounts (id text, owner text, provider text, method text)",
-  "create table hosted_account_access (account_id text, organization_id text, creator_id text, personal_user_id text, kind text, audience text, revision text)",
-  "create table hosted_account_groups (organization_id text, account_id text, group_id text)",
-  "create table hosted_app_access (id text, organization_id text, creator_id text, audience text, revision text)",
-  "create table hosted_app_groups (organization_id text, app_id text, group_id text)",
-  "create table hosted_groups (id text, organization_id text, revision text)",
-  "create table hosted_group_members (group_id text, member_id text)",
-  'create table member (id text, "organizationId" text, "userId" text, role text)',
-  "create table hosted_app_account_links (app text, requirement text, subject text, account text, linked_by text)",
-  "create table executor_account_connections (id text, owner text, provider text, reconnect_account text, revision text, state jsonb, target jsonb)",
-  "create table hosted_connection_access (connection_id text, organization_id text, creator_id text, destination jsonb, target jsonb)",
-  "create table executor_workflow_accounts (id text, account text, run text)",
-  "create table executor_webhook_accounts (id text, account text, subscription text)",
-  "create table executor_webhooks (id text, app text, owner text, source_account text, revision text)",
   "create table organization (id text primary key, metadata text)",
   "create table executor_apps (id text primary key, owner text, copied_from json)",
 ];
@@ -44,11 +33,11 @@ const record = (...apps: string[]) =>
     ),
   });
 
-async function withInventoryDatabase(
+async function withReportDatabase(
   work: (context: { admin: pg.Client; locker: pg.Client; schema: string }) => Promise<void>,
 ) {
   const url = postgresUrl();
-  const schema = `inventory_${randomUUID().replaceAll("-", "")}`;
+  const schema = `ownership_${randomUUID().replaceAll("-", "")}`;
   const admin = new pg.Client({ connectionString: url });
   const locker = new pg.Client({ connectionString: url });
   await Promise.all([admin.connect(), locker.connect()]);
@@ -75,7 +64,7 @@ const clientOn = (schema: string, url = postgresUrl()) =>
   );
 
 /** One run of the hourly job, with every line it writes. */
-async function inventoryLines(schema: string, url = postgresUrl()) {
+async function jobLines(schema: string, url = postgresUrl()) {
   const runtime = clientOn(schema, url);
   const lines: string[] = [];
   const captured: Console.Console = {
@@ -86,7 +75,7 @@ async function inventoryLines(schema: string, url = postgresUrl()) {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* reportHostPoolInventory.pipe(
+        yield* reportPoolOwnership.pipe(
           Effect.provideService(GroupDatabase, Effect.succeed(sql)),
           Effect.provideService(Console.Console, captured),
         );
@@ -99,14 +88,14 @@ async function inventoryLines(schema: string, url = postgresUrl()) {
 }
 
 /** One run of the hourly job whose database service cannot give a connection. */
-async function inventoryLinesWithoutConnection() {
+async function jobLinesWithoutConnection() {
   const lines: string[] = [];
   const captured: Console.Console = {
     ...globalThis.console,
     info: (...args) => void lines.push(args.join(" ")),
   };
   await Effect.runPromise(
-    reportHostPoolInventory.pipe(
+    reportPoolOwnership.pipe(
       // A database service that cannot connect at all.
       Effect.provideService(GroupDatabase, Effect.die("no connection") as never),
       Effect.provideService(Console.Console, captured),
@@ -115,22 +104,37 @@ async function inventoryLinesWithoutConnection() {
   return lines.map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-/** The inventory's own lines, without what changes every run: its id, its snapshot, and the hash and size over it. */
-const inventoryOnly = (
-  lines: ReadonlyArray<Record<string, unknown>>,
-): Array<Record<string, unknown>> =>
-  lines
-    .filter((line) => line.inventory === "host-v1")
-    .map(({ run: _run, sha256: _sha256, bytes: _bytes, data, ...line }) => ({
-      ...line,
-      data:
-        typeof data === "string" ? JSON.parse(data.replace(/"snapshot":"[^"]*",/u, "")) : undefined,
-    }));
-const ownership = (lines: ReadonlyArray<Record<string, unknown>>) =>
-  lines.filter((line) => line.inventory === "pool-ownership-v1");
+/** The job's lines without what changes every run: its id and its snapshot. */
+const stable = (lines: ReadonlyArray<Record<string, unknown>>) =>
+  lines.map(({ run: _run, snapshot: _snapshot, ...line }) => line);
+const failed = {
+  inventory: "pool-ownership-v1",
+  complete: false,
+  reason: "query_failed",
+  migrationGo: false,
+};
+
+test("each run of the hourly job writes the ownership report's one line and nothing else", async () => {
+  await withReportDatabase(async ({ admin, schema }) => {
+    await admin.query("insert into organization values ('org_a', $1)", [record("app_a")]);
+    await admin.query("insert into executor_apps values ('app_a', 'organization:org_a', null)");
+    const [first, second] = [await jobLines(schema), await jobLines(schema)];
+    for (const lines of [first, second]) {
+      assert.equal(lines.length, 1);
+      const [line] = lines;
+      assert.ok(line);
+      assert.equal(line.inventory, "pool-ownership-v1");
+      assert.equal(line.complete, true);
+      assert.equal((line.counts as { owned: number }).owned, 1);
+      assert.equal(typeof line.snapshot, "string");
+    }
+    // Each run has its own id.
+    assert.notEqual(first[0]?.run, second[0]?.run);
+  });
+});
 
 test("the population report counts every pair a pool token can name by the check's own rule", async () => {
-  await withInventoryDatabase(async ({ admin }) => {
+  await withReportDatabase(async ({ admin }) => {
     for (const [id, metadata] of [
       ["org_a", record("app_a")],
       // A record may name anything: it is classified as it stands, never validated.
@@ -163,8 +167,8 @@ test("the population report counts every pair a pool token can name by the check
       ],
     ])
       await admin.query("insert into executor_apps values ($1, $2, $3)", [id, owner, copied]);
-    const lines = await inventoryLines(await schemaOf(admin));
-    const [line] = ownership(lines);
+    const lines = await jobLines(await schemaOf(admin));
+    const [line] = lines;
     assert.ok(line, "the report wrote no line");
     assert.equal(line.complete, true);
     assert.equal(line.pairs, 8);
@@ -195,15 +199,14 @@ test("the population report counts every pair a pool token can name by the check
     );
     assert.equal(line.refusingOmitted, 0);
     assert.equal(line.invalidMetadataOrganizations, 0);
-    // The line comes after the inventory's own end line, and never carries metadata.
-    assert.equal(lines.at(-1), line);
-    assert.equal(lines.at(-2)?.event, "end");
+    // The job's only line, and it never carries metadata.
+    assert.equal(lines.length, 1);
     assert.doesNotMatch(JSON.stringify(line), /never-in-a-line|basaltPools/u);
   });
 });
 
 test("the population read holds each organization's metadata once, however many pairs it has", async () => {
-  await withInventoryDatabase(async ({ admin, schema }) => {
+  await withReportDatabase(async ({ admin, schema }) => {
     const pools = Array.from({ length: 40 }, (_, index) => `app_${index}`);
     await admin.query("insert into organization values ('org_a', $1), ('org_b', $2)", [
       record(...pools),
@@ -239,7 +242,7 @@ test("the population read holds each organization's metadata once, however many 
 });
 
 test("the narrowed metadata classifies every pair as the whole metadata would, in any id order", async () => {
-  await withInventoryDatabase(async ({ admin, schema }) => {
+  await withReportDatabase(async ({ admin, schema }) => {
     // Ids whose order differs between collations pin that the read and its window order alike.
     const mixed = ["app_a", "app_B", "app-c", "App_d"];
     for (const [id, metadata] of [
@@ -289,37 +292,24 @@ test("the narrowed metadata classifies every pair as the whole metadata would, i
   });
 });
 
-test("a report statement cancelled behind a lock leaves the inventory exactly as it is, and says so", async () => {
-  await withInventoryDatabase(async ({ admin, locker, schema }) => {
+test("a report statement cancelled behind a lock still writes its one line, incomplete", async () => {
+  await withReportDatabase(async ({ admin, locker, schema }) => {
     await admin.query("insert into organization values ('org_a', $1)", [record("app_a")]);
     await admin.query("insert into executor_apps values ('app_a', 'organization:org_a', null)");
-    const free = await inventoryLines(schema);
-    // A migration holds the apps table, which only the report reads.
+    // A migration holds the apps table.
     await locker.query("begin");
     await locker.query(`lock table ${schema}.executor_apps in access exclusive mode`);
     const started = Date.now();
-    const locked = await inventoryLines(schema);
+    const locked = await jobLines(schema);
     // The report's own lock bound ends the wait, well before its statement bound would.
     assert.ok(Date.now() - started < 2_500, `the report waited ${Date.now() - started} ms`);
     await locker.query("rollback");
-    assert.deepEqual(inventoryOnly(locked), inventoryOnly(free));
-    assert.equal(inventoryOnly(locked).at(-1)?.complete, true);
-    assert.deepEqual(
-      ownership(locked).map(({ run: _run, snapshot: _snapshot, ...line }) => line),
-      [
-        {
-          inventory: "pool-ownership-v1",
-          complete: false,
-          reason: "query_failed",
-          migrationGo: false,
-        },
-      ],
-    );
+    assert.deepEqual(stable(locked), [failed]);
   });
 });
 
 test("above its row cap the report still writes an incomplete line", async () => {
-  await withInventoryDatabase(async ({ admin, schema }) => {
+  await withReportDatabase(async ({ admin, schema }) => {
     // A record without an app names no pair.
     await admin.query("insert into organization values ('org_a', $1)", [
       JSON.stringify({ basaltPools: { person: { membership: "executor-links-v1" } } }),
@@ -330,134 +320,35 @@ test("above its row cap the report still writes an incomplete line", async () =>
         `app_${index}`,
         poolCopy,
       ]);
-    const [full] = ownership(await inventoryLines(schema));
+    const [full] = await jobLines(schema);
     assert.deepEqual(
       [full.complete, full.pairs, (full.refusing as unknown[]).length, full.refusingOmitted],
       [true, 1_000, 50, 950],
     );
-    // Past it the read stops at its cap, while the inventory, which reads no apps, completes.
+    // Past it the read stops at its cap.
     for (const id of ["app_1000", "app_1001"])
       await admin.query("insert into executor_apps values ($1, 'organization:org_a', $2)", [
         id,
         poolCopy,
       ]);
-    const capped = await inventoryLines(schema);
-    assert.equal(inventoryOnly(capped).at(-1)?.complete, true);
-    const [line] = ownership(capped);
+    const capped = await jobLines(schema);
+    assert.equal(capped.length, 1);
+    const [line] = capped;
     assert.deepEqual([line.complete, line.reason, line.pairs], [false, "row_cap", 1_001]);
     assert.equal(line.refusing, undefined);
   });
 });
 
-test("an inventory whose own read fails in each of its ways names why and where, and the report still covers every pair", async () => {
-  await withInventoryDatabase(async ({ admin, locker, schema }) => {
-    await admin.query("insert into organization values ('org_a', $1)", [record("app_a")]);
-    await admin.query("insert into executor_apps values ('app_a', 'organization:org_a', null)");
-    const failedWith = async () => {
-      const lines = await inventoryLines(schema);
-      const [end] = inventoryOnly(lines);
-      const [line] = ownership(lines);
-      // The report's line still comes last, and it is complete.
-      assert.equal(lines.at(-1), line);
-      assert.equal(line.complete, true);
-      assert.equal((line.counts as { owned: number }).owned, 1);
-      // The report's line carries the snapshot it read itself.
-      assert.equal(typeof line.snapshot, "string");
-      return { reason: end.reason, failure: end.failure, section: end.section };
-    };
-    // A section over the inventory's own row cap.
-    for (let index = 0; index < 1_001; index++)
-      await admin.query("insert into executor_accounts values ($1, 'o', 'p', 'm')", [
-        `acc_${index}`,
-      ]);
-    assert.deepEqual(await failedWith(), {
-      reason: "query_failed",
-      failure: "row_cap",
-      section: "accounts",
-    });
-    await admin.query("delete from executor_accounts");
-    // A section the inventory waits for behind a lock past its own lock bound.
-    await locker.query("begin");
-    await locker.query(`lock table ${schema}.hosted_groups in access exclusive mode`);
-    assert.deepEqual(await failedWith(), {
-      reason: "query_failed",
-      failure: "lock_timeout",
-      section: "groups",
-    });
-    await locker.query("rollback");
-    // A section the database cannot read at all.
-    await admin.query(`drop table ${schema}.hosted_groups`);
-    assert.deepEqual(await failedWith(), {
-      reason: "query_failed",
-      failure: "sql_error",
-      section: "groups",
-    });
-    await admin.query(tables.find((statement) => statement.includes(" hosted_groups "))!);
-    // A value over the inventory's own value cap.
-    await admin.query("insert into executor_accounts values ('acc_long', $1, 'p', 'm')", [
-      "o".repeat(513),
-    ]);
-    assert.deepEqual(await failedWith(), {
-      reason: "query_failed",
-      failure: "value_cap",
-      section: "accounts",
-    });
-    await admin.query("delete from executor_accounts");
-    // Rows under the row cap whose report is over the inventory's own byte cap.
-    for (let index = 0; index < 900; index++)
-      await admin.query("insert into executor_accounts values ($1, $2, 'p', 'm')", [
-        `acc_${index}`,
-        "o".repeat(160),
-      ]);
-    assert.deepEqual(await failedWith(), {
-      reason: "query_failed",
-      failure: "bytes_cap",
-      section: undefined,
-    });
-    await admin.query("delete from executor_accounts");
-    // A section the database ends at the inventory's own statement bound.
-    await admin.query("drop table executor_accounts");
-    await admin.query(`create view executor_accounts as
-      select v.id, v.owner, v.provider, v.method
-      from (select pg_sleep(4)) s, (values ('a', 'o', 'p', 'm')) v(id, owner, provider, method)`);
-    assert.deepEqual(await failedWith(), {
-      reason: "query_failed",
-      failure: "statement_timeout",
-      section: "accounts",
-    });
-    await admin.query("drop view executor_accounts");
-    await admin.query(tables.find((statement) => statement.includes(" executor_accounts "))!);
-    // A database that refuses the connection itself, at its first statement.
-    const refused = await inventoryLines(schema, "postgresql://postgres@127.0.0.1:1/postgres");
-    assert.deepEqual(
-      [inventoryOnly(refused)[0]?.failure, ownership(refused)[0]?.reason],
-      ["connection", "query_failed"],
-    );
-    // A database service that gives no connection: the inventory says so, and the report, which
-    // has no connection either, says it could not read rather than writing nothing.
-    const unconnected = await inventoryLinesWithoutConnection();
-    const [end] = inventoryOnly(unconnected);
-    assert.deepEqual(
-      [end.reason, end.failure, end.section],
-      ["query_failed", "connection", undefined],
-    );
-    assert.deepEqual(
-      ownership(unconnected).map(({ run: _run, ...line }) => line),
-      [
-        {
-          inventory: "pool-ownership-v1",
-          snapshot: null,
-          complete: false,
-          reason: "query_failed",
-          migrationGo: false,
-        },
-      ],
-    );
-    // And one that reads, with nothing failing: complete, no failure named.
-    const lines = await inventoryLines(schema);
-    assert.equal(inventoryOnly(lines).at(-1)?.complete, true);
-    assert.equal(inventoryOnly(lines).at(-1)?.failure, undefined);
-  });
+test("a database that refuses the connection, or a service that gives none, still gets the report's one line", async () => {
+  // Refused at its first statement.
+  const refused = await jobLines("public", "postgresql://postgres@127.0.0.1:1/postgres");
+  assert.deepEqual(stable(refused), [failed]);
+  // No connection at all: the line says it could not read rather than writing nothing.
+  const unconnected = await jobLinesWithoutConnection();
+  assert.deepEqual(
+    unconnected.map(({ run: _run, ...line }) => line),
+    [{ ...failed, snapshot: null }],
+  );
 });
 
 test("metadata the database cannot read as JSON counts as invalid-metadata, and the line still holds no metadata", () => {

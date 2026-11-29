@@ -1,11 +1,14 @@
 // The stage Worker's key gate, its two account profiles and profile b's control, run against a
 // stand-in for aimock behind the container's port.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   chaosFrom,
   forward,
   gate,
+  leaseRefusal,
+  leaseOpen,
   mockCalls,
   profileControlPath,
   profileRoute,
@@ -538,4 +541,35 @@ test("every page of the record names its recorder", async () => {
     await import("./sends.ts")
   ).sendsControl(new Request(`https://x${sendsPath}?run=${"a".repeat(16)}`), store);
   assert.equal((await answer.json()).recorder, "terminal-v1");
+});
+
+test("after its lease the stage refuses every call, and before it refuses nothing", async () => {
+  const deleteBy = String(Date.UTC(2026, 10, 28, 23, 50, 47));
+  assert.equal(leaseRefusal(deleteBy, Number(deleteBy) - 1), undefined);
+  for (const ms of [Number(deleteBy), Number(deleteBy) + 3_600_000]) {
+    const refused = leaseRefusal(deleteBy, ms);
+    assert.equal(refused?.status, 410);
+    assert.deepEqual(await refused?.json(), { error: { type: "lease_ended" } });
+  }
+  // A missing or malformed lease is no lease: refused, never open-ended.
+  for (const value of [undefined, "", "soon", "1.5", "-1"])
+    assert.equal(leaseRefusal(value, 0)?.status, 410, String(value));
+  assert.equal(leaseOpen(deleteBy, Number(deleteBy) - 1), true);
+  assert.equal(leaseOpen(deleteBy, Number(deleteBy)), false);
+});
+
+test("the Worker's fetch asks the lease first, before the key gate or the mock", () => {
+  // The Worker imports the runtime, so node can't run it; its source must call the refusal first.
+  const source = readFileSync(new URL("./worker.ts", import.meta.url), "utf8");
+  const handler =
+    /export default \{\s*fetch: \(request: Request, env: Environment\) =>\s*([\s\S]*?)\n\} satisfies ExportedHandler<Environment>;/u.exec(
+      source,
+    )?.[1];
+  assert.ok(handler, "the Worker's default fetch is where this test expects it");
+  assert.match(
+    handler.replace(/\s+/gu, " ").trim(),
+    /^leaseRefusal\(env\.DELETE_BY, Date\.now\(\)\) \?\? gate\(request, env\.MOCK_KEY, /u,
+    "fetch must answer the lease's refusal before anything else runs",
+  );
+  assert.equal(source.match(/mock\(env\)\.fetch/gu)?.length, 1, "the mock is reached only there");
 });

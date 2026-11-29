@@ -22,10 +22,19 @@ const boat = boatClient({
   now: Date.now,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 });
+// What the read-back looked for, and the two fixed lines it prints: no id, address or name.
+const lookedFor = "Boat machines carrying this test's label";
 try {
   const deleted = await boat.sweep();
   const left = await boat.remaining();
-  console.log(JSON.stringify({ boatMachinesDeleted: deleted, boatMachinesLeft: left }));
+  console.log(JSON.stringify({ boatSweep: "deleted", lookedFor, machines: deleted }));
+  console.log(
+    JSON.stringify({
+      boatSweep: "read back",
+      lookedFor,
+      left: left === 0 ? "none" : "one or more",
+    }),
+  );
   if (left !== 0) process.exitCode = 1;
 } catch (error) {
   // A BoatError's message holds codes only; anything else is reported by name alone.

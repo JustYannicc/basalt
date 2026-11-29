@@ -10,6 +10,7 @@
  * leaves the request header, and the machine's address never reaches an error or a log: callers get
  * it only as a value to compare.
  */
+import { exitRunLimits } from "./settings.ts";
 
 export const boatOrigin = "https://boat.dev/api/v1";
 /** The label every machine of this test carries, and the only one a sweep deletes. */
@@ -38,7 +39,7 @@ export const networkPolicyRefusals = new Set([
 ]);
 
 /** The longest lifetime a machine is created with; Boat stops it at this deadline. */
-export const maxLifetimeSeconds = 5_400;
+export const maxLifetimeSeconds = exitRunLimits.lifetime * 60;
 
 const requestTimeoutMs = 30_000;
 const readyTimeoutMs = 5 * 60_000;
@@ -333,14 +334,19 @@ export function boatClient(deps: BoatDependencies) {
         throw new BoatError("boat_response_invalid");
       return { exitCode: exitCode as number | null, stdout: body.stdout, stderr: body.stderr };
     },
-    /** The machine as Boat holds it now, or undefined once it is gone. */
-    read: async (id: string): Promise<(Machine & { readonly state: unknown }) | undefined> => {
+    /**
+     * The machine as Boat holds it now, or undefined once it is gone. `ttlSeconds` and
+     * `archiveAfter` are Boat's own record of when it stops the machine by itself.
+     */
+    read: async (id: string) => {
       const sandbox = await get(id);
       if (sandbox === undefined) return undefined;
       return {
         sandboxId: id,
         address: isPublicIPv4(sandbox.ip) ? sandbox.ip : "",
         state: sandbox.state,
+        ttlSeconds: sandbox.ttlSeconds,
+        archiveAfter: sandbox.archiveAfter,
       };
     },
     /** The machine's network policy as Boat enforces it (`network` of `GET …/network`). */

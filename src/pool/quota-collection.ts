@@ -1,9 +1,11 @@
+import { quotaWindowSeconds } from "./quota-period.ts";
 import { quotaProviderIds } from "./provider-accounts/capabilities.ts";
 import type { HomeClient } from "./control.ts";
 import { digest } from "./backend-users.ts";
 import { ControlFailure, object, post, unavailable, type Json } from "./json.ts";
 import { traceCollectionRequest } from "./quota-collection-request.ts";
 import type { CollectionRequest } from "../../apps/pool/collection-diagnostic-contract.ts";
+import { quotaCollectInterval } from "../../apps/pool/reading-cadence.ts";
 
 interface Storage {
   get<T>(key: string): Promise<T | undefined>;
@@ -13,7 +15,7 @@ interface Options {
   now?: () => number;
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
-export const quotaCollectInterval = 30 * 60_000;
+export { quotaCollectInterval };
 const checkBudget = 9_000;
 const instant = (value: unknown) => (typeof value === "string" ? Date.parse(value) : NaN);
 export const collectionOf = (value: Json): Json =>
@@ -44,6 +46,27 @@ export function hasUsageLimits(file: Json, value: Json = {}): boolean {
   );
 }
 
+/**
+ * A window reset after `since`, so a reading taken by then still shows the old window. Every read
+ * or attempt moves `since` past that reset, so one reset brings at most one early read, even when
+ * the provider keeps reporting the old reset time.
+ */
+const resetWindows = new Set([18_000, 604_800]);
+function windowResetSince(value: Json, since: number, now: number): boolean {
+  const credential = object(value.credential) ? value.credential : value;
+  const windows = Array.isArray(value.windows) ? value.windows : credential.primary_windows;
+  return (
+    Array.isArray(windows) &&
+    windows.some((window) => {
+      // Only the limits the forecast and the App tab read; a shorter window could reset after
+      // every read and open the cap on every tick.
+      if (!object(window) || !resetWindows.has(quotaWindowSeconds(window) ?? 0)) return false;
+      const reset = instant(window.reset_at);
+      return reset > since && reset <= now;
+    })
+  );
+}
+
 export function needsQuotaCollection(value: Json, now: number): boolean {
   const collection = collectionOf(value);
   const observed = instant(collection.observed_at);
@@ -52,7 +75,12 @@ export function needsQuotaCollection(value: Json, now: number): boolean {
     collection.freshness !== "fresh" ||
     !Number.isFinite(observed) ||
     observed > now ||
-    now - observed >= quotaCollectInterval
+    now - observed >= quotaCollectInterval ||
+    windowResetSince(
+      value,
+      Math.max(observed, instant(collection.last_attempt_at) || -Infinity),
+      now,
+    )
   );
 }
 
@@ -198,8 +226,10 @@ export class QuotaCollection {
         requested ?? -Infinity,
       );
       const collecting = statusOf(collection) === "collecting";
+      // A window that reset after the last attempt opens the cap once; that read moves it on.
+      const resetOpens = value !== null && windowResetSince(value, last, this.now());
       if (!collecting) {
-        if (this.now() - last < quotaCollectInterval) {
+        if (this.now() - last < quotaCollectInterval && !resetOpens) {
           const justRequested =
             requested !== undefined &&
             this.now() - requested < checkBudget &&

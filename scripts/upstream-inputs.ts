@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
+import { omitsReleaseDownloads } from "./ci/dependency-lifecycles.ts";
 import { digest } from "./upstream-cache.ts";
 
 export const preparedBunVersion = "1.4.2";
@@ -45,7 +46,11 @@ export function dependencyInputs(root: string) {
   return [...files].filter((file) => existsSync(join(root, file))).sort();
 }
 
-export function dependencyIdentity(root: string, pin: string, omitReleaseDownloads = false) {
+export function dependencyIdentity(
+  root: string,
+  pin: string,
+  omitReleaseDownloads = omitsReleaseDownloads(),
+) {
   const files = dependencyInputs(root);
   const key = digest(
     JSON.stringify({

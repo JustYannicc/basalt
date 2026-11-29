@@ -350,7 +350,7 @@ export class RuntimeHandoff {
     return this.legacyEndpoint.bootstrapPeer(input, signal);
   }
   /**
-   * A fence stopped the fleet alarm that runs recovery, so an unfence arms it again. Armed before
+   * A fence stops the root's own recovery alarm, so an unfence arms it again. Armed before
    * the unfence commits too, so an object reset between the two still runs recovery; a pass under
    * a fence that holds refuses and arms nothing further.
    */

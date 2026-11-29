@@ -125,6 +125,8 @@ export async function handoffRuntime(
     health: async (): Promise<Response | void> => {},
     keepAlive: async () => {},
     install: async (_policy: NativeMembershipPolicy) => {},
+    /** Answers an outgoing intercept install; one that never settles is an install that hangs. */
+    intercept: async (_host: string) => {},
     model: async (_request: Request): Promise<Response | undefined> => undefined,
     connections: async () => 0,
     /**
@@ -181,6 +183,7 @@ export async function handoffRuntime(
       },
       async interceptOutboundHttp(host: string, binding: { props: { source: HomePeerSource } }) {
         calls.interceptions.push({ host, source: binding.props.source });
+        await hooks.intercept(host);
       },
       async exec(command: string[], options?: { stdout: "pipe"; stderr: "ignore" }) {
         if (command[2] === peerProgram.program) {

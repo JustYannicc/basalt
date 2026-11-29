@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { defaultIdleMs, stageSchedule, worstCaseMs } from "./checks.ts";
 import { teardownBudgetMs } from "./stack-child.ts";
 import { REQUEST_TIMEOUT_MS } from "./stage-api.mjs";
 
@@ -31,6 +32,35 @@ test("the destroy's budget and one request after it fit inside each destroy step
       `${teardownBudgetMs + REQUEST_TIMEOUT_MS} ms past ${limit} minutes`,
     );
   }
+});
+
+// The nearest measured deploy: a scale-test stage with containers on ubuntu-latest took 2 min 8 s
+// (run 41466781924). The scratch stack is smaller; 3 min is its bad case.
+const deployBadCaseMs = 3 * 60_000;
+// Room for the inventory reads, the verdict line and node's own start.
+const stepMarginMs = 3 * 60_000;
+
+test("every check's deadline and the deploy's bad case fit inside the run step's limit", () => {
+  const runs = Object.values(workflow.jobs).flatMap((job) =>
+    (job.steps ?? []).filter((step) => step.run?.trim() === "node scripts/route-scratch/run.ts"),
+  );
+  const run = runs.find((step) => step.env?.ROUTE_SCRATCH_MODE === undefined);
+  const limit = run?.["timeout-minutes"];
+  assert.ok(limit !== undefined, "the run step has a limit of its own");
+  // The workflow never sets the idle time, so the run always waits the default.
+  assert.ok(!JSON.stringify(workflow).includes("ROUTE_SCRATCH_IDLE_MS"));
+  const schedule = stageSchedule({
+    origin: "https://basalt-route-scratch-1-pool.example.workers.dev",
+    key: "k".repeat(64),
+    idleMs: defaultIdleMs,
+  });
+  for (const check of schedule.flat())
+    assert.ok(check.deadlineMs > 0 && Number.isFinite(check.deadlineMs), check.name);
+  const worst = worstCaseMs(schedule) + deployBadCaseMs;
+  assert.ok(
+    worst <= limit * 60_000 - stepMarginMs,
+    `${Math.round(worst / 1000)} s against ${limit} min less ${stepMarginMs / 60_000} min`,
+  );
 });
 
 test("each job's step limits leave room inside the job's own limit", () => {

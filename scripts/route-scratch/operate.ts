@@ -16,6 +16,7 @@ import {
   TeardownStopped,
   type ScratchAccount,
 } from "./cloudflare.ts";
+import type { CheckOutcome } from "./checks.ts";
 import type { Mode, Stage } from "./settings.ts";
 import { StackCut, stackDestroyEnd } from "./stack-child.ts";
 
@@ -32,7 +33,7 @@ export interface OperateDependencies {
     signingKey: string,
     endAt?: number,
   ) => Promise<void>;
-  readonly checks: (origin: string, signingKey: string) => Promise<Record<string, boolean>>;
+  readonly checks: (origin: string, signingKey: string) => Promise<Record<string, CheckOutcome>>;
   readonly log: (line: string) => void;
   /** What a stage holds outside Cloudflare (the exit-node run's Boat machine), read back by name. */
   readonly outside?: {
@@ -118,11 +119,19 @@ export async function operate(stage: Stage, mode: Mode, deps: OperateDependencie
   await deploy(stage, signingKey, deps);
   if (mode !== "run") return true;
   const results = await deps.checks(await deps.account.origin(), signingKey);
-  const failed = Object.entries(results)
-    .filter(([, passed]) => !passed)
-    .map(([name]) => name);
-  deps.log(JSON.stringify({ checks: Object.keys(results).length, failed }));
-  return failed.length === 0;
+  const named = (outcome: CheckOutcome) =>
+    Object.entries(results)
+      .filter(([, result]) => result === outcome)
+      .map(([name]) => name);
+  deps.log(
+    JSON.stringify({
+      checks: Object.keys(results).length,
+      failed: named("failed"),
+      timedOut: named("timed out"),
+      notRun: named("not run"),
+    }),
+  );
+  return Object.values(results).every((result) => result === "passed");
 }
 
 /**

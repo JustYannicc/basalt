@@ -141,6 +141,87 @@ async function sampleWeeks(
   };
 }
 
+/**
+ * Two weeks of one Claude account with a weekly window and a rolling 5-hour one, sampled every 5
+ * minutes. The 5-hour balance is its allowance less the use of the last five hours, so each use
+ * expires back into it exactly as a rolling window does.
+ */
+async function sampleRolling(weeks: readonly (readonly number[])[]) {
+  const storage = new Memory();
+  const history = new CapacityHistory(storage);
+  const account = "rolling-fixture";
+  const expected: CapacityExpectedCohort[] = [
+    { provider: "claude", windowSeconds, accounts: 1 },
+    { provider: "claude", windowSeconds: 18_000, accounts: 1 },
+  ];
+  const unit = { id: "claude-pro-equivalent", label: "Pro-eq" };
+  const base = {
+    account,
+    provider: "claude",
+    plan: "Pro",
+    observationSource: "fixture",
+    unit,
+    source: "reference-plan",
+    knownWeight: true,
+    revision: "fixture-v1",
+  } as const;
+  const hourly = weeks.flatMap((raw) => normalize(raw));
+  const uses: { at: number; amount: number }[] = [];
+  let at = start;
+  let weekly = 1_000;
+  const observe = async (now: number) => {
+    const five =
+      20 - uses.filter((use) => use.at > now - 5 * hour).reduce((sum, use) => sum + use.amount, 0);
+    const readings: CapacityReading[] = [
+      {
+        ...base,
+        windowSeconds,
+        mode: null,
+        observedAt: now,
+        resetAt: start + (Math.floor((now - start) / week) + 1) * week,
+        staleAt: now + 6 * minute,
+        full: 1_000,
+        remaining: weekly,
+      },
+      {
+        ...base,
+        windowSeconds: 18_000,
+        mode: "rolling",
+        observedAt: now,
+        resetAt: null,
+        staleAt: now + 6 * minute,
+        full: 20,
+        remaining: five,
+      },
+    ];
+    await history.observe("pool", {
+      at: now,
+      expected,
+      readings,
+      accountStates: readings.map((reading) => ({
+        account,
+        provider: "claude",
+        windowSeconds: reading.windowSeconds,
+        usable: true,
+        bankedAvailable: 0,
+      })),
+    });
+  };
+  for (let step = 0; step < (weeks.length * week) / (5 * minute); step++) {
+    if (step > 0 && step % 12 === 0) {
+      const used = hourly[step / 12 - 1]!;
+      weekly -= used;
+      // Whole 64ths, so expiring and new use add up exactly as the chain checks them.
+      uses.push({ at, amount: Math.round((used * 20 * 64) / 1_000) / 64 });
+    }
+    if (step > 0 && (at - start) % week === 0) weekly = 1_000;
+    await observe(at);
+    at += 5 * minute;
+  }
+  await observe(at);
+  return { history, storage, to: at };
+}
+
 type Sample = Awaited<ReturnType<typeof sampleWeeks>>;
 /** A test's own copy of a sample: the same stored history behind fresh objects. */
 function copy(sample: Sample): Sample {
@@ -161,6 +242,7 @@ const retainedSample = await sampleWeeks([regular, regular, regular, regular], {
   source: "unknown-plan",
   revision: "2026-10-30",
 });
+const rollingSample = await sampleRolling([regular, regular, regular]);
 const mixedSample = await sampleWeeks(
   [regular, regular, regular, regular],
   {
@@ -193,6 +275,83 @@ const mixedSample = await sampleWeeks(
     },
   ],
 );
+
+/** One more reading of the sample's account, `remaining` of 1,000 left, taken at `readAt`. */
+async function readAgain(sample: Sample, readAt: number, remaining: number, resetAt?: number) {
+  const reading = {
+    ...sample.latest,
+    observedAt: readAt,
+    staleAt: readAt + 6 * minute,
+    remaining,
+    ...(resetAt === undefined ? {} : { resetAt }),
+  };
+  await sample.history.observe("pool", {
+    at: readAt,
+    expected: sample.expected,
+    readings: [reading],
+    accountStates: [
+      {
+        account: reading.account,
+        provider: reading.provider,
+        windowSeconds,
+        usable: true,
+        bankedAvailable: 0,
+      },
+    ],
+  });
+  return async (to: number) =>
+    (await capacityOverview(sample.history, "pool", to - 7 * 24 * hour, to)).forecasts.find(
+      (entry) => entry.provider === "claude" && entry.windowSeconds === windowSeconds,
+    );
+}
+
+// The App tab's verdict reads this forecast between loads a minute apart. A balance counts at its
+// last-read value until its own reset, and its run-out is the reading's own: read at + balance / rate.
+test("a balance's run-out is anchored at its reading, so aging never moves it", async () => {
+  const sample = copy(thinSample);
+  const readAt = sample.to + 5 * minute;
+  const at = await readAgain(sample, readAt, 40);
+  const read = await at(readAt + minute);
+  assert.equal(read?.status, "estimated");
+  assert.ok(read.runsOutAt !== null && read.runsOutAt > readAt);
+  for (const later of [20 * minute, 3 * hour]) {
+    const aged = await at(readAt + later);
+    assert.deepEqual([aged?.status, aged?.runsOutAt], ["estimated", read.runsOutAt]);
+  }
+  // Past that instant nothing new was read: the run-out stays the reading's, now in the past.
+  const past = await at(read.runsOutAt + 2 * hour);
+  assert.deepEqual([past?.status, past?.runsOutAt], ["estimated", read.runsOutAt]);
+});
+
+test("Claude's rolling 5-hour forecast keeps its projection as its last sample ages", async () => {
+  const storage = new Memory();
+  for (const [key, value] of rollingSample.storage.values)
+    storage.values.set(key, structuredClone(value));
+  const history = new CapacityHistory(storage);
+  const at = async (to: number) =>
+    (await capacityOverview(history, "pool", to - 7 * 24 * hour, to)).forecasts.find(
+      (entry) => entry.windowSeconds === 18_000,
+    );
+  const read = await at(rollingSample.to);
+  assert.equal(read?.status, "estimated");
+  for (const later of [20 * minute, 3 * hour]) {
+    const aged = await at(rollingSample.to + later);
+    assert.deepEqual([aged?.status, aged?.runsOutAt], ["estimated", read.runsOutAt]);
+    assert.ok(!aged?.reasons.some((reason) => reason.startsWith("The rolling five-hour expiry")));
+  }
+});
+
+test("a balance read before its own reset is unread once that reset passes", async () => {
+  const sample = copy(thinSample);
+  const readAt = sample.to + 5 * minute;
+  const at = await readAgain(sample, readAt, 40, readAt + hour);
+  assert.equal((await at(readAt + 30 * minute))?.status, "estimated");
+  const reset = await at(readAt + 2 * hour);
+  assert.equal(reset?.status, "unavailable");
+  assert.ok(
+    reset?.reasons.includes("An account balance is missing, or its limit reset since it was read."),
+  );
+});
 
 test("serialized quota samples reach a seasonal service forecast after two weeks and advice after four", async () => {
   const thin = copy(thinSample);

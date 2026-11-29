@@ -16,9 +16,11 @@ function scriptedBoat(
 ) {
   let held = false;
   const calls: string[] = [];
+  const created: Array<{ readonly ttlSeconds?: number }> = [];
   const boat = {
-    async create() {
+    async create(input: { readonly ttlSeconds?: number }) {
       calls.push("create");
+      created.push(input);
       if (options.createRefused) throw options.createRefused;
       held = true;
       return { sandboxId: "bx_probe1", address: "192.0.2.10" };
@@ -42,14 +44,19 @@ function scriptedBoat(
       held = false;
     },
   } satisfies ProbeBoat;
-  return { boat, calls };
+  return { boat, calls, created };
 }
 
 test("the probe creates, checks, runs one command, deletes and reads back, printing steps only", async () => {
-  const { boat, calls } = scriptedBoat();
+  const { boat, calls, created } = scriptedBoat();
   const lines: string[] = [];
   await probe(boat, name, (line) => lines.push(line));
   assert.deepEqual(calls, ["create", "network", "find", "exec", "remove", "find"]);
+  // A probe machine whose delete failed is stopped by Boat ten minutes after its creation.
+  assert.deepEqual(
+    created.map((input) => input.ttlSeconds),
+    [600],
+  );
   assert.ok(lines.every((line) => JSON.parse(line).passed === true));
   assert.ok(lines.every((line) => !line.includes("192.0.2") && !line.includes("bx_")));
 });

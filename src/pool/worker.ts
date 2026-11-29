@@ -141,11 +141,13 @@ import { endpointMetadata } from "./model-history/record.ts";
 import { RuntimeProtection } from "./runtime-protection.ts";
 import { readRuntimeHealth } from "./runtime-health.ts";
 import { containerAnswer } from "./controller-unsent.ts";
-import { readinessReadMs } from "./runtime-slots/forced-restart-timing.ts";
+import { readinessReadMs, runtimeStatusReadMs } from "./runtime-slots/forced-restart-timing.ts";
 import { captureAllowanceExpiry, captureError } from "../telemetry/sentry.ts";
 import { brand } from "../../brand.ts";
 import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
 import { importRemovalPath } from "./import-removal/contract.ts";
+import { importCompletionOpsPath } from "./model-history/import-completion-ops-paths.ts";
+import { handleImportCompletionOps } from "./model-history/import-completion-ops.ts";
 import { ImportRemoval } from "./import-removal/operation.ts";
 import { handleImportRemoval } from "./import-removal/http.ts";
 import { removalSnapshot } from "./import-removal/snapshot.ts";
@@ -391,7 +393,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
           return readRuntimeHealth(
             ctx.container.getTcpPort(8318),
             env.POOL_MANAGEMENT_KEY,
-            AbortSignal.timeout(2_000),
+            AbortSignal.timeout(runtimeStatusReadMs),
           );
         },
         restart: (beforeStop) =>
@@ -1501,6 +1503,14 @@ export async function handlePoolWorkerRequest(
     callController(forwarded, env, receivedAt, defer, readmit);
   request = followsCaller(stripModelLifetimeRequest(request));
   const pathname = new URL(request.url).pathname;
+  // The production-ops lane's signed certificate operation; it needs only the history database.
+  if (pathname === importCompletionOpsPath)
+    return handleImportCompletionOps(
+      request,
+      env.POOL_AUTH_DATABASE?.connectionString,
+      env.POOL_APP_SIGNING_KEY,
+      `https://${brand.host}`,
+    );
   if (pathname === bulkImportPath)
     return routeBulkImport(request, {
       signingKey: env.POOL_APP_SIGNING_KEY,

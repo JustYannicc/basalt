@@ -5,6 +5,8 @@ export const poolLifecycle = {
   idleTimeoutMs: 2 * 60 * 60_000,
   refreshMs: 5 * 60_000,
   startupTimeoutMs: 180_000,
+  /** Between a startup's failed readiness reads. */
+  readinessRetryMs: 1_000,
 } as const;
 
 export interface PoolStatus {
@@ -176,7 +178,7 @@ export class PoolLifecycle {
       } catch {
         if (!this.driver.running()) throw new Error("The pool exited during startup");
         if (this.served) throw new PoolRuntimeUnhealthy();
-        await this.clock.sleep(1_000);
+        await this.clock.sleep(poolLifecycle.readinessRetryMs);
       }
     }
     throw new PoolStartupDeadline();

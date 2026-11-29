@@ -5,11 +5,11 @@
  * it, is printed only through `publicFailure`.
  */
 import { fileURLToPath } from "node:url";
-import { runChecks } from "./checks.ts";
+import { defaultIdleMs, runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
-import { operate, publicFailure } from "./operate.ts";
 import { exitRun, exitStage } from "./exit-run.ts";
-import { guard, runBudgetMinutes, type Stage } from "./settings.ts";
+import { operate, publicFailure } from "./operate.ts";
+import { exitRunLimits, guard, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
 
 const cloud = fileURLToPath(new URL("../../.upstream/apps/hosted/cloud", import.meta.url));
@@ -60,15 +60,14 @@ export function releaseStack(
 if (import.meta.main) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const token = process.env.CLOUDFLARE_API_TOKEN;
-  const idleMs = Number(process.env.ROUTE_SCRATCH_IDLE_MS ?? 600_000);
-  // The run step stops itself before its own limit, so the machine's life stays in its budget.
-  const deadline = Date.now() + runBudgetMinutes * 60_000;
+  const idleMs = Number(process.env.ROUTE_SCRATCH_IDLE_MS ?? defaultIdleMs);
   try {
     const { stage, mode } = guard(process.env, { credentialsLoaded: true });
     if (!accountId || !token) throw new Error("Missing Cloudflare credential");
     const exit = await exitStage(stage, mode, process.env);
     // The release entry's child inherits this environment, so the stack reads its inputs there.
     if (exit) Object.assign(process.env, exit.stackEnv);
+    const stack = releaseStack(cloud);
     try {
       const passed = await operate(stage, mode, {
         account: scratchAccount(
@@ -79,7 +78,18 @@ if (import.meta.main) {
           },
           stage,
         ),
-        stack: releaseStack(cloud),
+        // Stage 2's deploy builds the pool image; it is cut at its own limit, so the run step's
+        // worst case is that limit plus the summed check deadlines. Stage 1's deploy is unchanged.
+        stack: exit
+          ? (action, at, key, endAt) =>
+              stack(
+                action,
+                at,
+                key,
+                endAt ??
+                  (action === "deploy" ? Date.now() + exitRunLimits.deploy * 60_000 : undefined),
+              )
+          : stack,
         checks: (origin, key) =>
           exit?.prepared
             ? exitRun({
@@ -90,7 +100,6 @@ if (import.meta.main) {
                 stage: exit.prepared,
                 log: (line) => console.log(line),
                 idleMs,
-                deadline,
               })
             : runChecks({ origin, key, idleMs }),
         log: (line) => console.log(line),

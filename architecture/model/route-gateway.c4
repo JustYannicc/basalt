@@ -21,7 +21,7 @@ model {
     }
     routePeer = adapter "Pool route peer" {
       #basalt #v1
-      description "The entrypoint a pool container's route-peer.internal loopback reaches. Its pool comes only from the container binding. It accepts one WebSocket upgrade per route id, asks that pool which owner assigned the route, and refuses with close code 1008 when none did or 1013 when the gateway class is absent."
+      description "The entrypoint a pool container's route-peer.internal loopback reaches. Its pool comes only from the container binding. It accepts one WebSocket upgrade per route id, asks that pool which owner assigned the route, and refuses with close code 1008 when none did or 1013 when the gateway class is absent. Each runtime start installs that loopback within 5 s and logs POOL_ROUTE_PEER_INTERCEPT_INSTALLED with its time, or POOL_ROUTE_PEER_INTERCEPT_PENDING when the install fails or times out; neither line names a pool or a route."
       metadata {
         code "src/route/pool-peer.worker.ts"
         bindings "gateways.get(gateways.idFromName(routeId))=basalt.routeGatewayObject"

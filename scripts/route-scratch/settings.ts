@@ -21,12 +21,21 @@ export const applicationNames = (stage: Stage) =>
   stage === "test-route-scratch-2" ? [gatewayName(stage), cellName(stage)] : [gatewayName(stage)];
 
 /**
- * The machine is created inside the run step, so its life is that step plus the destroy and the
- * final sweep. The run stops itself after `runBudgetMinutes`, before the step's own limit, and
- * `workflow.test.ts` holds the three step limits to `machineMinutes`, ten under Boat's 90.
+ * Every limit of the exit-node run, in minutes, and the workflow's own step limits are these.
+ * `lifetime` is a cap Boat holds from the machine's creation (`ttlSeconds`): at it Boat stops the
+ * machine whatever the job does, so a job that dies mid-step can't keep it running past it. The
+ * deploy's limit applies on stage 2's path only. `workflow-exit.test.ts` holds the arithmetic:
+ * deploy, the summed check deadlines and the settle fit the run step, and the run step, the
+ * destroy and the sweep fit the lifetime.
  */
-export const runBudgetMinutes = 50;
-export const machineMinutes = 80;
+export const exitRunLimits = {
+  lifetime: 150,
+  runStep: 100,
+  deploy: 30,
+  destroy: 12,
+  sweep: 5,
+  job: 170,
+} as const;
 
 /** The echo stand-in's TCP port on the Boat machine, above the usual ephemeral ranges. */
 export const echoPort = 61443;

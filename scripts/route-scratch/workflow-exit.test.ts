@@ -1,15 +1,20 @@
 /**
  * The exit-node run's workflow, held to the Boat contract: the token reaches only the steps that
  * call Boat, only the jobs that name the route-scratch environment can read it, every run ends in
- * a destroy and a sweep whatever happened before, and the machine's whole life stays inside its
- * budget, ten minutes under Boat's 90.
+ * a destroy and a sweep whatever happened before, and every limit is `exitRunLimits`, with its
+ * arithmetic held here.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { Redacted } from "effect";
 import { maxLifetimeSeconds } from "./boat.ts";
-import { machineMinutes, runBudgetMinutes } from "./settings.ts";
+import { worstCaseMs } from "./checks.ts";
+import { exitSchedule } from "./exit-checks.ts";
+import { settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
+import { exitRunLimits } from "./settings.ts";
+import { simulatedStage } from "./test/simulated-stage.ts";
 
 const { parse } = createRequire(new URL("../architecture/package.json", import.meta.url))("yaml");
 
@@ -75,18 +80,48 @@ test("the destroy and the final sweep run whatever happened before them", () => 
   assert.equal(sweep?.run, "node scripts/route-scratch/sweep.ts");
 });
 
-test("the machine lives at most 80 minutes: the run stops itself, then the destroy and sweep end", () => {
-  const run = steps.find(
-    (step) => step.name === "Deploy, then run the checks or read back the deployment",
-  );
-  const [destroy, sweep] = steps.slice(-2);
+test("every limit is exitRunLimits: the run step holds its worst case, and Boat's cap outlasts the machine's steps", () => {
   const minutes = (step?: Step) => step?.["timeout-minutes"] ?? Number.POSITIVE_INFINITY;
-  assert.ok(runBudgetMinutes < minutes(run), "the run stops itself before its step limit kills it");
-  assert.ok(minutes(run) + minutes(destroy) + minutes(sweep) <= machineMinutes);
-  assert.ok(machineMinutes <= maxLifetimeSeconds / 60 - 10);
-  // A probe machine whose delete failed lives until the final sweep, inside the same budget.
-  const probe = steps.find((step) => step.run === "node scripts/route-scratch/probe.ts");
-  assert.ok(minutes(probe) + minutes(run) + minutes(destroy) + minutes(sweep) <= machineMinutes);
+  const named = (name: string) => steps.find((step) => step.name === name);
+  const run = named("Deploy, then run the checks or read back the deployment");
+  const [destroy, sweep] = steps.slice(-2);
+  assert.equal(minutes(run), exitRunLimits.runStep);
+  assert.equal(minutes(destroy), exitRunLimits.destroy);
+  assert.equal(minutes(sweep), exitRunLimits.sweep);
+  assert.equal(
+    minutes(named("Delete any machine of this test that Boat still holds")),
+    exitRunLimits.sweep,
+  );
+  assert.equal(exit["timeout-minutes"], exitRunLimits.job);
+  assert.equal(maxLifetimeSeconds, exitRunLimits.lifetime * 60);
+
+  // The run step: stage 2's deploy cut at its limit, every check at its deadline, the settle, the
+  // exit's removal. The worst case is the sum, never a timer of the run's own.
+  const stage = simulatedStage();
+  const setup = setupSchedule({
+    machine: stage.machine,
+    authority: { certificate: "ca", sign: async () => "leaf", remove: async () => undefined },
+    address: Redacted.make("192.0.2.10"),
+    echoPort: 61443,
+    log: () => undefined,
+    capped: async () => true,
+  });
+  const worst =
+    exitRunLimits.deploy * 60_000 +
+    worstCaseMs([...setup, ...exitSchedule(stage.deps, [])]) +
+    settleMs +
+    teardownMs;
+  assert.ok(worst < exitRunLimits.runStep * 60_000, `${worst / 60_000} minutes`);
+
+  // The machine is created inside the run step; Boat stops it at the cap whatever the job does, so
+  // the run, the destroy and the final sweep all end before it.
+  assert.ok(
+    exitRunLimits.runStep + exitRunLimits.destroy + exitRunLimits.sweep < exitRunLimits.lifetime,
+  );
+  // Every step's limit fits the job's; steps without one are the job's few seconds of setup.
+  assert.ok(
+    steps.reduce((sum, step) => sum + (step["timeout-minutes"] ?? 0), 0) <= exitRunLimits.job,
+  );
   for (const step of steps.filter((step) => /^(node|npm) /u.test(step.run ?? "")))
     assert.ok(step["timeout-minutes"] !== undefined, step.name ?? step.run ?? "a step");
 });

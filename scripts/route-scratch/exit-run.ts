@@ -7,11 +7,18 @@
  */
 import { Redacted } from "effect";
 import { join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { BoatError, boatClient, type BoatClient } from "./boat.ts";
+import { BoatError, boatClient, maxLifetimeSeconds, type BoatClient } from "./boat.ts";
 import { scratchAuthority, type ScratchAuthority } from "./ca.ts";
-import { assertScratchOrigin } from "./checks.ts";
-import { runExitChecks } from "./exit-checks.ts";
+import {
+  assertScratchOrigin,
+  runSchedule,
+  type Check,
+  type CheckOutcome,
+  type Schedule,
+} from "./checks.ts";
+import { exitSchedule, kindOf } from "./exit-checks.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
 import { MachineError } from "./machine/command.ts";
@@ -50,7 +57,6 @@ export interface ExitRunInput {
   readonly stage: ExitStage;
   readonly log: (line: string) => void;
   readonly idleMs?: number;
-  readonly deadline: number;
 }
 
 /**
@@ -61,6 +67,7 @@ export interface ExitRunInput {
  * own public address.
  */
 export const setupChecks = {
+  capped: `setup: Boat stops the machine ${maxLifetimeSeconds / 60} minutes after its creation, whatever the run does`,
   firewall:
     "setup: the machine's firewall lets in only the control server, STUN, the exit's WireGuard port, the echo and Boat's own agent and tunnel",
   control: "setup: the control server starts with the run's certificate",
@@ -96,56 +103,83 @@ export interface SetUpInput {
   readonly address: Redacted.Redacted<string>;
   readonly echoPort: number;
   readonly log: (line: string) => void;
-  /** The route checks, run only once every setup check passed. */
-  readonly checks: () => Promise<Record<string, boolean>>;
+  /** Boat's own record of the machine's lifetime cap holds the run's lifetime. */
+  readonly capped: () => Promise<boolean>;
 }
 
-/** Every setup and route check's result. The exit node is removed from the machine whatever happened. */
-export async function setUpThenCheck({
+/**
+ * Boat holds the cap set at creation: the full lifetime, and a stop time no later than that from
+ * now. A cap a plan or fair-use limit shortened, or none at all, fails the setup.
+ */
+export function lifetimeCapped(
+  machine: { readonly ttlSeconds?: unknown; readonly archiveAfter?: unknown } | undefined,
+  now: number,
+) {
+  const stops =
+    typeof machine?.archiveAfter === "string" ? Date.parse(machine.archiveAfter) : Number.NaN;
+  return (
+    machine?.ttlSeconds === maxLifetimeSeconds &&
+    stops > now &&
+    stops <= now + maxLifetimeSeconds * 1_000
+  );
+}
+
+/**
+ * The setup rows, each needing the one before. A failure prints its code on its own line, then the
+ * schedule prints the row's closed word.
+ */
+export function setupSchedule({
   machine,
   authority,
   address,
   echoPort,
   log,
-  checks,
-}: SetUpInput) {
-  const results: Record<string, boolean> = {};
-  const step = async (name: string, work: () => Promise<unknown>) => {
-    let reason: string | undefined;
-    try {
-      await work();
-      results[name] = true;
-    } catch (error) {
-      results[name] = false;
-      reason = setupFailure(error);
-    }
-    log(JSON.stringify({ check: name, passed: results[name], ...(reason ? { reason } : {}) }));
-    return results[name];
+  capped,
+}: SetUpInput): Schedule {
+  const step = (
+    name: string,
+    deadlineMs: number,
+    work: () => Promise<unknown>,
+    needs?: string,
+  ) => ({
+    name,
+    deadlineMs,
+    ...(needs ? { needs: [needs] } : {}),
+    work: async () => {
+      try {
+        await work();
+        return true;
+      } catch (error) {
+        log(JSON.stringify({ check: name, reason: setupFailure(error) }));
+        return false;
+      }
+    },
+  });
+  /** The machine's inbound policy is open, so its own firewall must hold before anything listens. */
+  const walled = async (exitRunning: boolean) => {
+    if (!admitsOnly(await machine.firewall(), { echoPort, exitRunning }))
+      throw new MachineError("machine_firewall_failed");
   };
-  try {
-    /** The machine's inbound policy is open, so its own firewall must hold before anything listens. */
-    const walled = async (exitRunning: boolean) => {
-      if (!admitsOnly(await machine.firewall(), { echoPort, exitRunning }))
-        throw new MachineError("machine_firewall_failed");
-    };
+  return [
+    step(setupChecks.capped, 30_000, async () => {
+      if (!(await capped())) throw new Error("route_scratch_lifetime_uncapped");
+    }),
     // Read back before the control server starts and before the gateway first reaches the machine.
-    const sealed = await step(setupChecks.firewall, async () => {
-      await machine.ready();
-      await walled(false);
-    });
-    // The agent's port stays as the provider ships it; where its connections come from is the
-    // evidence for narrowing it later. Read while the run's own commands are going through it.
-    const agent = async (when: string) =>
-      log(
-        JSON.stringify({
-          ...agentFact(await machine.agentPaths().catch(() => undefined)),
-          when,
-        }),
-      );
-    if (sealed) await agent("at setup");
-    const ready =
-      sealed &&
-      (await step(setupChecks.control, async () => {
+    // The machine's own wait for its setup script is five minutes.
+    step(
+      setupChecks.firewall,
+      330_000,
+      async () => {
+        await machine.ready();
+        await walled(false);
+        await agentRead(machine, log, "at setup");
+      },
+      setupChecks.capped,
+    ),
+    step(
+      setupChecks.control,
+      120_000,
+      async () => {
         try {
           const certificate = await authority.sign(await machine.csr(), Redacted.value(address));
           await machine.install({ cert: certificate, ca: authority.certificate, address });
@@ -153,22 +187,96 @@ export async function setUpThenCheck({
           // The machine holds its signed certificate now; the CA's key has nothing left to sign.
           await authority.remove();
         }
-      }));
-    if (
-      ready &&
-      (await step(setupChecks.join, async () => machine.exit.start(await machine.preauthKey()))) &&
-      (await step(setupChecks.published, () => walled(true))) &&
-      (await step(setupChecks.reference, async () => {
+      },
+      setupChecks.firewall,
+    ),
+    step(
+      setupChecks.join,
+      150_000,
+      async () => machine.exit.start(await machine.preauthKey()),
+      setupChecks.control,
+    ),
+    step(setupChecks.published, 60_000, () => walled(true), setupChecks.join),
+    step(
+      setupChecks.reference,
+      90_000,
+      async () => {
         // The echo files a request under the case active when it arrives, and drops it otherwise.
         await machine.echo.mark("exit-reference");
         await machine.exit.reference("exit-reference");
         await machine.echo.learn("exit", "exit-reference");
-      }))
-    )
-      Object.assign(results, await checks());
-    if (sealed) await agent("after the checks");
-    return results;
+      },
+      setupChecks.published,
+    ),
+  ];
+}
+
+/**
+ * The agent's port stays as the provider ships it; where its connections come from is the evidence
+ * for narrowing it later. Read while the run's own commands are going through it.
+ */
+async function agentRead(
+  machine: Pick<SetUpMachine, "agentPaths">,
+  log: (line: string) => void,
+  when: string,
+) {
+  log(JSON.stringify({ ...agentFact(await machine.agentPaths().catch(() => undefined)), when }));
+}
+
+/** A machine command ignores a check's signal; the longest one ends 135 s after it started. */
+export const settleMs = 150_000;
+/**
+ * The most the end of the run takes once the checks settled: the agent read (30 s), the exit's
+ * removal and its read-back (60 s each), every command with Boat's 15 s on top.
+ */
+export const teardownMs = 200_000;
+
+/**
+ * The setup rows, then the route's, on one schedule. Only the verdict's rows are returned; steps 6
+ * to 9 and the moves print as reports and steps. The exit node is removed from the machine
+ * whatever happened, once every check's work has ended.
+ */
+export async function setUpThenCheck(
+  input: SetUpInput,
+  route: (needs: readonly string[]) => Schedule,
+): Promise<Record<string, CheckOutcome>> {
+  const { machine, authority, log } = input;
+  const running = new Set<Promise<unknown>>();
+  const track = (check: Check): Check => ({
+    ...check,
+    work: (signal) => {
+      const work = check.work(signal);
+      running.add(work);
+      const done = () => running.delete(work);
+      work.then(done, done);
+      return work;
+    },
+  });
+  const schedule = [...setupSchedule(input), ...route([setupChecks.reference])].map((step) =>
+    "name" in step ? track(step) : step.map(track),
+  );
+  let results: Record<string, CheckOutcome> = {};
+  try {
+    results = await runSchedule(schedule, (line) => {
+      const { check, result } = JSON.parse(line) as { check: string; result: CheckOutcome };
+      const kind = kindOf(check);
+      log(JSON.stringify(kind === "check" ? { check, result } : { [kind]: check, result }));
+    });
+    return Object.fromEntries(Object.entries(results).filter(([name]) => kindOf(name) === "check"));
   } finally {
+    // A check past its deadline may still be inside a machine command; the exit goes after it.
+    const waited = new AbortController();
+    const settled = await Promise.race([
+      Promise.allSettled([...running]).then(() => true),
+      pause(settleMs, undefined, { signal: waited.signal }).then(
+        () => false,
+        () => false,
+      ),
+    ]);
+    waited.abort();
+    if (!settled) log(JSON.stringify({ step: "every check's work ended", result: "timed out" }));
+    if (results[setupChecks.firewall] === "passed")
+      await agentRead(machine, log, "after the checks");
     // A setup that stopped before the certificate was signed still leaves no CA key behind.
     await authority.remove().catch(() => undefined);
     await machine.exit.remove().catch(() => undefined);
@@ -178,16 +286,7 @@ export async function setUpThenCheck({
 }
 
 /** Whether every check passed; a machine Boat doesn't hold throws with a code only. */
-export async function exitRun({
-  origin,
-  key,
-  boat,
-  name,
-  stage,
-  log,
-  idleMs,
-  deadline,
-}: ExitRunInput) {
+export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: ExitRunInput) {
   // The signed envelopes and the sign-in flow go to the scratch stage's own Worker only.
   assertScratchOrigin(origin);
   const found = await boat.findByName(name);
@@ -197,25 +296,23 @@ export async function exitRun({
   // Only the probe's machine is held to the policy; this one's is reported, so a policy Boat has
   // not applied yet shows as itself rather than as a failed setup or route.
   log(JSON.stringify(policyFact(await boat.networkPolicy(found.sandboxId).catch(() => undefined))));
-  return setUpThenCheck({
-    machine,
-    authority: stage.authority,
-    address,
-    echoPort,
-    log,
-    checks: async () =>
-      (
-        await runExitChecks({
-          client: stageClient(origin, key, { address: Redacted.value(address), port: echoPort }),
+  const client = stageClient(origin, key, { address: Redacted.value(address), port: echoPort });
+  const capped = async () => lifetimeCapped(await boat.read(found.sandboxId), Date.now());
+  return setUpThenCheck(
+    { machine, authority: stage.authority, address, echoPort, log, capped },
+    (needs) =>
+      exitSchedule(
+        {
+          client,
           machine,
           log,
-          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+          sleep: (ms, signal) => pause(ms, undefined, { signal }),
           now: Date.now,
-          idleMs,
-          deadline,
-        })
-      ).results,
-  });
+          ...(idleMs === undefined ? {} : { idleMs }),
+        },
+        needs,
+      ),
+  );
 }
 
 /** The machine's network policy as a log fact: Boat's own enum values only, nothing else. */

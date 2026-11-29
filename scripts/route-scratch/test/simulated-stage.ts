@@ -29,6 +29,8 @@ export interface SimulatedOptions {
   readonly noDirect?: boolean;
   /** A scanner calls a path the run never uses while this case is active. */
   readonly scannerIn?: string;
+  /** Thawing the exit fails, and the exit stays frozen. */
+  readonly thawFails?: boolean;
 }
 
 export function simulatedStage(options: SimulatedOptions = {}) {
@@ -70,7 +72,7 @@ export function simulatedStage(options: SimulatedOptions = {}) {
 
   const client: StageClient = {
     answers: async () => true,
-    async acquire(action, extra = {}) {
+    async acquire(_signal, action, extra = {}) {
       if (action === "start") return reply({ url: "https://login.example.invalid/register/key" });
       if (action === "status") return reply({ state: approved ? "connected" : "waiting" });
       if (action === "exits")
@@ -82,7 +84,7 @@ export function simulatedStage(options: SimulatedOptions = {}) {
       if (action === "reading") return reply({ reading: reading() });
       return reply({});
     },
-    async cell(model, { stream }: { stream?: boolean } = {}) {
+    async cell(model, { stream }) {
       clock += 250;
       if (options.scannerIn !== undefined && current === options.scannerIn)
         arrive("scanner-address", "stray");
@@ -201,6 +203,7 @@ export function simulatedStage(options: SimulatedOptions = {}) {
         exit.frozen = true;
       },
       async thaw() {
+        if (options.thawFails) throw new Error("machine_exit_failed");
         exit.frozen = false;
       },
       async stop() {
@@ -225,7 +228,7 @@ export function simulatedStage(options: SimulatedOptions = {}) {
       client,
       machine,
       log: (line: string) => lines.push(line),
-      sleep: async (ms: number) => {
+      sleep: async (ms: number, _signal: AbortSignal) => {
         clock += ms;
         if (options.lateLeak !== undefined && lastRead.has(options.lateLeak) && !lateLeaked) {
           lateLeaked = true;

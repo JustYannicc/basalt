@@ -48,6 +48,14 @@ export interface LoadInput {
   readonly clock?: Clock;
   /** The mock's own record of its sends. Without one, or unread, no call is in time. */
   readonly witness?: Witness;
+  /**
+   * The io probe's clock; wall time unless given. A test on a shared machine gives the loop
+   * thread's CPU time, so the scheduler holding the process off the CPU is not counted as the
+   * driver's own wait, while a block of the driver's loop still is. That clock misses a block
+   * spent asleep in a synchronous call (a sync write to a stalled disk, a spawnSync), which only
+   * the wall clock sees.
+   */
+  readonly ioProbeClock?: () => number;
 }
 
 export interface LoadRun {
@@ -105,7 +113,7 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
   const next = kindRotation(shape.mix);
   // How long an answer could have waited on the driver's own loop, measured for the whole run: a
   // wait there delays every clock read a timing depends on. The run starts once the probe answers.
-  const probe = await startIoProbe();
+  const probe = await startIoProbe(input.ioProbeClock);
   const started = clock.now();
   const end = started + shape.durationMs;
   // Aborted by the first non-pass, a worker's error or the budget's last call: no worker starts another.
@@ -136,6 +144,9 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
         firstFailure = record.call;
         halt.abort();
       }
+      // The time between one worker's calls; a stop or the run's end cuts it short.
+      if (shape.thinkMs > 0 && !halt.signal.aborted)
+        await clock.sleep(Math.min(shape.thinkMs, end - clock.now()), halt.signal);
     }
   };
   await Promise.all(
@@ -254,7 +265,7 @@ export function summaryLines(run: LoadRun, shape: LoadShape): string[] {
     ? `${shape.ramp.from}+${shape.ramp.step}/${shape.ramp.intervalMs / 1_000}s`
     : "none";
   lines.push(
-    `load shape concurrency=${shape.concurrency} duration_s=${shape.durationMs / 1_000} ramp=${ramp} calls=${shape.calls ?? "unbounded"} mix=${shape.mix.map((kind) => `${kind.name}:${kind.weight}`).join(",")}`,
+    `load shape concurrency=${shape.concurrency} think_s=${shape.thinkMs / 1_000} duration_s=${shape.durationMs / 1_000} ramp=${ramp} calls=${shape.calls ?? "unbounded"} mix=${shape.mix.map((kind) => `${kind.name}:${kind.weight}`).join(",")}`,
   );
   return lines;
 }

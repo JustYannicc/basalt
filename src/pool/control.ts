@@ -820,6 +820,7 @@ const routes: Record<string, Route> = {
       home.view(isOwner, deps.views, url.searchParams.get("fresh") === "true", deps.now),
       identities(),
     ]);
+    // Undefined only when both reads failed: the host's membership read answers or throws.
     const presented = deps.nativeMembership ? nativeAccountView(view, membership) : view;
     const caller = text(request.headers.get(callerHeader)) ?? (isOwner ? accountId : undefined);
     // A route reading never fails the pool view; without one the row is simply absent.

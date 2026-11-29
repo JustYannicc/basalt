@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Redacted } from "effect";
-import { policyFact, setupChecks, setUpThenCheck, type SetUpMachine } from "./exit-run.ts";
+import type { Check } from "./checks.ts";
+import { maxLifetimeSeconds } from "./boat.ts";
+import {
+  lifetimeCapped,
+  policyFact,
+  setupChecks,
+  setUpThenCheck,
+  type SetUpMachine,
+} from "./exit-run.ts";
 import { MachineError } from "./machine/command.ts";
 import type { FirewallView } from "./machine/firewall.ts";
 
@@ -60,39 +68,53 @@ function machine(failAt?: Step) {
   return { fake, calls };
 }
 
-function run(failAt?: Step) {
+const routeRow = "20 of 20 routed calls arrive from the exit node";
+
+function run(
+  failAt?: Step,
+  route?: (needs: readonly string[]) => Check[],
+  capped: () => Promise<boolean> = async () => true,
+) {
   const { fake, calls } = machine(failAt);
   const lines: string[] = [];
   let removed = 0;
   let checked = 0;
-  const done = setUpThenCheck({
-    machine: fake,
-    authority: {
-      certificate: "ca",
-      sign: async () => "leaf",
-      remove: async () => {
-        removed += 1;
+  const done = setUpThenCheck(
+    {
+      machine: fake,
+      authority: {
+        certificate: "ca",
+        sign: async () => "leaf",
+        remove: async () => {
+          removed += 1;
+        },
       },
+      address: Redacted.make("192.0.2.10"),
+      echoPort: 61443,
+      log: (line) => lines.push(line),
+      capped,
     },
-    address: Redacted.make("192.0.2.10"),
-    echoPort: 61443,
-    log: (line) => lines.push(line),
-    checks: async () => {
-      checked += 1;
-      return { "20 of 20 routed calls arrive from the exit node": true };
-    },
-  });
+    route ??
+      ((needs) => [
+        {
+          name: routeRow,
+          deadlineMs: 1_000,
+          needs,
+          work: async () => {
+            checked += 1;
+            return true;
+          },
+        },
+      ]),
+  );
   return { done, calls, lines, removed: () => removed, checked: () => checked };
 }
 
 test("a setup that holds runs the route checks, and every result is reported together", async () => {
   const ok = run();
   const results = await ok.done;
-  assert.deepEqual(Object.keys(results), [
-    ...Object.values(setupChecks),
-    "20 of 20 routed calls arrive from the exit node",
-  ]);
-  assert.ok(Object.values(results).every(Boolean));
+  assert.deepEqual(Object.keys(results), [...Object.values(setupChecks), routeRow]);
+  assert.ok(Object.values(results).every((result) => result === "passed"));
   assert.ok(ok.removed() >= 1, "the CA's key is deleted once the certificate is signed");
   // The firewall is read back before the control server starts and again once the exit runs; the
   // echo drops a request no case is marked for, so the reference case is marked first.
@@ -117,19 +139,20 @@ test("a setup step that fails reads as setup failed, runs no route check, and st
   ] as const) {
     const broken = run(failAt);
     const results = await broken.done;
-    assert.equal(results[failed], false, failAt);
+    assert.equal(results[failed], "failed", failAt);
     assert.equal(broken.checked(), 0, `${failAt}: no route check ran`);
-    assert.ok(!Object.keys(results).some((name) => !name.startsWith("setup: ")), failAt);
+    assert.equal(results[routeRow], "not run", failAt);
     assert.ok(broken.removed() >= 1, `${failAt}: the CA's key is gone`);
     assert.ok(broken.calls.includes("remove"), `${failAt}: the exit is removed`);
     assert.ok(broken.lines.every((line) => !line.includes("192.0.2") && !line.includes("hskey")));
     // The first real run says why: the machine's error code, which holds no output or address.
     assert.ok(
       broken.lines.includes(
-        JSON.stringify({ check: failed, passed: false, reason: "machine_exit_failed exit 1" }),
+        JSON.stringify({ check: failed, reason: "machine_exit_failed exit 1" }),
       ),
       failAt,
     );
+    assert.ok(broken.lines.includes(JSON.stringify({ check: failed, result: "failed" })), failAt);
   }
 });
 
@@ -140,14 +163,12 @@ test("a machine whose firewall lets in anything else is refused before the contr
   ] as const) {
     const open = run(failAt);
     const results = await open.done;
-    assert.equal(results[failed], false, failAt);
+    assert.equal(results[failed], "failed", failAt);
     assert.equal(open.checked(), 0, `${failAt}: no route check ran`);
     assert.ok(!open.calls.includes(before), `${failAt}: stopped before ${before}`);
     assert.ok(open.removed() >= 1, `${failAt}: the CA's key is gone`);
     assert.ok(
-      open.lines.includes(
-        JSON.stringify({ check: failed, passed: false, reason: "machine_firewall_failed" }),
-      ),
+      open.lines.includes(JSON.stringify({ check: failed, reason: "machine_firewall_failed" })),
       failAt,
     );
   }
@@ -175,23 +196,76 @@ test("the machine's network policy is reported in Boat's own values only", () =>
 test("an agent read that fails is reported as unread and fails nothing", async () => {
   const { fake } = machine();
   const lines: string[] = [];
-  const results = await setUpThenCheck({
-    machine: {
-      ...fake,
-      agentPaths: async () => {
-        throw new MachineError("machine_agent_failed", 1);
+  const results = await setUpThenCheck(
+    {
+      machine: {
+        ...fake,
+        agentPaths: async () => {
+          throw new MachineError("machine_agent_failed", 1);
+        },
       },
+      authority: { certificate: "ca", sign: async () => "leaf", remove: async () => undefined },
+      address: Redacted.make("192.0.2.10"),
+      echoPort: 61443,
+      log: (line) => lines.push(line),
+      capped: async () => true,
     },
-    authority: { certificate: "ca", sign: async () => "leaf", remove: async () => undefined },
-    address: Redacted.make("192.0.2.10"),
-    echoPort: 61443,
-    log: (line) => lines.push(line),
-    checks: async () => ({ "20 of 20 routed calls arrive from the exit node": true }),
-  });
-  assert.ok(Object.values(results).every(Boolean));
+    (needs) => [{ name: routeRow, deadlineMs: 1_000, needs, work: async () => true }],
+  );
+  assert.ok(Object.values(results).every((result) => result === "passed"));
   assert.ok(
     lines.includes(
       JSON.stringify({ fact: "the provider agent's paths", read: false, when: "at setup" }),
     ),
   );
+});
+
+test("a check past its deadline reads timed out, and the exit is removed only once its work ended", async () => {
+  const slow = run(undefined, (needs) => [
+    {
+      name: routeRow,
+      deadlineMs: 30,
+      needs,
+      // A machine command ignores the signal and ends on its own a little later.
+      work: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        slow.calls.push("the slow command ended");
+        return true;
+      },
+    },
+  ]);
+  const results = await slow.done;
+  assert.equal(results[routeRow], "timed out");
+  assert.ok(slow.lines.includes(JSON.stringify({ check: routeRow, result: "timed out" })));
+  const ended = slow.calls.indexOf("the slow command ended");
+  assert.ok(ended >= 0 && ended < slow.calls.lastIndexOf("remove"), slow.calls.join(", "));
+});
+
+test("a machine Boat doesn't hold to the run's lifetime is refused before anything reaches it", async () => {
+  const uncapped = run(undefined, undefined, async () => false);
+  const results = await uncapped.done;
+  assert.equal(results[setupChecks.capped], "failed");
+  assert.equal(results[setupChecks.firewall], "not run");
+  assert.equal(results[routeRow], "not run");
+  assert.ok(!uncapped.calls.includes("ready"), "the machine is never asked anything");
+  assert.ok(uncapped.calls.includes("remove"), "the exit's removal still runs");
+  assert.ok(
+    uncapped.lines.includes(
+      JSON.stringify({ check: setupChecks.capped, reason: "route_scratch_lifetime_uncapped" }),
+    ),
+  );
+});
+
+test("the cap holds only as Boat's own record of the full lifetime, ending no later than that from now", () => {
+  const now = Date.parse("2026-11-29T09:00:00Z");
+  const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
+  const full = maxLifetimeSeconds;
+  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(140) }, now), true);
+  // Shortened by a plan or fair-use limit, disabled, past, beyond the cap, or missing.
+  assert.equal(lifetimeCapped({ ttlSeconds: 7_200, archiveAfter: at(110) }, now), false);
+  assert.equal(lifetimeCapped({ ttlSeconds: null, archiveAfter: null }, now), false);
+  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(-1) }, now), false);
+  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: at(151) }, now), false);
+  assert.equal(lifetimeCapped({ ttlSeconds: full, archiveAfter: "soon" }, now), false);
+  assert.equal(lifetimeCapped(undefined, now), false);
 });

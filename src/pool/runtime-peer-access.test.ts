@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { handoffRuntime } from "../../scripts/pool-tests/runtime-handoff-fixture.ts";
 import {
@@ -9,6 +10,29 @@ import { RuntimeSqlite } from "../../scripts/pool-tests/runtime-handoff-storage.
 import { HomePeerAccess, type HomePeerSource } from "./runtime-slots/peer-access.ts";
 import { RuntimeEndpoint } from "./runtime-slots/endpoint.ts";
 import { launchStorageKey } from "./launch-ledger.ts";
+import { SlotRefused } from "./runtime-slots/contract.ts";
+
+// Node has no Workers runtime; the home-peer transport's own module needs only its base classes.
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "cloudflare:workers")
+      return {
+        url: "data:text/javascript,export class DurableObject {} export class WorkerEntrypoint {}",
+        shortCircuit: true,
+      };
+    return next(specifier, context);
+  },
+});
+const homePeerModule = "./home-peer.worker.ts";
+const {
+  RuntimeHomePeerTransport,
+}: {
+  RuntimeHomePeerTransport: new (
+    ctx: object,
+    key: string,
+    health: (identity: unknown) => Promise<unknown>,
+  ) => { configure(source: HomePeerSource): Promise<void> };
+} = await import(homePeerModule);
 
 async function fixture(failInstall = false) {
   const target = {
@@ -117,4 +141,34 @@ test("a sibling, a changed launch generation and a stopped runtime cannot borrow
   f.crash();
   await assert.rejects(f.gate.assert(source), /uncertain/);
   assert.equal(f.calls.start, 1);
+});
+
+test("a home-peer intercept install that never answers refuses as uncertain after 10 s, not never", async (context) => {
+  const f = await fixture();
+  context.after(f.cleanup);
+  await f.endpoint.start(f.target, AbortSignal.timeout(5_000));
+  let asked = () => {};
+  const installing = new Promise<void>((resolve) => (asked = resolve));
+  f.hooks.intercept = () => {
+    asked();
+    return new Promise<void>(() => {});
+  };
+  const transport = new RuntimeHomePeerTransport(f.ctx, f.env.POOL_DEPLOYMENT_KEY!, async () => {});
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let settled: unknown = "pending";
+  // Read through a call, so an assertion on one read doesn't narrow the next.
+  const outcome = (): unknown => settled;
+  transport.configure(f.source()).then(
+    () => (settled = "installed"),
+    (error: unknown) => (settled = error),
+  );
+  await installing;
+  context.mock.timers.tick(9_999);
+  await new Promise(setImmediate);
+  assert.equal(outcome(), "pending");
+  context.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  const ended = outcome();
+  assert.ok(ended instanceof SlotRefused, `configure ended with ${String(ended)}`);
+  assert.equal(ended.reason, "uncertain");
 });
