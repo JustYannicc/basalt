@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Effect, Layer, Context, Redacted } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "../recipes/journey-environment.mjs";
 import { startScenario } from "../../.upstream/e2e/sdk/scenario.ts";
 import { Target } from "../../.upstream/e2e/support/platform.ts";
 import { Actors } from "../../.upstream/e2e/support/actors.ts";
@@ -33,9 +33,16 @@ const { chromium } = require("playwright");
 process.chdir(upstream);
 
 let checks = 0;
-const check = (condition, message) => { assert.ok(condition, message); checks++; };
-const equal = (actual, expected, message) => { assert.equal(actual, expected, message); checks++; };
-const privateAppend = (path, value) => appendFileSync(path, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+const check = (condition, message) => {
+  assert.ok(condition, message);
+  checks++;
+};
+const equal = (actual, expected, message) => {
+  assert.equal(actual, expected, message);
+  checks++;
+};
+const privateAppend = (path, value) =>
+  appendFileSync(path, `${JSON.stringify(value)}\n`, { mode: 0o600 });
 const appsReleaseReport = (manifest, publishedApps, frameworkManifest, frameworkProtocol) => ({
   publishedAppsVersion: publishedApps.version,
   publishedAppsProtocol: publishedApps.frameworkProtocol,
@@ -48,7 +55,11 @@ const appsReleaseReport = (manifest, publishedApps, frameworkManifest, framework
 
 async function vendorSpec(url, directory) {
   const address = new URL(url);
-  assert.equal(address.origin, "https://raw.githubusercontent.com", "Only the package's public static Swagger source may be fetched");
+  assert.equal(
+    address.origin,
+    "https://raw.githubusercontent.com",
+    "Only the package's public static Swagger source may be fetched",
+  );
   const response = await fetch(address, { redirect: "error", signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Slack Swagger source returned HTTP ${response.status}`);
   const raw = await response.text();
@@ -56,8 +67,14 @@ async function vendorSpec(url, directory) {
   const spec = JSON.parse(raw);
   assert.equal(spec.swagger, "2.0", "Slack source no longer points at its Swagger 2.0 document");
   assert.ok(spec.paths?.["/auth.test"], "Slack Swagger document lacks auth.test");
-  assert.ok(spec.paths?.["/conversations.history"]?.get, "Slack Swagger document lacks conversations.history");
-  assert.ok(spec.paths?.["/chat.postMessage"]?.post, "Slack Swagger document lacks chat.postMessage");
+  assert.ok(
+    spec.paths?.["/conversations.history"]?.get,
+    "Slack Swagger document lacks conversations.history",
+  );
+  assert.ok(
+    spec.paths?.["/chat.postMessage"]?.post,
+    "Slack Swagger document lacks chat.postMessage",
+  );
   return spec;
 }
 
@@ -91,20 +108,42 @@ const program = Effect.gen(function* () {
   const appMethod = slackUserMethod(source);
   equal(appMethod.userScopes.length, 39, "The frozen Slack user_scope list must contain 39 scopes");
   const manifest = JSON.parse(source.files.find((file) => file.path === "package.json").content);
-  const captured = JSON.parse(yield* Effect.promise(() => readFile(join(root, "src/catalog/slack.published.json"), "utf8")));
-  equal(captured.package, source.package, "The carried package differs from the captured published package");
-  const capturedManifest = JSON.parse(captured.files.find((file) => file.path === "package.json").content);
+  const captured = JSON.parse(
+    yield* Effect.promise(() => readFile(join(root, "src/catalog/slack.published.json"), "utf8")),
+  );
+  equal(
+    captured.package,
+    source.package,
+    "The carried package differs from the captured published package",
+  );
+  const capturedManifest = JSON.parse(
+    captured.files.find((file) => file.path === "package.json").content,
+  );
   const frameworkDirectory = join(upstream, ".local/basalt-framework");
   yield* Effect.promise(() => accessFile(join(frameworkDirectory, "framework.json")));
-  const framework = JSON.parse(yield* Effect.promise(() => readFile(join(frameworkDirectory, "framework.json"), "utf8")));
+  const framework = JSON.parse(
+    yield* Effect.promise(() => readFile(join(frameworkDirectory, "framework.json"), "utf8")),
+  );
   const frameworkManifest = JSON.parse(framework["package.json"]);
-  equal(frameworkManifest.version, appsVersion, "The built compiler framework does not match the pinned apps release");
-  equal(manifest.dependencies?.apps, frameworkManifest.version,
-    "The Basalt catalog package must pin the prepared host's exact apps release");
-  const frameworkProtocol = Number(framework["types/apps/src/contracts/protocol-version.d.ts"]
-    ?.match(/frameworkProtocol\s*=\s*(\d+)/)?.[1]);
-  check(Number.isInteger(frameworkProtocol) && frameworkProtocol > 0,
-    "The built Basalt framework must identify its protocol");
+  equal(
+    frameworkManifest.version,
+    appsVersion,
+    "The built compiler framework does not match the pinned apps release",
+  );
+  equal(
+    manifest.dependencies?.apps,
+    frameworkManifest.version,
+    "The Basalt catalog package must pin the prepared host's exact apps release",
+  );
+  const frameworkProtocol = Number(
+    framework["types/apps/src/contracts/protocol-version.d.ts"]?.match(
+      /frameworkProtocol\s*=\s*(\d+)/,
+    )?.[1],
+  );
+  check(
+    Number.isInteger(frameworkProtocol) && frameworkProtocol > 0,
+    "The built Basalt framework must identify its protocol",
+  );
 
   // Supply the test client through the host's supported fixture setting.
   const hostedClient = {
@@ -128,23 +167,40 @@ const program = Effect.gen(function* () {
   const authorizationPath = new URL(hostedClient.server.authorizationUrl).pathname;
   const tokenPath = new URL(hostedClient.server.tokenUrl).pathname;
   const mock = yield* Effect.acquireRelease(
-    Effect.promise(() => startSlackMock({
-      directory, source, vendorSpec: spec, userScope: appMethod.userScope, authorizationPath, tokenPath,
-    })),
+    Effect.promise(() =>
+      startSlackMock({
+        directory,
+        source,
+        vendorSpec: spec,
+        userScope: appMethod.userScope,
+        authorizationPath,
+        tokenPath,
+      }),
+    ),
     (server) => Effect.promise(server.stop),
   );
   const localPackage = localSlackPackage(source, mock.origin, mock.openapiSpecUrl);
-  yield* Effect.promise(() => writeFile(join(directory, "source-rewrites.json"),
-    JSON.stringify(localPackage.changed, null, 2), { mode: 0o600 }));
+  yield* Effect.promise(() =>
+    writeFile(
+      join(directory, "source-rewrites.json"),
+      JSON.stringify(localPackage.changed, null, 2),
+      { mode: 0o600 },
+    ),
+  );
   yield* Effect.promise(() => mock.loadFixture(localPackage.source));
   const localClientId = "slack-rest-local-proof";
   const localClient = oauthClientForLocalMock(hostedClient, mock.origin, localClientId);
-  assert.deepEqual(localClient.server.tokenResponse, hostedClient.server.tokenResponse,
-    "The local OAuth fixture must preserve the hosted token response contract");
+  assert.deepEqual(
+    localClient.server.tokenResponse,
+    hostedClient.server.tokenResponse,
+    "The local OAuth fixture must preserve the hosted token response contract",
+  );
 
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   const registry = yield* localNpmRegistry;
-  const publishedApps = yield* Effect.promise(() => inspectPublishedAppsRelease(registry.url, capturedManifest.dependencies.apps));
+  const publishedApps = yield* Effect.promise(() =>
+    inspectPublishedAppsRelease(registry.url, capturedManifest.dependencies.apps),
+  );
   const target = yield* startScenario(base.target, "Slack user-token acceptance proof", undefined, {
     EXECUTOR_OAUTH_CALLBACK_URL: "http://127.0.0.1:0/api/oauth/callback",
     EXECUTOR_NPM_REGISTRY: registry.url,
@@ -167,29 +223,57 @@ const program = Effect.gen(function* () {
   const request = (actor, method, path, data) => sessionsApi.request(actor, method, path, data);
   const checked = (response, status, operation) => {
     if (response.status !== status)
-      privateAppend(join(directory, "responses.jsonl"), { operation, status: response.status, body: response.body });
+      privateAppend(join(directory, "responses.jsonl"), {
+        operation,
+        status: response.status,
+        body: response.body,
+      });
     equal(response.status, status, operation);
     return response.body;
   };
   const prefix = `/api/organizations/${actors.organization.id}`;
-  const release = checked(yield* request(actors.owner, "GET", `${prefix}/framework/release`),
-    200, "Read the selected Basalt host's framework release");
-  equal(release.version, manifest.dependencies.apps,
-    "The catalog package does not match the selected host's framework release");
+  const release = checked(
+    yield* request(actors.owner, "GET", `${prefix}/framework/release`),
+    200,
+    "Read the selected Basalt host's framework release",
+  );
+  equal(
+    release.version,
+    manifest.dependencies.apps,
+    "The catalog package does not match the selected host's framework release",
+  );
 
-  const catalog = checked(yield* request(actors.owner, "GET", "/api/catalog"), 200, "Read the local app catalog");
+  const catalog = checked(
+    yield* request(actors.owner, "GET", "/api/catalog"),
+    200,
+    "Read the local app catalog",
+  );
   const entry = catalog.find((item) => item.id === "slack");
   check(entry, "The local Slack catalog entry is missing");
   equal(entry.package, source.package, "The catalog did not serve the maintained Slack package");
-  equal(entry.auth.find((item) => item.kind === "oauth2")?.method, "user", "The catalog did not list user OAuth first");
+  equal(
+    entry.auth.find((item) => item.kind === "oauth2")?.method,
+    "user",
+    "The catalog did not list user OAuth first",
+  );
   check(!entry.connectionNotices?.length, "The Slack catalog entry must not carry a notice");
 
   const ownerCookies = Redacted.value(yield* actors.owner.cookies);
-  const ui = yield* Effect.promise(() => connectOwnerFromCatalog({
-    target, actors, ownerCookies, mock, directory, chromium, browserExecutable, check, equal,
-    diagnosticOnly: installDiagnostic,
-    callbackDiagnostic,
-  }));
+  const ui = yield* Effect.promise(() =>
+    connectOwnerFromCatalog({
+      target,
+      actors,
+      ownerCookies,
+      mock,
+      directory,
+      chromium,
+      browserExecutable,
+      check,
+      equal,
+      diagnosticOnly: installDiagnostic,
+      callbackDiagnostic,
+    }),
+  );
   if (installDiagnostic) {
     const report = {
       installDiagnostic: true,
@@ -199,13 +283,19 @@ const program = Effect.gen(function* () {
       appPackage: appsReleaseReport(manifest, publishedApps, frameworkManifest, frameworkProtocol),
       screenshot: ui.installed ? "slack-connect.png" : "slack-connect-failure.png",
     };
-    yield* Effect.promise(() => writeFile(join(directory, "install-diagnostic.json"),
-      JSON.stringify(report, null, 2), { mode: 0o600 }));
+    yield* Effect.promise(() =>
+      writeFile(join(directory, "install-diagnostic.json"), JSON.stringify(report, null, 2), {
+        mode: 0o600,
+      }),
+    );
     console.log(JSON.stringify(report));
     return report;
   }
   const ownerAccount = ui.accountId;
-  check(typeof ownerAccount === "string", "The UI-started OAuth connection did not create an account");
+  check(
+    typeof ownerAccount === "string",
+    "The UI-started OAuth connection did not create an account",
+  );
 
   if (callbackDiagnostic) {
     const report = {
@@ -221,48 +311,115 @@ const program = Effect.gen(function* () {
       },
       appPackage: appsReleaseReport(manifest, publishedApps, frameworkManifest, frameworkProtocol),
     };
-    yield* Effect.promise(() => writeFile(join(directory, "callback-diagnostic.json"),
-      JSON.stringify(report, null, 2), { mode: 0o600 }));
+    yield* Effect.promise(() =>
+      writeFile(join(directory, "callback-diagnostic.json"), JSON.stringify(report, null, 2), {
+        mode: 0o600,
+      }),
+    );
     console.log(JSON.stringify(report));
     return report;
   }
 
-  const inventory = checked(yield* request(actors.owner, "GET", `${prefix}/inventory`), 200, "Read the installed Slack app");
+  const inventory = checked(
+    yield* request(actors.owner, "GET", `${prefix}/inventory`),
+    200,
+    "Read the installed Slack app",
+  );
   const app = inventory.apps.find((item) => item.copiedFrom?.name === source.package);
   check(app, "The connect row did not install the maintained Slack package");
-  equal(Object.entries(app.requirements.accounts.slack.definition.auth)
-    .find(([, auth]) => auth.type === "oauth2")?.[0], "user",
-  "The public app requirement did not put user OAuth first");
-  equal(app.requirements.accounts.slack.scope, "user", "The Slack requirement must use the caller's personal account");
-  const access = checked(yield* request(actors.owner, "GET", `${prefix}/apps/${app.id}/access`), 200, "Read Slack app access");
-  checked(yield* request(actors.owner, "PATCH", `${prefix}/apps/${app.id}/access`, {
-    revision: access.revision, audience: { kind: "everyone" },
-  }), 200, "Share the Slack app with the organization");
+  equal(
+    Object.entries(app.requirements.accounts.slack.definition.auth).find(
+      ([, auth]) => auth.type === "oauth2",
+    )?.[0],
+    "user",
+    "The public app requirement did not put user OAuth first",
+  );
+  equal(
+    app.requirements.accounts.slack.scope,
+    "user",
+    "The Slack requirement must use the caller's personal account",
+  );
+  const access = checked(
+    yield* request(actors.owner, "GET", `${prefix}/apps/${app.id}/access`),
+    200,
+    "Read Slack app access",
+  );
+  checked(
+    yield* request(actors.owner, "PATCH", `${prefix}/apps/${app.id}/access`, {
+      revision: access.revision,
+      audience: { kind: "everyone" },
+    }),
+    200,
+    "Share the Slack app with the organization",
+  );
 
-  const memberConnection = checked(yield* request(actors.member, "POST",
-    `${prefix}/apps/${app.id}/accounts/user/slack/connections`, { destination: { kind: "personal" } }),
-  200, "Create the member's personal Slack connection");
-  const memberStarted = checked(yield* request(actors.member, "POST",
-    `${prefix}/connections/${memberConnection.id}/oauth/start`, { method: "user", label: "Synthetic member Slack" }),
-  200, "Start Slack user OAuth for the second person");
-  const memberCallback = yield* Effect.promise(() => mock.approveWithoutBrowser(memberStarted.authorizationUrl, "member"));
-  const memberCompleted = checked(yield* request(actors.member, "POST",
-    `${prefix}/connections/${memberConnection.id}/oauth/complete`, { callbackUrl: memberCallback }),
-  200, "Complete the member's Slack user OAuth connection");
+  const memberConnection = checked(
+    yield* request(
+      actors.member,
+      "POST",
+      `${prefix}/apps/${app.id}/accounts/user/slack/connections`,
+      { destination: { kind: "personal" } },
+    ),
+    200,
+    "Create the member's personal Slack connection",
+  );
+  const memberStarted = checked(
+    yield* request(
+      actors.member,
+      "POST",
+      `${prefix}/connections/${memberConnection.id}/oauth/start`,
+      { method: "user", label: "Synthetic member Slack" },
+    ),
+    200,
+    "Start Slack user OAuth for the second person",
+  );
+  const memberCallback = yield* Effect.promise(() =>
+    mock.approveWithoutBrowser(memberStarted.authorizationUrl, "member"),
+  );
+  const memberCompleted = checked(
+    yield* request(
+      actors.member,
+      "POST",
+      `${prefix}/connections/${memberConnection.id}/oauth/complete`,
+      { callbackUrl: memberCallback },
+    ),
+    200,
+    "Complete the member's Slack user OAuth connection",
+  );
   const memberAccount = memberCompleted.id;
-  check(typeof memberAccount === "string" && memberAccount !== ownerAccount,
-    "Slack users did not get distinct personal accounts");
+  check(
+    typeof memberAccount === "string" && memberAccount !== ownerAccount,
+    "Slack users did not get distinct personal accounts",
+  );
 
-  for (const [actor, account] of [[actors.owner, ownerAccount], [actors.member, memberAccount]]) {
-    const result = checked(yield* request(actor, "POST", `${prefix}/accounts/${account}/health`), 200,
-      "Run Slack auth.test health check");
+  for (const [actor, account] of [
+    [actors.owner, ownerAccount],
+    [actors.member, memberAccount],
+  ]) {
+    const result = checked(
+      yield* request(actor, "POST", `${prefix}/accounts/${account}/health`),
+      200,
+      "Run Slack auth.test health check",
+    );
     const appChecks = result.apps?.map((item) => item.check?.status) ?? [];
     check(appChecks.includes("healthy"), "Slack health check did not pass through auth.test");
   }
 
   const proof = yield* proveSlackMcp({
-    root, upstream, directory, target, actors, request, checked, prefix, app,
-    ownerAccount, memberAccount, mock, check, equal,
+    root,
+    upstream,
+    directory,
+    target,
+    actors,
+    request,
+    checked,
+    prefix,
+    app,
+    ownerAccount,
+    memberAccount,
+    mock,
+    check,
+    equal,
   });
   const report = {
     checks,
@@ -280,7 +437,9 @@ const program = Effect.gen(function* () {
     sameOrganizationIsolation: true,
     ...proof,
   };
-  yield* Effect.promise(() => writeFile(join(directory, "result.json"), JSON.stringify(report, null, 2), { mode: 0o600 }));
+  yield* Effect.promise(() =>
+    writeFile(join(directory, "result.json"), JSON.stringify(report, null, 2), { mode: 0o600 }),
+  );
   console.log(JSON.stringify(report));
   return report;
 });
@@ -288,7 +447,12 @@ const program = Effect.gen(function* () {
 await mkdir(directory, { recursive: true, mode: 0o700 });
 await chmod(directory, 0o700);
 try {
-  await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer))));
+  await Effect.runPromise(
+    program.pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer)),
+    ),
+  );
 } catch (error) {
   await writeFile(join(directory, "failure.txt"), String(error?.stack ?? error), { mode: 0o600 });
   console.error("Slack acceptance proof failed; private diagnostics retained.");

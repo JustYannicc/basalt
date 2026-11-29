@@ -160,9 +160,11 @@ With separate production recovery GO, use the original report, inventory and che
 
 ## Rebuild historical framework hashes
 
-Run the **Historical framework hashes** workflow manually from `main`, once per historical build. Supply its full source commit and logged toolchain. The toolchain selects Ubuntu, Bun and the original candidate or workspace checkout layout; Node stays at 24.18.0. Supply the logged generation UUID and dependency key together. Leave both empty only for sources that installed dependencies directly.
+Run the **Historical framework hashes** workflow manually from `main`, once per historical build. Supply its full source commit and logged toolchain. The toolchain selects Ubuntu, Bun and the original candidate or workspace checkout layout; Node stays at 24.18.0. Supply the logged dependency key, and also the logged generation UUID for a source from before generations were named by their key; a UUID never comes without its key. Leave both empty for a source that installed dependencies directly. A key-named source rebuilt without its logged key still builds, and its manifest records `key-not-logged` instead of `key-verified`.
 
-The workflow checks the calculated dependency key before installing, restores its temporary preparation edits, and builds only the framework and its package formats. The artifact contains a hash manifest, including declaration and package-file hashes. It contains no bundle bodies or build logs and needs no credentials, keys or production access. A matching module map establishes byte identity; compatibility and native execution still need their own proofs.
+Supply the framework identity production recorded for that build, its version and server module map hash as `<version>-<sha256>`, as the expected framework. The run then ends `matched`, or fails as `differs` with both identities named; without one it ends `unverified`, which compared nothing and is no evidence of byte identity.
+
+For a source from before generations were named by their key, the workflow checks the calculated dependency key before installing; for a key-named source it checks the installed key after installing. Either way a different key fails the run with both keys named, and the manifest names the key it installed. The workflow restores its temporary preparation edits and builds only the framework and its package formats. The artifact contains a hash manifest, including declaration and package-file hashes. It contains no bundle bodies or build logs and needs no credentials, keys or production access. A `matched` module map establishes byte identity; compatibility and native execution still need their own proofs.
 
 ## Verification and remaining work
 

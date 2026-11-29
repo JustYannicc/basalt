@@ -821,7 +821,7 @@
       "e2e/slack/mcp.mjs": "3762a1934ff775c031d980ff1aaa920f04d9b05756bdf979234c2453f9645705",
       "e2e/slack/native-claude.mjs": "6fab50824dc9663806161881a0c1119fc8027cd6c59dee4653de2b54751abc0e",
       "e2e/slack/run.ts": "4dd508462320a31b6dc1203619e153eb95eea1c206aff0959b2e97ed2492ca50",
-      "e2e/slack/runtime.mjs": "658f1772f324271558253c3a19414538069bf344df5cc05e65f7c73949253779"
+      "e2e/slack/runtime.mjs": "c856bdd4be20cc0af497a0af7a78c6b38b69b7358f001382934f6b32c691ace8"
     }
   },
   {

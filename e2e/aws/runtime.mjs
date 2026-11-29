@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { Effect, Context, Layer, Redacted } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "../recipes/journey-environment.mjs";
 import { startScenario } from "../../.upstream/e2e/sdk/scenario.ts";
 import { Target } from "../../.upstream/e2e/support/platform.ts";
 import { Actors } from "../../.upstream/e2e/support/actors.ts";
@@ -71,7 +71,7 @@ const run = Effect.gen(function* () {
 
   // OAuth state and token exchange run through the isolated self-host server APIs.
   enterPhase("environment");
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   enterPhase("registry");
   const registry = yield* localNpmRegistry;
   enterPhase("framework");
