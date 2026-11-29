@@ -17,7 +17,6 @@ permissions:
 
 env:
   E2E_BUN_VERSION: 1.4.2
-  BASALT_CI_OMIT_RELEASE_DOWNLOADS: "true"
 
 jobs:
   # Decides batch reuse first, then selection. A reused Check selects nothing, so every job that
