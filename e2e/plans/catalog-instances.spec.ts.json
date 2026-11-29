@@ -66,7 +66,7 @@
   },
   "inputs": [
     ".upstream/apps/hosted/cloud/scripts/pool-token-retirement-queries.ts",
-    ".upstream/apps/hosted/cloud/src/infrastructure/pool-inventory.ts",
+    ".upstream/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts",
     ".upstream/apps/hosted/cloud/src/infrastructure/production-ops/inventory.ts",
     ".upstream/apps/hosted/server/src/contracts/api.ts",
     ".upstream/apps/hosted/server/src/contracts/apps.ts",
