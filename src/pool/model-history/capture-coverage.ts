@@ -84,9 +84,10 @@ const windowStatement = `SELECT DISTINCT to_char(${usageHour},'YYYY-MM-DD"T"HH24
  * horizon and the hours a bound cuts: one whose count found a row without its request or whose
  * counts differ, and one with no settled count inside the lookback, as before v17. Consecutive
  * hours to check are one range. Its `bounds` row says whether the pool is ready.
- * $1 pool, $2 from, $3 to, $4 Home source.
+ * $1 pool, $2 from, $3 to, then $4 the Home source; or, with `passed`, $4 the Home source's
+ * requests per hour the caller already read from v16 in this snapshot, so no group is read again.
  */
-export const capturedHoursStatement = `WITH w AS MATERIALIZED (
+export const capturedHoursStatement = (passed = false) => `WITH w AS MATERIALIZED (
     SELECT b.*, date_trunc('hour',b.lo,'UTC')
         + CASE WHEN date_trunc('hour',b.lo,'UTC')=b.lo THEN interval '0' ELSE interval '1 hour' END
         AS whole_from,
@@ -102,11 +103,16 @@ export const capturedHoursStatement = `WITH w AS MATERIALIZED (
       ON s.pool=$1 AND s.hour >= w.whole_from AND s.hour < w.whole_to
     -- An hour older than the counts' lookback is never complete: it is no longer recounted.
     WHERE w.ready AND ${captureSettledAfter("s")} AND s.hour >= ${captureLookbackStart()}
-  ), captured AS (
+  ), captured AS (${
+    passed
+      ? `
+    SELECT c.hour, c.n FROM jsonb_to_recordset($4::jsonb) AS c(hour timestamptz, n numeric)`
+      : `
     SELECT p.hour, sum(p.requests) AS n FROM w JOIN basalt_model_usage_people_hourly p
       ON p.pool=$1 AND p.hour >= w.whole_from AND p.hour < w.whole_to
     WHERE w.ready AND p.source=$4::character(64)
-    GROUP BY p.hour
+    GROUP BY p.hour`
+  }
   ), checked AS (
     SELECT h.at, h.at - interval '1 hour' * row_number() OVER (ORDER BY h.at) AS run
     FROM hours h LEFT JOIN stored s ON s.hour=h.at LEFT JOIN captured c ON c.hour=h.at
@@ -143,6 +149,11 @@ export async function homeCaptureCoverage(
   from: string,
   to: string,
   counted = false,
+  /**
+   * The Home source's requests per UTC hour as v16 holds them, read by the caller in this snapshot
+   * over a window covering `from` to `to`; without them the check reads v16 itself.
+   */
+  capturedHours?: readonly { hour: string; n: string }[],
 ): Promise<HomeCaptureCoverage> {
   const schema =
     await db.query(`SELECT to_regclass('usage') AS usage,to_regclass('billing_charge') AS charge,
@@ -160,8 +171,14 @@ export async function homeCaptureCoverage(
   const username = poolUsernamePattern(poolHash);
   let ranges: { f: string; t: string }[] | undefined;
   if (counted && available.capture_hours === true) {
-    const rows = (await db.query(capturedHoursStatement, [poolHash, from, to, homeSourceHash]))
-      .rows;
+    const rows = (
+      await db.query(capturedHoursStatement(capturedHours !== undefined), [
+        poolHash,
+        from,
+        to,
+        capturedHours === undefined ? homeSourceHash : JSON.stringify(capturedHours),
+      ])
+    ).rows;
     if (rows.find((row) => row.kind === "bounds")?.ready === true)
       ranges = rows
         .filter((row) => row.kind === "check")
