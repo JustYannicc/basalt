@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "A stream chunk passes the plugin host's response hooks twice. When no plugin in the snapshot in force implements one, the chunk costs its copy and nothing else, with no walk of the active plugins under the host lock. The check reads the live snapshot on every call, so a plugin loaded or reloaded at runtime with a response hook runs from the next chunk."
+    }
+  }
+}
