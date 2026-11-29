@@ -28,7 +28,13 @@ import { assignEnvironment } from "./process-env.ts";
 import { failureReport, progressTracker } from "./public-report.ts";
 import { isRehearsalStage } from "./rehearsal-stage.ts";
 import { safeJson } from "./safe-json.ts";
-import { stackConfig } from "./stack-config.ts";
+import {
+  assertStateStage,
+  isTestStage,
+  stackConfig,
+  stackRunsOn,
+  stateStoreRefusal,
+} from "./stack-config.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const cloud = resolve(root, ".upstream/apps/hosted/cloud");
@@ -70,9 +76,13 @@ const { positionals, values } = parseArgs({
 resolvePathFlags(values, Object.keys(pathOptions) as (keyof typeof pathOptions)[], process.cwd());
 const command = positionals[0] ?? "";
 const stage = values.stage ?? "";
-const { config, scaleStack } = stackConfig(values.config, root, process.cwd());
+const { config, scaleStack, state: stackState } = stackConfig(values.config, root, process.cwd());
 
 if (command !== "compare") {
+  assertStateStage(stackState, stage);
+  // Before the stage checks below, the environment and any read: a stack runs only on its own stages.
+  if (!scaleStack && !stackRunsOn(config, stage))
+    throw new Error(`The stack ${config} does not run on stage ${stage || "(none)"}`);
   if (stage === "production") {
     if (
       process.env.GITHUB_ACTIONS !== "true" ||
@@ -82,7 +92,7 @@ if (command !== "compare") {
     if (command === "destroy" || command === "teardown")
       throw new Error("Production is never destroyed");
     if (command === "deploy") throw new Error("Production applies only a reviewed plan digest");
-  } else if (scaleStack ? !/^scale-[0-9]+$/u.test(stage) : !/^test-[a-z0-9-]+$/u.test(stage)) {
+  } else if (scaleStack ? !/^scale-[0-9]+$/u.test(stage) : !isTestStage(stage)) {
     throw new Error(
       "Use --stage production, a disposable test-* stage, or scale-<n> for the scale stack",
     );
@@ -447,6 +457,8 @@ if (initialCwd !== process.cwd())
   throw new Error(
     "Alchemy loaded before the entry moved into the cloud app, so the stack's command directories would resolve elsewhere",
   );
+// What Alchemy's local state answers for its version: the contract this Alchemy was built against.
+const { STATE_STORE_VERSION: runnerLocalStateVersion } = await import("alchemy/State");
 const policy = values.policy
   ? decodeReleasePolicy(JSON.parse(await readFile(values.policy, "utf8")))
   : undefined;
@@ -457,7 +469,7 @@ const include: string[] = values.include?.length ? values.include : [...(policy?
 if (stage === "production" && !policy && ["plan", "apply"].includes(command))
   throw new Error("Production plans and applies only under a policy");
 
-const { Effect, Logger } = await import("effect");
+const { Data, Effect, Logger } = await import("effect");
 const { Redacted } = await import("effect");
 const WireGuard = await import("./wire-guard.ts");
 const { checkPlan, decodePlanPolicy, planDigest } = await import("./plan-check.ts");
@@ -472,12 +484,13 @@ const {
   updatesWorkerWithoutReadiness,
 } = await import("./plan-summary.ts");
 const { buildSteps, everyReleaseSteps, runReleaseStep } = await import("./release-steps.ts");
-const { ownIdentities, stageRows } = await import("./stage-writes.ts");
+const { ownIdentities, ownWorkers, stageRows } = await import("./stage-writes.ts");
 const { storeCannotBootstrap } = await import("./state-store-guard.ts");
 const { liveMainModuleSha256 } = await import("./live-module.ts");
 const { servingBindingShapes } = await import("./fixed-bindings.ts");
 const { rootPinMismatch, setRootPin } = await import("./root-pin.ts");
 const { rollbackTo, servingVersion } = await import("./worker-version.ts");
+const { routeGatewayClassFor, routeGatewayRecorded } = await import("./route-gateway-class.ts");
 const liveModules: { fqn: string; digest: string }[] = [];
 const database = await import("./database-safety.ts");
 
@@ -557,6 +570,11 @@ const run = <A>(effect: Fx.Effect<A, unknown, unknown>): Promise<A> =>
             } as never) as unknown as Fx.Effect<StateService, unknown, never>;
             const stack = yield* stackName();
             const label = stage.replace(/^test-/u, "");
+            const rows = yield* stageRows(store as never, stack, stage) as Fx.Effect<
+              unknown[],
+              unknown,
+              never
+            >;
             wire.stage = {
               stack,
               stage,
@@ -567,13 +585,8 @@ const run = <A>(effect: Fx.Effect<A, unknown, unknown>): Promise<A> =>
                 process.env.TEST_STAGE_DATABASE === `basalt-preview-${label}`
                   ? [process.env.TEST_STAGE_DATABASE]
                   : [],
-              owned: ownIdentities(
-                yield* stageRows(store as never, stack, stage) as Fx.Effect<
-                  unknown[],
-                  unknown,
-                  never
-                >,
-              ),
+              owned: ownIdentities(rows),
+              workers: ownWorkers(rows),
               // Deletes by the stage token in names; no other command sets it, and the check alone
               // (`--verify-only`) never does, so the wire refuses any delete it sends.
               ...(command === "teardown" && !values["verify-only"] ? { teardown: true } : {}),
@@ -678,22 +691,41 @@ const scriptName = (fqn: string) =>
     return script as string;
   });
 
-/** The container application a State row records, if the row exists yet. */
-const recordedApplication = (fqn: string) =>
+/** A State row the entry needed could not be read; the release stops, naming only the FQN. */
+class StateReadFailed extends Data.TaggedError("StateReadFailed")<{
+  readonly fqn: string;
+  readonly cause: unknown;
+}> {}
+
+interface RecordedRow {
+  attr?: {
+    applicationId?: unknown;
+    applicationName?: unknown;
+    durableObjectNamespaces?: Record<string, unknown>;
+  };
+  old?: RecordedRow;
+}
+/** One resource's State row in this stage, if it exists yet. */
+const recordedRow = (fqn: string) =>
   Effect.gen(function* () {
     const state = yield* Alchemist.State.store({
       backend: "configured",
       ...target,
     } as never) as unknown as Fx.Effect<StateService, unknown, never>;
-    const row = (yield* state.get({ stack: yield* stackName(), stage, fqn })) as
-      | { attr?: { applicationId?: unknown; applicationName?: unknown } }
-      | undefined;
-    const id = row?.attr?.applicationId;
-    const name = row?.attr?.applicationName;
-    return typeof id === "string" && id
-      ? { id, name: typeof name === "string" && name ? name : undefined }
-      : undefined;
-  });
+    return (yield* state.get({ stack: yield* stackName(), stage, fqn })) as RecordedRow | undefined;
+  }).pipe(Effect.mapError((cause) => new StateReadFailed({ fqn, cause })));
+
+/** The container application a State row records, if the row exists yet. */
+const recordedApplication = (fqn: string) =>
+  recordedRow(fqn).pipe(
+    Effect.map((row) => {
+      const id = row?.attr?.applicationId;
+      const name = row?.attr?.applicationName;
+      return typeof id === "string" && id
+        ? { id, name: typeof name === "string" && name ? name : undefined }
+        : undefined;
+    }),
+  );
 
 const planOf = (operation: "deploy" | "destroy") =>
   Alchemist.Stack.plan({
@@ -721,6 +753,26 @@ try {
   // The root pin's full reference carries the account, so it exists only in this process.
   setRootPin(process.env);
   if (command === "plan" || command === "apply" || command === "deploy") {
+    // First session: whether this stage already hosts the route gateway's class, read before the
+    // stack reads its switch. Alchemy's session copies the environment when it opens, so the value
+    // is set between two runs, as scripts/production.ts sets the fleet's. A policy's own value wins
+    // (route-gateway-class.ts), and the entry sets it whatever the job's environment held.
+    const poolWorker = policy?.check?.poolWorker ?? "PoolWorker";
+    const recorded = await run(
+      recordedRow(poolWorker).pipe(
+        Effect.map((pool) =>
+          routeGatewayRecorded(
+            [pool, pool?.old].flatMap((row) =>
+              Object.keys(row?.attr?.durableObjectNamespaces ?? {}),
+            ),
+          ),
+        ),
+      ),
+    );
+    process.env.ROUTE_GATEWAY_CLASS = routeGatewayClassFor(
+      policy?.env.ROUTE_GATEWAY_CLASS,
+      recorded,
+    );
     const result = await run(
       Effect.gen(function* () {
         // The store's contract version is pinned: a different one means a deliberate upgrade first.
@@ -729,10 +781,13 @@ try {
           ...target,
         } as never) as unknown as Fx.Effect<StateService, unknown, never>;
         const version = yield* store.getVersion() as Fx.Effect<number, unknown, never>;
-        if (version !== 8)
-          return yield* Effect.die(
-            new Error(`State store version ${version}, expected 8: upgrade it deliberately first`),
-          );
+        const refused = stateStoreRefusal(
+          { id: store.id, version },
+          stackState,
+          stage,
+          runnerLocalStateVersion,
+        );
+        if (refused) return yield* refused;
         tracker.setPhase("plan");
         let snapshot = yield* planOf("deploy");
         // A build this job has not run plans as changed (its output is missing), and so does every
@@ -801,7 +856,21 @@ try {
             }
           })();
           yield* Effect.promise(() => summary(line));
-          return { snapshot, digest, planned: changedRows(snapshot) };
+          const planned = changedRows(snapshot);
+          // Why the rows plan, past their names, from what the plan already holds; only printed.
+          const { planReasonLines } = yield* Effect.promise(() => import("./row-reasons.ts"));
+          const reasons = yield* Effect.promise(() =>
+            planReasonLines({
+              snapshot: snapshot as never,
+              rows: planned,
+              root,
+              candidate: process.env.BASALT_RELEASE_CANDIDATE || "HEAD",
+            }),
+          );
+          yield* Effect.promise(() =>
+            summary(["Why the rows plan:", ...reasons.map((reason) => `- ${reason}`)].join("\n")),
+          );
+          return { snapshot, digest, planned };
         }
         if (command === "apply" && values["plan-digest"] !== digest)
           return yield* Effect.die(
@@ -895,10 +964,13 @@ try {
           ...target,
         } as never) as unknown as Fx.Effect<StateService, unknown, never>;
         const version = yield* state.getVersion() as Fx.Effect<number, unknown, never>;
-        if (version !== 8)
-          return yield* Effect.die(
-            new Error(`State store version ${version}, expected 8: upgrade deliberately first`),
-          );
+        const refused = stateStoreRefusal(
+          { id: state.id, version },
+          stackState,
+          stage,
+          runnerLocalStateVersion,
+        );
+        if (refused) return yield* refused;
         const stack = yield* stackName();
         const rows = yield* legacy.stateRows(state, stack, stage);
         const key = process.env.EXECUTOR_ENCRYPTION_KEY ?? "";

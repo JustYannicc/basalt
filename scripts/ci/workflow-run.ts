@@ -2,7 +2,14 @@ import { appendFileSync } from "node:fs";
 
 // What box-rerun.yml and flake-rerun.yml read from GitHub about the Check run that triggered them.
 
-export type Run = { id: number; attempt: number; conclusion: string | null };
+export type Run = {
+  id: number;
+  attempt: number;
+  conclusion: string | null;
+  /** The run's event and head branch, as workflow_run gives them. */
+  event?: string;
+  branch?: string;
+};
 export type RunJob = {
   id: number;
   name: string;
@@ -10,6 +17,8 @@ export type RunJob = {
   labels?: readonly string[];
   runnerName?: string | null;
   startedAt?: string | null;
+  createdAt?: string | null;
+  completedAt?: string | null;
 };
 
 /** A GitHub call, tried three times: a 5xx or a dropped connection is common and passes. */
@@ -59,6 +68,8 @@ export const triggeringRun = (env = process.env): Run => ({
   id: Number(env.RUN_ID),
   attempt: Number(env.RUN_ATTEMPT),
   conclusion: env.RUN_CONCLUSION ?? null,
+  event: env.RUN_EVENT,
+  branch: env.HEAD_BRANCH,
 });
 
 export async function attemptJobs(api: GitHub, run: Run) {
@@ -79,6 +90,8 @@ export async function attemptJobs(api: GitHub, run: Run) {
         labels: Array.isArray(job.labels) ? job.labels.map(String) : [],
         runnerName: (job.runner_name as string | null) ?? null,
         startedAt: (job.started_at as string | null) ?? null,
+        createdAt: (job.created_at as string | null) ?? null,
+        completedAt: (job.completed_at as string | null) ?? null,
       });
     if (batch.length < 50) break;
   }
@@ -87,19 +100,30 @@ export async function attemptJobs(api: GitHub, run: Run) {
   return jobs;
 }
 
+export type PullRequestRun = {
+  id: number;
+  status: string;
+  head_sha: string;
+  head_repository?: { full_name?: string } | null;
+};
+
+/** The most recent Check runs for a pull request branch, newest first. */
+export async function pullRequestRuns(api: GitHub, branch: string, count = 20) {
+  const body = await api.json<{ workflow_runs?: PullRequestRun[] }>(
+    `/actions/workflows/ci.yml/runs?event=pull_request&branch=${encodeURIComponent(branch)}&per_page=${count}`,
+  );
+  return body.workflow_runs ?? [];
+}
+
 /**
- * Whether a newer Check runs for this pull request's branch. A pull request's Checks share one
- * concurrency group that cancels in progress, so re-running a superseded one would cancel the
- * newest; push runs each have their own group.
+ * Whether a newer Check runs for this pull request's branch. A pull request's Checks of one lane
+ * share a concurrency group that cancels in progress, so re-running a superseded one could cancel
+ * the newest; push runs each have their own group.
  */
 export async function supersededPullRequest(api: GitHub, run: Run, env = process.env) {
   if (env.RUN_EVENT !== "pull_request") return false;
-  const branch = encodeURIComponent(env.HEAD_BRANCH ?? "");
-  const body = await api.json<{
-    workflow_runs?: { id?: number; head_repository?: { full_name?: string } }[];
-  }>(`/actions/workflows/ci.yml/runs?event=pull_request&branch=${branch}&per_page=20`);
   // A fork's pull request may share the branch name; only this repository's own runs count.
-  return (body.workflow_runs ?? []).some(
+  return (await pullRequestRuns(api, env.HEAD_BRANCH ?? "")).some(
     (other) =>
       Number(other.id) > run.id && other.head_repository?.full_name === env.GITHUB_REPOSITORY,
   );

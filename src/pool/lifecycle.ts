@@ -11,11 +11,15 @@ export interface PoolStatus {
   boot_id: string;
   started_at: string;
   policyLeaseUntil?: number;
+  /** The lease the container granted, counted from this read's send (`policyLeaseUntil`'s length). */
+  policyLeaseMs?: number;
   launch?: { generation: number; tokenHash: string };
   database?: RuntimeDistance;
   /** The container's front layer is up and keeps resumable answers (#1642). */
   resume?: "v1";
   ready?: ReadySignals;
+  /** Home's count of token refreshes it started and hasn't written back; absent when unknown. */
+  refreshInFlight?: number;
 }
 
 /** A warm runtime lost readiness. The caller can retry after its protection recovers. */

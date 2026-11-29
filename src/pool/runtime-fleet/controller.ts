@@ -1,3 +1,4 @@
+import { failedOn, placedOn } from "../runtime-placement.worker.ts";
 import {
   refuseRuntime,
   rememberRuntimeFailure,
@@ -5,7 +6,6 @@ import {
   runtimeFailureDiagnostic,
   runtimeRouteDiagnostic,
 } from "../runtime-route-diagnostic.ts";
-import { errorClass, providerFields } from "../pending-failure.ts";
 import type { RuntimeEnd } from "../runtime-slots/container-end.ts";
 import type { NativeStreamLease } from "../native-streams.ts";
 import type { NativeMembershipPolicy } from "../membership-contract.ts";
@@ -18,6 +18,7 @@ import {
 } from "../runtime-slots/contract.ts";
 import { FleetRefused, RuntimeFleetState, type FleetRow, type PrimaryRoute } from "./state.ts";
 import {
+  cellHealthReadMs,
   countStillMs,
   drainingBoundMs,
   inPhaseFor,
@@ -25,9 +26,13 @@ import {
   pastBound,
   quarantineReportMs,
   startingBoundMs,
+  upkeepCadenceMs,
+  type FirstStart,
   type PhaseBound,
 } from "./phase-bounds.ts";
 import { FleetDispatches } from "./dispatches.ts";
+import { UnprovableStart } from "./admission.ts";
+import { GrowthRefusals } from "./growth-refusals.ts";
 import {
   resumeGone,
   stampResumeTarget,
@@ -36,7 +41,8 @@ import {
 } from "../stream-resume.ts";
 import { PoolUpkeepTrace } from "../upkeep-trace.ts";
 import { FleetFailures } from "./failures.ts";
-import { failureIgnored, failureRead, readSuspect } from "./failure-record.ts";
+import { boundedLog } from "../bounded-log.ts";
+import { failureIgnored, failureRead, readSuspect, unprovenMs } from "./failure-record.ts";
 import { RootFallback, rootFallbackCounts, rootFallbackRefused } from "./root-fallback.ts";
 import { slotKey } from "../runtime-slots/activity.ts";
 import {
@@ -88,6 +94,24 @@ export interface CellCount {
   known: boolean;
   stillMs?: number;
 }
+/**
+ * The endpoint refused a start for identity or for its controller code, at its admission or its
+ * request boundary. An endpoint on older code says identity for both.
+ */
+const deploymentRefused = (error: unknown) => {
+  const diagnostic = runtimeRouteDiagnostic(error);
+  return (
+    (diagnostic?.runtimeReason === "slot_identity" ||
+      diagnostic?.runtimeReason === "slot_controller_code") &&
+    (diagnostic.runtimeStep === "endpoint_route" || diagnostic.runtimeStep === "endpoint_admission")
+  );
+};
+/**
+ * How long a fenced ready cell can still become ready: the fence decides at the fleet alarm's
+ * first read from `unprovenMs` after its first read that was not good, which upkeep starts within
+ * `upkeepCadenceMs` and the cell answers within `cellHealthReadMs`.
+ */
+export const fenceDecidedMs = unprovenMs + upkeepCadenceMs + cellHealthReadMs;
 export interface FleetCell {
   start(target: SlotTarget): Promise<SlotIdentity>;
   observe(target: SlotTarget, retryUnsent?: boolean): Promise<SlotIdentity | undefined>;
@@ -106,6 +130,11 @@ export interface FleetCell {
   ): Promise<Response>;
   install(policy: NativeMembershipPolicy): Promise<void>;
   abortPool(pool: string): void;
+  /**
+   * The pool of each call this controller holds in flight on the cell, "" where it has none, from
+   * the moment its forward begins until its body closes. Without it the set can't be read.
+   */
+  inFlight?(identity: SlotIdentity): readonly string[];
   drain(identity: SlotIdentity): Promise<{ active: number; known: boolean }>;
   /** The cell's own stream count, read without draining it; without it a ready count stays as is. */
   activity?(identity: SlotIdentity): Promise<CellCount>;
@@ -141,9 +170,13 @@ export interface FleetCell {
   lastEnd?(identity: SlotIdentity): RuntimeEnd | undefined;
   /**
    * True only once no instance can run for a start that never served: nothing was ever sent, or the
-   * provider proves the instance absent. Without it, such a row holds its place.
+   * provider proves the instance absent. Without it, such a row holds its place. With `stop`, a
+   * container that a start which never activated left running is stopped once, so its absence can
+   * be proven at all.
    */
-  abandon?(target: SlotTarget): Promise<boolean>;
+  abandon?(target: SlotTarget, stop?: boolean): Promise<boolean>;
+  /** How far the cell's first start got, by reads that never fence, stop, start or renew it. */
+  firstStart?(target: SlotTarget): Promise<FirstStart>;
 }
 interface Dependencies {
   state: RuntimeFleetState;
@@ -185,23 +218,6 @@ function markedCut(identity: SlotIdentity, error: unknown, signal: AbortSignal) 
   );
 }
 
-/**
- * Why growth was refused, as closed values only, never message text: the runtime's step, reason
- * and cause when the error carries them, a local refusal's own reason, and the error's class.
- */
-function growthRefusal(error: unknown) {
-  const diagnostic = runtimeRouteDiagnostic(error);
-  return {
-    step: diagnostic?.runtimeStep ?? null,
-    reason:
-      diagnostic?.runtimeReason ??
-      (error instanceof SlotRefused || error instanceof FleetRefused ? error.reason : null),
-    cause: runtimeFailureCause(error) ?? null,
-    error: error instanceof FleetRefused ? "FleetRefused" : errorClass(error),
-    ...providerFields(error),
-  };
-}
-
 /** The concurrency target triggers growth; it never becomes another fixed inference cap. */
 export class RuntimeFleet {
   private deps: Dependencies;
@@ -216,7 +232,7 @@ export class RuntimeFleet {
   private primaryFailure = 0;
   private nextGrowthCheck = 0;
   private growthAlarm?: number;
-  private growthRefusal?: string;
+  private refusals: GrowthRefusals;
   private cells = new Map<string, { target: SlotTarget; cell: FleetCell }>();
   private dispatches = new FleetDispatches();
   // In memory: a replaced isolate only reports a held row again, or counts an unproven drain afresh.
@@ -247,6 +263,7 @@ export class RuntimeFleet {
       () => deps.now(),
     );
     this.rootFallback = new RootFallback(() => deps.now());
+    this.refusals = new GrowthRefusals(() => deps.now());
   }
   refreshPolicy() {
     this.atCapacity = false;
@@ -282,17 +299,8 @@ export class RuntimeFleet {
       });
       this.deps.defer(
         this.growing.then(
-          () => {
-            this.growthRefusal = undefined;
-          },
-          (error: unknown) => {
-            // Growth retries on every request and alarm, so a refusal logs once until any of its
-            // fields changes.
-            const refusal = growthRefusal(error);
-            const key = JSON.stringify(refusal);
-            if (key !== this.growthRefusal) console.warn("POOL_FLEET_GROWTH_REFUSED", refusal);
-            this.growthRefusal = key;
-          },
+          () => this.refusals.passed(),
+          (error: unknown) => this.refusals.refused(error),
         ),
       );
     }
@@ -301,6 +309,8 @@ export class RuntimeFleet {
     while (true) {
       if (this.deps.enabled?.() === false) return;
       const rows = await this.deps.state.inspect();
+      // Before growth can reserve again, so no episode outlives the start it counted.
+      this.refusals.settle(rows);
       const physical = await this.deps.state.physicalCount();
       if (physical >= this.deps.maximum) this.atCapacity = true;
       const desired = await this.demandedCells(rows);
@@ -318,7 +328,7 @@ export class RuntimeFleet {
       if (replacements) await this.deps.state.reserveReplacement(target);
       else await this.deps.state.reserve(target);
       await this.start(target);
-      this.growthRefusal = undefined;
+      this.refusals.passed();
     }
   }
   /** Growth starts cells up to this count, and a far draw is kept while ready cells are fewer. */
@@ -328,9 +338,11 @@ export class RuntimeFleet {
       (await this.deps.legacyActive()) + rows.reduce((sum, row) => sum + row.active, 0),
     );
     const minimum = this.deps.now() < ((await this.deps.recentDemandUntil?.()) ?? 0) ? 1 : 0;
+    // Rounded up: ready cells take every call and the root only what none can (fleetRouting), so
+    // the cells alone must cover the demand, and a partial share is a cell to ask for.
     return Math.min(
       this.deps.maximum,
-      Math.max(minimum, Math.floor(active / this.deps.targetActive)),
+      Math.max(minimum, Math.ceil(active / this.deps.targetActive)),
     );
   }
   private async start(target: SlotTarget) {
@@ -341,11 +353,72 @@ export class RuntimeFleet {
       cell = this.cell(target);
       await this.admit(cell, await cell.start(target));
     } catch (error) {
-      if (cell && (await this.refusedUnsent(cell, target, error)))
-        await this.startRefused(target, error, began);
-      else await this.deps.state.uncertain(target);
+      this.refusals.startRefused(target.slotId, error);
+      if (cell && (await this.refusedUnsent(cell, target, error))) {
+        if (deploymentRefused(error)) await this.deferStart(cell, target, error, began);
+        else await this.startRefused(target, error, began);
+      } else await this.deps.state.uncertain(target);
       throw error;
     }
+  }
+  /**
+   * A fresh slot's start the endpoint refused for identity or its controller code before its
+   * first-start intent was written. For a fresh slot that refusal is about the endpoint's own
+   * deployment or the signed start itself (its application binding, controller code, runtime
+   * configuration, signing key or the start's freshness), never about the slot, so another fresh
+   * slot fares no better until both run one release, as while this controller still runs an upload
+   * a rollback re-pointed away from: the release never told it, and objects created since run the
+   * re-pointed one. The slot leaves as never started once its cell proves nothing ran, its recent
+   * end saying why, with no quarantine, and growth waits at least until the next pass instead of
+   * drawing again at once. A cell that can't prove it keeps today's quarantine.
+   */
+  private async deferStart(cell: FleetCell, target: SlotTarget, error: unknown, began: number) {
+    const read = failureRead(
+      error,
+      "endpoint_admission",
+      this.deps.now(),
+      performance.now() - began,
+    );
+    this.nextGrowthCheck = this.deps.now() + upkeepCadenceMs;
+    if (!((await cell.abandon?.(target).catch(() => false)) ?? false))
+      return this.startRefused(target, error, began);
+    const failure = { path: "start" as const, rule: "deployment" as const, reads: [read] };
+    if (!(await this.deps.state.retireUnstarted(target, failure))) return;
+    this.cells.delete(target.slotId);
+    // Its place is free again, so a fleet that was full may grow at the next pass.
+    this.atCapacity = false;
+    boundedLog(
+      "POOL_FLEET_START_DEFERRED",
+      { slot: target.slotId, ordinal: target.homePeerOrdinal ?? null, ...read },
+      console.warn,
+    );
+  }
+  /**
+   * A start at its bound. One its cell proves was never sent leaves as never started, its recent
+   * end saying so: refusals before any send, such as the provider's while it rolls out an image,
+   * held it to the bound, and nothing can be running. The proof is deferStart's: no start under
+   * way and no first-start intent, then the endpoint fenced with the intent still absent. A start
+   * the cell can't prove, a sent one included, keeps the start_unproven quarantine.
+   */
+  private async startBound(cell: FleetCell, row: FleetRow, now: number) {
+    const unsent =
+      !row.identity &&
+      (await cell.unsent?.().catch(() => false)) === true &&
+      ((await cell.abandon?.(row.target).catch(() => false)) ?? false);
+    if (!unsent) return this.exceed(row, "start_unproven");
+    const failure = { path: "start" as const, rule: "unsent" as const, reads: [] };
+    if (!(await this.deps.state.retireUnstarted(row.target, failure))) return;
+    this.cells.delete(row.target.slotId);
+    this.atCapacity = false;
+    boundedLog(
+      "POOL_FLEET_START_UNSENT",
+      {
+        slot: row.target.slotId,
+        ordinal: row.target.homePeerOrdinal ?? null,
+        heldMs: inPhaseFor(row, now),
+      },
+      console.info,
+    );
   }
   /**
    * The endpoint answered this start with a refusal before its first-start intent was written, so
@@ -361,8 +434,8 @@ export class RuntimeFleet {
   }
   /**
    * A start the endpoint refused before anything was sent leaves at once with the refusal, rather
-   * than holding growth for the whole start bound. The remote step and reason win over the
-   * admission step.
+   * than holding growth for the whole start bound, as does a sent one its own witness proved can
+   * never attest. The remote step and reason win over the admission step.
    */
   private startRefused(target: SlotTarget, error: unknown, began: number) {
     const read = failureRead(
@@ -383,7 +456,8 @@ export class RuntimeFleet {
     const row = (await this.deps.state.inspect()).find(
       (value) => value.target.slotId === identity.slotId,
     );
-    // Growth and upkeep can both observe one start; only the first admits it.
+    // Growth and upkeep can both observe one start; only the first admits it. A start its bound
+    // quarantined is never admitted, however late it activates.
     if (
       !row ||
       !["warming", "uncertain"].includes(row.phase) ||
@@ -412,12 +486,15 @@ export class RuntimeFleet {
                 : (await this.neededNow(identity, database))
                   ? "admit_needed"
                   : "redraw";
+    // Only once the admission's own write has committed: a failed write leaves the episode open.
     if (decision === "redraw") {
       if (!(await this.deps.state.redraw(identity, database))) return;
+      this.refusals.started(identity.slotId);
       logPlacement(identity, database, decision, draw);
       return;
     }
     await this.deps.state.ready(identity, database);
+    this.refusals.started(identity.slotId);
     logPlacement(identity, database, decision, draw);
   }
   /**
@@ -549,6 +626,18 @@ export class RuntimeFleet {
       connections: checked?.connections ?? null,
     };
   }
+  /**
+   * For the fleet inspect, how far a quarantined start without an identity got: undefined for any
+   * other row, and null when its cell can't say, as from an endpoint on older code.
+   */
+  async firstStart(row: FleetRow): Promise<FirstStart | null | undefined> {
+    if (row.phase !== "quarantined" || row.identity) return undefined;
+    try {
+      return (await this.cell(row.target).firstStart?.(row.target)) ?? null;
+    } catch {
+      return null;
+    }
+  }
   async recoverPrimary() {
     const failure = this.primaryFailure;
     await this.deps.recoverPrimary?.();
@@ -562,8 +651,9 @@ export class RuntimeFleet {
     return rows.some((row) => row.phase === "ready" && this.serves(row)) ? 0 : hold;
   }
   /**
-   * The cold-start hold: while no cell is ready and one is starting, what is left of that start's
-   * bound. 0 once a ready cell can take the call, and below 0 when nothing can become ready.
+   * The cold-start hold: while no cell is ready and one is starting, or a ready cell is fenced,
+   * what is left of that start's or fence's bound. 0 once a ready cell can take the call, and
+   * below 0 when nothing can become ready.
    */
   async coldHoldMs() {
     const rows = await this.deps.state.inspect();
@@ -575,18 +665,37 @@ export class RuntimeFleet {
    * root's cap: what is left of that start's bound. A start that failed (uncertain) or ran past
    * its bound doesn't count, nor does a growth under way for more than one start bound, so below 0
    * when nothing can become ready: a disabled fleet, no start that can still finish.
+   *
+   * A ready cell fenced by a read that was not good serves again at its next good read, or is
+   * quarantined by its first read that was not good from `unprovenMs` after its first one, so it
+   * can become ready until the fleet alarm's read past that has decided (`fenceDecidedMs`); a
+   * quarantine, even one still being written, ends that at once.
    */
   private startingHoldMs(rows: readonly FleetRow[]) {
     if (this.deps.enabled?.() === false) return -1;
     const now = this.deps.now();
-    const left = rows
-      .filter(
-        (row) =>
-          (row.phase === "reserved" || row.phase === "warming") &&
-          row.phaseAt !== undefined &&
-          !pastBound(row, now),
-      )
-      .map((row) => row.phaseAt! + startingBoundMs - now);
+    const left = [
+      ...rows
+        .filter(
+          (row) =>
+            (row.phase === "reserved" || row.phase === "warming") &&
+            row.phaseAt !== undefined &&
+            !pastBound(row, now),
+        )
+        .map((row) => row.phaseAt! + startingBoundMs - now),
+      ...rows
+        .filter(
+          (row) =>
+            row.phase === "ready" && row.identity && !this.failures.quarantined(row.identity),
+        )
+        .map(
+          (row) =>
+            (readSuspect(row.suspect)?.since ?? this.failures.fencedSince(row.identity!) ?? now) +
+            fenceDecidedMs -
+            now,
+        )
+        .filter((ms) => ms > 0),
+    ];
     if (left.length) return Math.max(0, ...left);
     const growth = this.growing ? this.growingSince + startingBoundMs - now : 0;
     return growth > 0 ? growth : -1;
@@ -678,6 +787,7 @@ export class RuntimeFleet {
       }
       return rootFallbackRefused(request);
     }
+    let sent = false;
     let step: "primary_forward" | "fleet_identity" | "fleet_forward" =
       reservation.kind === "primary" ? "primary_forward" : "fleet_identity";
     try {
@@ -700,13 +810,18 @@ export class RuntimeFleet {
       if (!sameIdentity(await cell.selected(), reservation.identity))
         throw new FleetRefused("uncertain");
       step = "fleet_forward";
-      const response = stampResumeTarget(
-        await cell.forward(request, 8317, pool, () => {
-          this.failures.assertAvailable(reservation.identity);
-          beforeDispatch();
-          dispatched();
-        }),
-        { kind: "runtime", identity: reservation.identity },
+      const response = placedOn(
+        stampResumeTarget(
+          await cell.forward(request, 8317, pool, () => {
+            this.failures.assertAvailable(reservation.identity);
+            beforeDispatch();
+            dispatched();
+            sent = true;
+          }),
+          { kind: "runtime", identity: reservation.identity },
+        ),
+        reservation.identity,
+        "cell",
       );
       // A marked answer runs through the front layer, and a cut mid-body can't tell a layer exit
       // from a node failure: it never counts against the runtime, which readiness and the layer's
@@ -726,6 +841,8 @@ export class RuntimeFleet {
       });
     } catch (error) {
       rememberRuntimeFailure(step, error);
+      // Only a cell that was sent the call took it; a refusal before that names no runtime.
+      if (reservation.kind === "runtime" && sent) failedOn(error, reservation.identity, "cell");
       // A failed front layer leaves the runtime serving: no primary failure, no recovery.
       const layer = runtimeFailureDiagnostic(error, step).runtimeStep === "resume_layer";
       if (reservation.kind === "primary" && !layer) {
@@ -815,6 +932,17 @@ export class RuntimeFleet {
   }
   abortPool(pool: string) {
     for (const { cell } of this.cells.values()) cell.abortPool(pool);
+  }
+  /**
+   * The pools of the calls in flight on one cell, or undefined when they can't be read. A cell with
+   * no object here was sent nothing through this isolate; a caller compares the ledger's count for
+   * what this read can't see.
+   */
+  inFlight(identity: SlotIdentity) {
+    const retained = this.cells.get(identity.slotId);
+    if (!retained) return [];
+    if (!sameTarget(retained.target, identity)) return undefined;
+    return retained.cell.inFlight?.(identity);
   }
   async drain(identity: SlotIdentity) {
     const trace = new PoolUpkeepTrace("fleet");
@@ -918,20 +1046,27 @@ export class RuntimeFleet {
         this.cells.delete(row.target.slotId);
         return;
       }
-      if (pastBound(row, now)) return this.exceed(row, "start_unproven");
+      if (pastBound(row, now)) return this.startBound(cell, row, now);
       return this.start(row.target);
     }
     if (row.phase === "warming" || row.phase === "uncertain") {
       // Past its bound a start is no longer observed: it holds its place until abandon() proves it.
-      if (pastBound(row, now)) return this.exceed(row, "start_unproven");
+      if (pastBound(row, now)) return this.startBound(cell, row, now);
       const began = performance.now();
       let observed;
       try {
         observed = await cell.observe(row.target, enabled);
       } catch (error) {
         // The observation retries an unsent start, which can be refused just as growth's was.
-        if (!row.identity && (await this.refusedUnsent(cell, row.target, error)))
+        if (!row.identity) this.refusals.startRefused(row.target.slotId, error);
+        // A witness proving it can never attest quarantines it now. Growth's own start that met one
+        // was left uncertain, so its next observation here decides it.
+        if (!row.identity && error instanceof UnprovableStart)
           await this.startRefused(row.target, error, began);
+        else if (!row.identity && (await this.refusedUnsent(cell, row.target, error))) {
+          if (deploymentRefused(error)) await this.deferStart(cell, row.target, error, began);
+          else await this.startRefused(row.target, error, began);
+        }
         throw error;
       }
       if (observed) await this.admit(cell, observed);
@@ -972,9 +1107,11 @@ export class RuntimeFleet {
       this.reported.set(row.target.slotId, reports);
       logQuarantine("held", row, age);
     }
+    // Only a start that never activated has its container stopped; one with an identity activated
+    // and keeps the failure path.
     const absent = row.identity
       ? await cell.failed(row.identity, row.active)
-      : ((await cell.abandon?.(row.target)) ?? false);
+      : ((await cell.abandon?.(row.target, true)) ?? false);
     if (!absent) return;
     if (row.identity)
       await this.deps.state.reclaimQuarantined(row.identity, cell.lastEnd?.(row.identity));

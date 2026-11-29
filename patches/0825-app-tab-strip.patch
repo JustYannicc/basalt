@@ -1,0 +1,493 @@
+diff --git a/e2e/support/app-browser.ts b/e2e/support/app-browser.ts
+--- a/e2e/support/app-browser.ts
++++ b/e2e/support/app-browser.ts
+@@ -157,11 +157,9 @@ export const checkAppBrowser = (input: {
+         .getByRole("button", { name: "View report run: Complete", exact: true })
+         .waitFor({ state: "visible" }),
+     );
++    // An app with a screen shows the generic Overview tab only while it is open; its name opens it.
+     yield* browser.use("Open the app overview", (page) =>
+-      page
+-        .getByRole("navigation", { name: "App navigation" })
+-        .getByRole("link", { name: "Overview", exact: true })
+-        .click(),
++      page.getByRole("link", { name: `${input.name} overview`, exact: true }).click(),
+     );
+     yield* browser.use("Overview lists actual skills", (page) =>
+       page
+@@ -218,10 +216,7 @@ export const checkAppBrowser = (input: {
+       page.getByRole("navigation", { name: skillList, exact: true }).waitFor({ state: "visible" }),
+     );
+     yield* browser.use("Return to Overview", (page) =>
+-      page
+-        .getByRole("navigation", { name: "App navigation" })
+-        .getByRole("link", { name: "Overview", exact: true })
+-        .click(),
++      page.getByRole("link", { name: `${input.name} overview`, exact: true }).click(),
+     );
+     yield* browser.use("Open Workflows from its Overview card", (page) =>
+       page
+@@ -253,12 +248,7 @@ export const checkAppBrowser = (input: {
+     yield* browser.use("Read the app card on mobile", (page) =>
+       page.getByRole("link", { name: `Open ${input.name}`, exact: true }).click(),
+     );
+-    yield* browser.use("Open Skills on mobile", (page) =>
+-      page
+-        .getByRole("navigation", { name: "App navigation" })
+-        .getByRole("link", { name: "Skills", exact: true })
+-        .click(),
+-    );
++    yield* browser.use("Open Skills on mobile", (page) => openAppTab(page, "Skills"));
+     yield* browser.use("Choose the report skill on mobile", (page) =>
+       input.skills === "reader"
+         ? page
+@@ -281,6 +271,23 @@ export const checkAppBrowser = (input: {
+     yield* browser.checkpoint("Mobile skill reader");
+   });
+ 
++/** A host tab from the strip, or from More where an app with a screen keeps it. */
++const openAppTab = (page: Page, name: string) => {
++  const navigation = page.getByRole("navigation", { name: "App navigation" });
++  const tab = navigation.getByRole("link", { name, exact: true });
++  const more = navigation.getByRole("button", { name: "More", exact: true });
++  return tab
++    .or(more)
++    .first()
++    .waitFor()
++    .then(() => tab.count())
++    .then((shown) =>
++      shown > 0
++        ? tab.click()
++        : more.click().then(() => page.getByRole("menuitem", { name, exact: true }).click()),
++    );
++};
++
+ /** The deployed catalog loads once; choosing skills and files never starts another read. */
+ const readSkillCatalog = (readPaths: readonly string[]) =>
+   Effect.gen(function* () {
+diff --git a/e2e/tests/app-pages.spec.ts b/e2e/tests/app-pages.spec.ts
+--- a/e2e/tests/app-pages.spec.ts
++++ b/e2e/tests/app-pages.spec.ts
+@@ -123,7 +123,7 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+             .then(() => page.emulateMedia({ colorScheme: "light" })),
+         );
+ 
+-        // An app without pages keeps exactly its tabs.
++        // An app with a screen and no pages shows the host's tabs for a screen; the rest are in More.
+         yield* openThroughBrowser(
+           "Open the app without pages",
+           `/org/${actors.organization.slug}/apps/${legacy.id}`,
+@@ -133,17 +133,40 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+         );
+         expect(yield* browser.use("Read the legacy app's tabs", tabs)).toEqual([
+           "App",
+-          "Overview",
+           "Accounts",
+           "Tools",
+-          "Skills",
+           "Workflows",
+-          "Schedules",
+-          "Webhooks",
+-          "Source",
+-          "Versions",
+           "Settings",
++          "More",
+         ]);
++        expect(
++          yield* browser.use("More lists the other host tabs", (page) =>
++            navigation(page)
++              .getByRole("button", { name: "More", exact: true })
++              .click()
++              .then(() => page.getByRole("menuitem").allTextContents())
++              .then((names) => names.map((name) => name.trim())),
++          ),
++        ).toEqual(["Skills", "Schedules", "Webhooks", "Source", "Versions"]);
++        yield* browser.use("Open Versions from More", (page) =>
++          page
++            .getByRole("menuitem", { name: "Versions", exact: true })
++            .click()
++            .then(() =>
++              page.waitForURL((current) => current.searchParams.get("view") === "versions"),
++            ),
++        );
++        // A menu choice never hides the strip: assistive technology lands on the chosen page with
++        // its navigation in place, even while the menu is still closing.
++        expect(
++          yield* browser.use("The strip stays reachable after a menu choice", (page) =>
++            navigation(page).count(),
++          ),
++        ).toBe(1);
++        yield* browser.use("More names the open tab once the menu has closed", (page) =>
++          navigation(page).getByRole("button", { name: "More: Versions", exact: true }).waitFor(),
++        );
++        expect(yield* browser.use("More names the open tab", selected)).toEqual(["More: Versions"]);
+ 
+         yield* openThroughBrowser("Open the app with a History page", detail);
+         yield* browser.use("The app opens on its screen", (page) =>
+@@ -152,16 +175,11 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+         expect(yield* browser.use("History is a tab after App", tabs)).toEqual([
+           "App",
+           "History",
+-          "Overview",
+           "Accounts",
+           "Tools",
+-          "Skills",
+           "Workflows",
+-          "Schedules",
+-          "Webhooks",
+-          "Source",
+-          "Versions",
+           "Settings",
++          "More",
+         ]);
+         expect(yield* browser.use("App is selected", selected)).toEqual(["App"]);
+         yield* browser.use("Type a draft on the screen", (page) =>
+@@ -425,6 +443,17 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+             yield* browser.checkpoint(`History tab ${width} ${colorScheme}`);
+           }
+         }
++        expect(
++          yield* browser.use("More opens from the keyboard on a phone", (page) =>
++            navigation(page)
++              .getByRole("button", { name: "More", exact: true })
++              .focus()
++              .then(() => page.keyboard.press("Enter"))
++              .then(() => page.getByRole("menuitem").allTextContents())
++              .then((names) => names.map((name) => name.trim()))
++              .finally(() => page.keyboard.press("Escape")),
++          ),
++        ).toEqual(["Skills", "Schedules", "Webhooks", "Source", "Versions"]);
+ 
+         // Search changes only parameters of the declared page, including after reload and Back.
+         yield* openInApp("Open the screen before its filtered History link", detail);
+diff --git a/e2e/tests/embedded-app-ui.spec.ts b/e2e/tests/embedded-app-ui.spec.ts
+--- a/e2e/tests/embedded-app-ui.spec.ts
++++ b/e2e/tests/embedded-app-ui.spec.ts
+@@ -177,12 +177,11 @@ layer(HostedLive, { excludeTestServices: true })("Embedded app screens", (it) =>
+           const navigation = page.getByRole("navigation", { name: "App navigation" });
+           return Promise.all([
+             navigation.getByRole("link", { name: "App", exact: true }).getAttribute("aria-current"),
+-            navigation
+-              .getByRole("link", { name: "Overview", exact: true })
+-              .getAttribute("aria-current"),
++            // The screen is this app's overview, so the host's generic Overview tab is hidden.
++            navigation.getByRole("link", { name: "Overview", exact: true }).count(),
+           ]).then(([appView, overview]) => {
+             expect(appView).toBe("page");
+-            expect(overview).toBeNull();
++            expect(overview).toBe(0);
+           });
+         });
+         yield* browser.use("Release the app location", () => firstLocation.release());
+@@ -199,12 +198,11 @@ layer(HostedLive, { excludeTestServices: true })("Embedded app screens", (it) =>
+           const navigation = page.getByRole("navigation", { name: "App navigation" });
+           return Promise.all([
+             navigation.getByRole("link", { name: "App", exact: true }).getAttribute("aria-current"),
+-            navigation
+-              .getByRole("link", { name: "Overview", exact: true })
+-              .getAttribute("aria-current"),
++            // The screen is this app's overview, so the host's generic Overview tab is hidden.
++            navigation.getByRole("link", { name: "Overview", exact: true }).count(),
+           ]).then(([appView, overview]) => {
+             expect(appView).toBe("page");
+-            expect(overview).toBeNull();
++            expect(overview).toBe(0);
+           });
+         });
+         yield* browser.checkpoint("embedded-app-default-app");
+@@ -265,7 +263,7 @@ layer(HostedLive, { excludeTestServices: true })("Embedded app screens", (it) =>
+             navigation
+               .getByRole("link", { name: "App", exact: true })
+               .click()
+-              .then(() => navigation.getByRole("link", { name: "Overview", exact: true }).click())
++              .then(() => navigation.getByRole("link", { name: "Accounts", exact: true }).click())
+               .then(() => navigation.getByRole("link", { name: "App", exact: true }).click())
+               .then(() =>
+                 Promise.all([
+@@ -498,7 +496,7 @@ layer(HostedLive, { excludeTestServices: true })("Embedded app screens", (it) =>
+           const loading = page.getByRole("status", { name: "Loading app" });
+           return loading
+             .waitFor()
+-            .then(() => navigation.getByRole("link", { name: "Overview", exact: true }).click())
++            .then(() => navigation.getByRole("link", { name: "Accounts", exact: true }).click())
+             .then(() => loading.waitFor({ state: "hidden" }))
+             .then(() => navigation.getByRole("link", { name: "App", exact: true }).click())
+             .then(() => loading.waitFor());
+diff --git a/packages/ui/src/implementation/dashboard/app-detail.tsx b/packages/ui/src/implementation/dashboard/app-detail.tsx
+--- a/packages/ui/src/implementation/dashboard/app-detail.tsx
++++ b/packages/ui/src/implementation/dashboard/app-detail.tsx
+@@ -13,8 +13,17 @@ import {
+   PackageIcon,
+   Settings05Icon,
+   BrowserIcon,
++  ArrowDown01Icon,
++  MoreHorizontalIcon,
++  Tick02Icon,
+ } from "@hugeicons/core-free-icons";
+ import { DisabledTooltip } from "../components/disabled-tooltip.tsx";
++import {
++  DropdownMenu,
++  DropdownMenuContent,
++  DropdownMenuItem,
++  DropdownMenuTrigger,
++} from "../components/dropdown-menu.tsx";
+ import { Skeleton } from "../components/skeleton.tsx";
+ import type { AppLinkProps } from "../../contracts/dashboard.ts";
+ import type { AppView } from "../../contracts/dashboard.ts";
+@@ -24,25 +33,13 @@ import { useDocumentTitle } from "../hooks/document-title.ts";
+ import { cn } from "../lib/utils.ts";
+ import { useProductBrand } from "../hooks/product-brand.ts";
+ import { appDisplayName } from "../../contracts/product-brand.ts";
++import { appTabStrip, selectedSection, type AppSection, type AppSectionView } from "./app-tabs.ts";
+ 
+-const sections = [
+-  { view: "app", label: "App" },
+-  { view: "overview", label: "Overview" },
+-  { view: "accounts", label: "Accounts" },
+-  { view: "tools", label: "Tools" },
+-  { view: "skills", label: "Skills" },
+-  { view: "workflows", label: "Workflows" },
+-  { view: "schedules", label: "Schedules" },
+-  { view: "webhooks", label: "Webhooks" },
+-  { view: "source", label: "Source" },
+-  { view: "versions", label: "Versions" },
+-  { view: "settings", label: "Settings" },
+-] as const;
+ /**
+  * Read at render. Server bundles can split icons into a chunk that imports this one back, so a
+  * module-level table could capture them before that chunk initializes.
+  */
+-const sectionIcon = (view: (typeof sections)[number]["view"]) => {
++const sectionIcon = (view: AppSectionView) => {
+   switch (view) {
+     case "app":
+       return GridViewIcon;
+@@ -149,6 +146,10 @@ export function AppDetailLayout({
+ }) {
+   const brand = useProductBrand();
+   useDocumentTitle((app && appDisplayName(app, brand)) ?? "App");
++  const selected = selectedSection(view, page);
++  const strip = appTabStrip(appScreen !== "absent", selected);
++  // While the selected tab sits in More, the menu's trigger names it, so the strip shows where you are.
++  const moreSelected = strip.more.find((section) => section.view === selected);
+   return (
+     <div className="flex min-h-0 flex-1 flex-col [--app-tools-list-width:260px]">
+       <header className="shrink-0 px-7 pb-7 pt-5 max-[740px]:flex max-[740px]:items-center max-[740px]:py-1.5 max-[740px]:pl-1 max-[740px]:pr-4">
+@@ -202,45 +203,119 @@ export function AppDetailLayout({
+           aria-label="App navigation"
+           className="-mb-px flex gap-1 overflow-x-auto px-7 max-[740px]:px-4"
+         >
+-          {sections
+-            .filter((section) => section.view !== "app" || appScreen !== "absent")
+-            .flatMap((section) => {
+-              const tab = renderSection(section);
+-              return section.view === "app" && appScreen === "present" && app
+-                ? [
+-                    tab,
+-                    ...pages.map((declared) => (
+-                      <BoundAppLink
+-                        key={`page:${declared.key}`}
+-                        app={app.id}
+-                        page={declared.key}
+-                        className={tabClasses(page === declared.key)}
+-                        aria-current={page === declared.key ? "page" : undefined}
+-                      >
+-                        <HugeiconsIcon
+-                          icon={BrowserIcon}
+-                          size={16}
+-                          strokeWidth={1.7}
+-                          aria-hidden
+-                          className="max-[740px]:hidden"
+-                        />
+-                        {declared.label}
+-                      </BoundAppLink>
+-                    )),
+-                  ]
+-                : [tab];
+-            })}
++          {strip.tabs.flatMap((section) => {
++            const tab = renderSection(section);
++            return section.view === "app" && appScreen === "present" && app
++              ? [
++                  tab,
++                  ...pages.map((declared) => (
++                    <BoundAppLink
++                      key={`page:${declared.key}`}
++                      app={app.id}
++                      page={declared.key}
++                      className={tabClasses(page === declared.key)}
++                      aria-current={page === declared.key ? "page" : undefined}
++                    >
++                      <HugeiconsIcon
++                        icon={BrowserIcon}
++                        size={16}
++                        strokeWidth={1.7}
++                        aria-hidden
++                        className="max-[740px]:hidden"
++                      />
++                      {declared.label}
++                    </BoundAppLink>
++                  )),
++                ]
++              : [tab];
++          })}
++          {strip.more.length > 0 && (
++            // A menu of places, not a dialog: it never hides the rest of the page, so assistive
++            // technology lands on the chosen tab with the strip still in place.
++            <DropdownMenu modal={false}>
++              <DropdownMenuTrigger asChild>
++                <button
++                  type="button"
++                  className={tabClasses(moreSelected !== undefined)}
++                  aria-current={moreSelected ? "page" : undefined}
++                >
++                  <HugeiconsIcon
++                    icon={moreSelected ? sectionIcon(moreSelected.view) : MoreHorizontalIcon}
++                    size={16}
++                    strokeWidth={1.7}
++                    aria-hidden
++                    className="max-[740px]:hidden"
++                  />
++                  {moreSelected ? (
++                    <>
++                      <span className="sr-only">More: </span>
++                      {moreSelected.label}
++                    </>
++                  ) : (
++                    "More"
++                  )}
++                  <HugeiconsIcon icon={ArrowDown01Icon} size={14} strokeWidth={1.7} aria-hidden />
++                </button>
++              </DropdownMenuTrigger>
++              <DropdownMenuContent align="end" collisionPadding={16} className="min-w-48 max-w-72">
++                {strip.more.map(renderMenuSection)}
++              </DropdownMenuContent>
++            </DropdownMenu>
++          )}
+         </nav>
+       </div>
+       <div className={contentClasses[view ?? "app"]}>{children}</div>
+     </div>
+   );
+ 
+-  function renderSection(section: (typeof sections)[number]) {
+-    const selected =
+-      page === undefined &&
+-      (view === section.view || (view === "history" && section.view === "source"));
+-    const classes = tabClasses(selected);
++  function renderMenuSection(section: AppSection) {
++    const current = selected === section.view;
++    const content = (
++      <>
++        <HugeiconsIcon icon={sectionIcon(section.view)} size={16} strokeWidth={1.7} aria-hidden />
++        {section.label}
++        {current && (
++          <HugeiconsIcon
++            icon={Tick02Icon}
++            size={16}
++            strokeWidth={1.7}
++            aria-hidden
++            className="ml-auto"
++          />
++        )}
++      </>
++    );
++    if (!canInspectSource && (section.view === "source" || section.view === "versions"))
++      // Stays focusable, unlike a disabled item, so the keyboard reaches the reason too.
++      return (
++        <DropdownMenuItem
++          key={section.view}
++          aria-disabled="true"
++          onSelect={(event) => event.preventDefault()}
++          className="flex-wrap opacity-60"
++        >
++          {content}
++          <span className="basis-full pl-6 text-xs text-muted-foreground">
++            {sourceDisabledReason ?? "Checking app access…"}
++          </span>
++        </DropdownMenuItem>
++      );
++    return app ? (
++      <DropdownMenuItem key={section.view} asChild>
++        <BoundAppLink app={app.id} view={section.view} aria-current={current ? "page" : undefined}>
++          {content}
++        </BoundAppLink>
++      </DropdownMenuItem>
++    ) : (
++      <DropdownMenuItem key={section.view} disabled>
++        {content}
++      </DropdownMenuItem>
++    );
++  }
++
++  function renderSection(section: AppSection) {
++    const isSelected = selected === section.view;
++    const classes = tabClasses(isSelected);
+     const content = (
+       <>
+         <HugeiconsIcon
+@@ -277,7 +352,7 @@ export function AppDetailLayout({
+           </button>
+         </DisabledTooltip>
+       );
+-    const current = selected ? "page" : undefined;
++    const current = isSelected ? "page" : undefined;
+     return app ? (
+       <BoundAppLink
+         key={section.view}
+diff --git a/packages/ui/src/implementation/dashboard/app-tabs.ts b/packages/ui/src/implementation/dashboard/app-tabs.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/ui/src/implementation/dashboard/app-tabs.ts
+@@ -0,0 +1,51 @@
++import type { AppView } from "../../contracts/dashboard.ts";
++
++/** The host's app sections, in strip order. */
++export const appSections = [
++  { view: "app", label: "App" },
++  { view: "overview", label: "Overview" },
++  { view: "accounts", label: "Accounts" },
++  { view: "tools", label: "Tools" },
++  { view: "skills", label: "Skills" },
++  { view: "workflows", label: "Workflows" },
++  { view: "schedules", label: "Schedules" },
++  { view: "webhooks", label: "Webhooks" },
++  { view: "source", label: "Source" },
++  { view: "versions", label: "Versions" },
++  { view: "settings", label: "Settings" },
++] as const;
++export type AppSection = (typeof appSections)[number];
++export type AppSectionView = AppSection["view"];
++
++/** Sections an app with its own screen keeps in the strip's trailing More menu. */
++const inMore: ReadonlySet<AppSectionView> = new Set([
++  "skills",
++  "schedules",
++  "webhooks",
++  "source",
++  "versions",
++]);
++
++/** The section a view selects. Source history is part of Source; a declared page selects none. */
++export const selectedSection = (
++  view: AppView | undefined,
++  page: string | undefined,
++): AppSectionView | undefined =>
++  page !== undefined || view === undefined ? undefined : view === "history" ? "source" : view;
++
++/**
++ * Which sections the strip shows and which sit behind More. An app without a screen keeps every
++ * section in the strip. An app with one shows App, its declared pages (placed after App by the
++ * layout), Accounts, Tools, Workflows and Settings, and moves the rest into More. Its screen is
++ * its overview, so the host's generic Overview appears only while someone has it open.
++ */
++export const appTabStrip = (screen: boolean, selected: AppSectionView | undefined) =>
++  screen
++    ? {
++        tabs: appSections.filter(
++          (section) =>
++            !inMore.has(section.view) && (section.view !== "overview" || selected === "overview"),
++        ),
++        more: appSections.filter((section) => inMore.has(section.view)),
++      }
++    : { tabs: appSections.filter((section) => section.view !== "app"), more: [] };
