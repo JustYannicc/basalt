@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import {
   frameworkPreparation,
+  generationName,
   pinPreparation,
   pinnedPreparation,
   rebuildInput,
@@ -14,7 +23,7 @@ import {
   verifyGeneration,
 } from "./framework-rebuild/input.ts";
 import { frameworkHashes, hashManifest, moduleMapSha256 } from "./framework-rebuild/manifest.ts";
-import { generationName } from "./upstream-dependencies.ts";
+import { generationName as preparationGenerationName } from "./upstream-dependencies.ts";
 
 const { parse } = createRequire(new URL("./architecture/package.json", import.meta.url))("yaml");
 
@@ -322,5 +331,26 @@ test("a source that names its generation by its key rebuilds without a logged UU
     assert.throws(() => verifyGeneration(root, direct, root, "pin"), /unexpectedly selected/u);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the rebuild names a dependency generation exactly as preparation does", () => {
+  for (const key of ["0".repeat(64), "f".repeat(64), sha256("historical dependency key")])
+    assert.equal(generationName(key), preparationGenerationName(key));
+});
+
+test("the workflow's staged controller loads from a copy of its folder alone", () => {
+  const staged = mkdtempSync(join(tmpdir(), "basalt-rebuild-controller-"));
+  try {
+    // As the stage step does: the folder alone, outside any checkout.
+    cpSync(new URL("./framework-rebuild/", import.meta.url), staged, { recursive: true });
+    const result = spawnSync(process.execPath, [join(staged, "run.ts"), "build"], {
+      env: { PATH: process.env.PATH ?? "" },
+      encoding: "utf8",
+    });
+    assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND|Cannot find module/);
+    assert.match(result.stderr, /Historical framework rebuild failed during validation/);
+  } finally {
+    rmSync(staged, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { generationName } from "../upstream-dependencies.ts";
 
 export const toolchains = {
   "ubuntu-24.04-bun-1.4.2": { runner: "ubuntu-24.04", bun: "1.4.2", checkout: "candidate" },
@@ -13,6 +12,14 @@ export const toolchains = {
     checkout: "workspace",
   },
 } as const;
+
+/**
+ * The dependency store's generation name for a key. The workflow runs this controller from a copy
+ * of its folder alone, after the checkout moved to the historical commit, so it carries the rule
+ * itself instead of importing preparation code; a test holds it equal to preparation's own.
+ */
+export const generationName = (key: string) =>
+  createHash("sha256").update(`dependency-generation:${key}`).digest("hex").slice(0, 32);
 
 export const sha256 = (bytes: string | Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
