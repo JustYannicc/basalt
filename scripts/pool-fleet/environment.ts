@@ -39,6 +39,9 @@ const missing = (why: string, fix: string) => refuse("acceptance-credentials-mis
  * and usage, and carry that pool as the only one a crash may cut; otherwise, and always with the
  * release's device, it proves usage by the device's own read alone, mints nothing and names no pool.
  */
+/** The pool's own rule for a model name (src/pool/provider-accounts/definitions.ts). */
+const modelName = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/u;
+
 /** The owner token outlives the lane's job, whose timeout is 30 minutes, and nothing after it. */
 export const ownerTokenLifetimeSeconds = 35 * 60;
 
@@ -54,20 +57,34 @@ export async function acceptanceFromEnvironment(
       "The device input must be release or test.",
       "Pick release or test.",
     );
-  const model = env.POOL_ACCEPTANCE_MODEL?.trim() || undefined;
+  // The test device's model is the dispatch's own input: the release's variable names the release
+  // pool's model, and the test pool serves only its own.
+  const input = env.POOL_FLEET_MODEL?.trim() || undefined;
+  if (input !== undefined && choice === "release")
+    return refuse(
+      "model-input-release",
+      "The model input is for the test device only; the release's device uses its own release setting.",
+      "Leave model empty with device release, or pick device test.",
+    );
+  if (input !== undefined && !modelName.test(input))
+    return refuse(
+      "model-input-invalid",
+      "The model input is not a model name.",
+      "Name one model the test pool serves, such as emulated-chat.",
+    );
   try {
     if (choice === "release")
       return {
         client: new PoolAcceptanceClient(),
         credential: acceptanceCredential(env),
-        model,
+        model: env.POOL_ACCEPTANCE_MODEL?.trim() || undefined,
         device: "release",
       };
     const test = acceptanceTestDevice(env);
     const device = {
       client: new PoolAcceptanceClient(),
       credential: acceptanceCredential(env, Date.now, testDeviceSecret),
-      model,
+      model: input,
       device: "test" as const,
     };
     if (!isAcceptanceIdentity(test)) return device;
