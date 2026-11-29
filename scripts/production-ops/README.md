@@ -175,6 +175,57 @@ and selected row ID. A Home HTTP failure also retains its status and an allowlis
 Home error code. Readiness and DELETE timeouts are distinct from precondition
 refusals. Raw response bodies, exception text and tokens stay out of these receipts.
 
+## Certify a history import
+
+`model-history-import-completion-v1` records, in the pool Worker, that a usage import
+into the pool's history is complete. Only the history database is touched. Nothing
+it reads or answers is a secret or an ID, so nothing is encrypted and `recipient` is
+not used.
+
+On the machine that holds the frozen export and its accepted manifest, make the
+completion selection with the manifest proof (`scripts/usage-import-completion.ts`),
+then turn it into the request:
+
+```sh
+node scripts/production-ops/import-completion-request.ts /private/path/selection.json
+```
+
+The request names the pool and source only by the digests the certificate is
+stored under, because a workflow input is printed in the run's log. It holds
+exactly `poolScope`, `sourceScope`, `afterSourceId`, `upperSourceId`,
+`verifiedRows`, `frozenFrom`, `frozenTo`, `manifestDigest`,
+`accountMappingDigest` and `idsDigest`. Any other key, the pool's own ID included,
+is refused before any call, and so is a live capture source. The lane never needs
+the export: the pool reconciles the request against the stored rows themselves. It
+cannot check the manifest and mapping digests, which come only from the proof, so
+run the proof over the right files before dispatching; for a later top-up, include
+the earlier import's manifest as the proof requires.
+
+- `action=inventory` reads whether a certificate exists for that scope, what it
+  covers, and whether it is exactly this request. It writes nothing.
+- `action=migrate`, `mode=dry-run` reconciles and plans. **It writes progress**: up
+  to 256 rows in `basalt_model_import_reconcile`, which it deletes and starts again
+  when the source has grown since they were stored. Each call stays inside the
+  pool's history session, so the run repeats calls, two seconds apart, up to 600
+  or 22 minutes. A source that changes again after one restart is refused with
+  `source_changed`.
+  Progress is kept between runs; dispatching the same dry run again continues it.
+  The run succeeds only with a plan an apply can record. Otherwise it fails and
+  names each value that differs, with the expected and observed counts or digests.
+  Reconciling reads every history row once, range by range, and the first call,
+  the plan and the apply each count the whole source from its index, so on the
+  smallest database size run it in a quiet hour.
+- `mode=apply` takes `source_run` set to that dry run, `plan_sha256` set to its
+  `planSha256` and `go` exactly `GO <plan_sha256>`. It re-plans under an advisory
+  lock in one REPEATABLE READ transaction, refuses when the plan changed, writes
+  the one row in `basalt_model_import_completion` and reads it back. It writes
+  nothing else, progress included. A repeat of an applied plan writes nothing and
+  answers `repeated: true`; once rows were added since, it is refused instead.
+
+A dry run holds the production-ops concurrency group for as long as it runs, up to
+30 minutes. Another dispatch waits, and GitHub keeps only one waiting run, so a
+third dispatch replaces the second.
+
 ## Prepare a repair
 
 A migration lives in the static `production-ops/migrations.ts` registry. Its
