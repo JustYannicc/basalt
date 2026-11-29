@@ -67,7 +67,7 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
  import { acceptedRead } from "./accepted-read.ts";
  import { AsyncResult, Atom } from "effect/reactivity";
  import {
-@@ -22,57 +26,29 @@ type Registry = Atom.AtomContext["registry"];
+@@ -22,57 +26,30 @@ type Registry = Atom.AtomContext["registry"];
  const feeds = new WeakMap<Registry, Map<string, ChangeFeed>>();
  const retainedReads = new WeakMap<Registry, Map<string, Map<object, () => void>>>();
  
@@ -85,9 +85,10 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
 + * server's value, however often the page evaluates it: React hydrates each server-rendered Suspense
 + * boundary in a later pass of its own, so a page's reads can first run well after its shell is
 + * interactive. On the router's first load that leaves the document, all of them give up the
-+ * server's flag together and follow the change feed like any other held value. The document's page keeps those values current while
-+ * it is shown, through the reads it has on screen; a read first shown later on that page shows the
-+ * last accepted value at once, and the feed confirms or replaces it on its first answer.
++ * server's flag together and follow the change feed like any other held value. The document's
++ * page keeps those values current while it is shown, through the reads it has on screen; a read
++ * first shown later on that page shows the last accepted value at once, and the feed confirms or
++ * replaces it on its first answer.
   */
 -const documents = new WeakMap<
 -  Registry,
@@ -138,7 +139,7 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
   */
  export const finishDocumentHydration = (registry: Registry) => {
    const state = documents.get(registry);
-@@ -231,6 +207,20 @@ const changeRetained =
+@@ -231,6 +208,20 @@ const changeRetained =
          }
          entries.set(cache, () => registry.set(cache, undefined));
          const snapshot = get.once(cache);
@@ -159,6 +160,17 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
          const failed = snapshot !== undefined && "failure" in snapshot ? snapshot : undefined;
          let held = snapshot !== undefined && "receipt" in snapshot ? snapshot : undefined;
          if (held?.receipt.validUntil !== undefined && held.receipt.validUntil <= Date.now()) {
+@@ -411,7 +402,9 @@ const changeRetained =
+  * The dashboard's protected, change-following read. Reading keeps `protectedQuery`'s rules: an
+  * authoritative denial clears the value, any other failure keeps the last accepted one. Writing
+  * never publishes a body: an acknowledgement, a mutation's own read (`readInto`) or a person's
+- * retry becomes one fenced read, and an invalidation only clears what is shown.
++ * retry becomes one fenced read, and an invalidation only clears what is shown. While a read waits
++ * for its streamed value such an ask is dropped; a write's committed revision is what makes the
++ * read read once it starts, since its watch then begins behind it.
+  */
+ export const changeProtected =
+   (
 diff --git a/packages/dashboard-start/package.json b/packages/dashboard-start/package.json
 --- a/packages/dashboard-start/package.json
 +++ b/packages/dashboard-start/package.json

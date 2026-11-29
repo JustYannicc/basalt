@@ -210,7 +210,10 @@ test("a load stopped before its end counts as parsed, though DOMContentLoaded ne
 test("the router's loads leave the document, except the one it starts while it mounts to the document's own location", () => {
   type Load = { readonly fromLocation?: unknown; readonly toLocation: { readonly href: string } };
   const listeners: Array<(load: Load) => void> = [];
-  const router = {
+  const router: {
+    latestLocation: { readonly href: string };
+    readonly subscribe: (event: "onBeforeLoad", listener: (load: Load) => void) => () => void;
+  } = {
     latestLocation: { href: "/org/a/apps/app-1?view=accounts" },
     subscribe: (event: "onBeforeLoad", listener: (load: Load) => void) => {
       assert.equal(event, "onBeforeLoad");
@@ -218,11 +221,14 @@ test("the router's loads leave the document, except the one it starts while it m
       return () => {};
     },
   };
+  // As the router does, its latest location becomes each load's target before it announces it.
   const send = (load: Load) => {
+    router.latestLocation = load.toLocation;
     for (const listener of listeners) listener(load);
   };
   const leavesAfter = (loads: Load[]) => {
     listeners.length = 0;
+    router.latestLocation = { href: "/org/a/apps/app-1?view=accounts" };
     const registry = AtomRegistry.make();
     let left = false;
     leaveOnRouteLoad(router, registry);
