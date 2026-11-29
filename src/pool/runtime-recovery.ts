@@ -1,11 +1,8 @@
 import { Schema } from "effect";
 import { probeBudgetMs } from "./availability.ts";
-import type { PoolStatus } from "./lifecycle.ts";
-import {
-  forcedStopGraceMs,
-  runtimeStartupMs,
-  runtimeStatusReadMs,
-} from "./runtime-slots/forced-restart-timing.ts";
+import { poolLifecycle, type PoolStatus } from "./lifecycle.ts";
+import { policyHealthLeaseMs } from "./runtime-health.ts";
+import { forcedStopGraceMs, runtimeStartupMs } from "./runtime-slots/forced-restart-timing.ts";
 import {
   decodeRecoveryApproval,
   recoveryOperationId as operationId,
@@ -25,20 +22,25 @@ export {
 export const recoveryReplyMarginMs = 15_000;
 /**
  * How long the legacy recovery workflow waits for a restart's reply. It is the sum of every wait on
- * that path, each at its limit:
+ * that path, each at its limit; a health read's limit is its lease window, which ends it before its
+ * own signal does:
  * - an automatic restart's check, whose view probe can run out its budget;
  * - the current boot's read;
+ * - a warm already in flight, which the restart waits out first: every model request starts one;
  * - a stop whose container ignores SIGTERM for the whole grace;
- * - a start whose Home answers only at its last readiness read, which itself takes its bound;
+ * - a start whose Home answers only at its last readiness read, started at the deadline;
+ * - when Home never answers, the readiness loop's last retry wait before it gives up;
  * - the margin.
  * A wait added to the path belongs here; the recovery reply test walks the path at these limits.
  */
 export const legacyRestartReplyMs =
   probeBudgetMs +
-  runtimeStatusReadMs +
+  policyHealthLeaseMs +
+  policyHealthLeaseMs +
   forcedStopGraceMs +
   runtimeStartupMs +
-  runtimeStatusReadMs +
+  policyHealthLeaseMs +
+  poolLifecycle.readinessRetryMs +
   recoveryReplyMarginMs;
 
 export interface RecoveryReceipt {

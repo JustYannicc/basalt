@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as timing from "./runtime-slots/forced-restart-timing.ts";
 import { readinessCommandSeconds, readinessWaitMs } from "./readiness-budget.ts";
 import { poolLifecycle } from "./lifecycle.ts";
+import { policyHealthLeaseMs } from "./runtime-health.ts";
 import { probeBudgetMs } from "./availability.ts";
 import { legacyRestartReplyMs, recoveryReplyMarginMs } from "./runtime-recovery.ts";
 
@@ -49,11 +50,13 @@ test("the legacy recovery workflow's reply budget is the sum of its path's waits
   assert.equal(
     legacyRestartReplyMs,
     probeBudgetMs +
-      timing.runtimeStatusReadMs +
+      policyHealthLeaseMs +
+      policyHealthLeaseMs +
       timing.forcedStopGraceMs +
       poolLifecycle.startupTimeoutMs +
-      timing.runtimeStatusReadMs +
+      policyHealthLeaseMs +
+      poolLifecycle.readinessRetryMs +
       recoveryReplyMarginMs,
   );
-  assert.equal(legacyRestartReplyMs, 294_000);
+  assert.equal(legacyRestartReplyMs, 295_500);
 });
