@@ -1,0 +1,7 @@
+model {
+  extend basalt.build {
+    metadata {
+      constraint "The cloud web client reports each hydration mismatch (React #418) with whether the document was still streaming its values when React reported it, as a tag and in the report's message: \"streaming\" shows the document had not finished delivering values, while \"streamed\" fits either a read that rendered before its value or one whose value was gone; every other recoverable error is reported unchanged, and building that report never throws into React."
+    }
+  }
+}
