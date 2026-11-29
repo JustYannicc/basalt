@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { addressClass, agentCommand, agentFact, parseAgentPaths } from "./agent.ts";
+import { addressClass, agentCommand, agentFact, interfaceKind, parseAgentPaths } from "./agent.ts";
 
 test("addresses become classes: any, loopback, link-local, private or public", () => {
   for (const [address, expected] of [
@@ -34,7 +38,7 @@ test("the agent's listener and its connections are read by interface and source 
     "wg0 10.200.0.1",
     "wg0 10.200.0.1",
     "eth0 192.0.2.10",
-    "weird/name 198.51.100.7",
+    "veth1a2b3c4 198.51.100.7",
     "",
   ].join("\n");
   const paths = parseAgentPaths(stdout);
@@ -43,8 +47,8 @@ test("the agent's listener and its connections are read by interface and source 
     connections: [
       { via: "wg0", source: "private" },
       { via: "wg0", source: "private" },
-      { via: "eth0", source: "public" },
-      { via: "unknown", source: "public" },
+      { via: "uplink", source: "public" },
+      { via: "other", source: "public" },
     ],
   });
   const fact = agentFact(paths);
@@ -54,8 +58,8 @@ test("the agent's listener and its connections are read by interface and source 
     listening: ["any"],
     connections: [
       { via: "wg0", source: "private", count: 2 },
-      { via: "eth0", source: "public", count: 1 },
-      { via: "unknown", source: "public", count: 1 },
+      { via: "uplink", source: "public", count: 1 },
+      { via: "other", source: "public", count: 1 },
     ],
   });
   // The run's log is public: no address reaches the fact.
@@ -71,4 +75,68 @@ test("the read asks only for the agent's port, and prints no address of its own"
   assert.match(agentCommand, /ss -Hltn '\( sport = :8911 \)'/u);
   assert.match(agentCommand, /ss -Htn state established '\( sport = :8911 \)'/u);
   assert.doesNotMatch(agentCommand, /\d+\.\d+\.\d+\.\d+/u);
+});
+
+test("interface names reach the log only as a closed set of kinds", () => {
+  for (const [name, kind] of [
+    ["lo", "lo"],
+    ["wg0", "wg0"],
+    ["docker0", "docker0"],
+    ["rs-exit0", "rs-exit0"],
+    ["eth0", "uplink"],
+    ["ens5", "uplink"],
+    ["enp0s3", "uplink"],
+    ["veth1a2b3c4", "other"],
+    ["br-0123456789ab", "other"],
+    ["unknown", "other"],
+  ] as const)
+    assert.equal(interfaceKind(name), kind, name);
+});
+
+/** Runs the real command in a shell whose `ss` and `ip` are stand-ins. */
+function runAgentCommand(options: { ssFails?: boolean }) {
+  const dir = mkdtempSync(join(tmpdir(), "route-scratch-agent-"));
+  try {
+    const script = (name: string, body: string) => {
+      writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(dir, name), 0o755);
+    };
+    script(
+      "ss",
+      options.ssFails
+        ? "echo 'ss: broken' >&2; exit 1"
+        : [
+            'case "$*" in',
+            "  *-Hltn*) echo 'LISTEN 0 4096 *:8911 *:*' ;;",
+            "  *established*) echo '0 0 [::ffff:192.0.2.5]:8911 [::ffff:10.200.0.1]:40000' ;;",
+            "esac",
+          ].join("\n"),
+    );
+    // Only the plain IPv4 is routed through the tunnel; the mapped form would be the IPv6 table.
+    script(
+      "ip",
+      'if [ "$3" = "10.200.0.1" ]; then echo "10.200.0.1 dev wg0 src 10.200.0.2"; else echo "$3 dev eth9"; fi',
+    );
+    return spawnSync("sh", ["-c", agentCommand], {
+      encoding: "utf8",
+      env: { PATH: `${dir}:/usr/bin:/bin` },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a failing ss fails the whole read, rather than reading as no connections", () => {
+  const failed = runAgentCommand({ ssFails: true });
+  assert.notEqual(failed.status, 0);
+  assert.doesNotMatch(failed.stdout, /--- listening/u);
+});
+
+test("a dual-stack listener's IPv4 peer is routed as plain IPv4, through the tunnel", () => {
+  const read = runAgentCommand({});
+  assert.equal(read.status, 0, read.stderr);
+  assert.deepEqual(parseAgentPaths(read.stdout), {
+    listening: ["any"],
+    connections: [{ via: "wg0", source: "private" }],
+  });
 });

@@ -171,3 +171,27 @@ test("the machine's network policy is reported in Boat's own values only", () =>
   });
   assert.equal(policyFact(undefined).open, false);
 });
+
+test("an agent read that fails is reported as unread and fails nothing", async () => {
+  const { fake } = machine();
+  const lines: string[] = [];
+  const results = await setUpThenCheck({
+    machine: {
+      ...fake,
+      agentPaths: async () => {
+        throw new MachineError("machine_agent_failed", 1);
+      },
+    },
+    authority: { certificate: "ca", sign: async () => "leaf", remove: async () => undefined },
+    address: Redacted.make("192.0.2.10"),
+    echoPort: 61443,
+    log: (line) => lines.push(line),
+    checks: async () => ({ "20 of 20 routed calls arrive from the exit node": true }),
+  });
+  assert.ok(Object.values(results).every(Boolean));
+  assert.ok(
+    lines.includes(
+      JSON.stringify({ fact: "the provider agent's paths", read: false, when: "at setup" }),
+    ),
+  );
+});

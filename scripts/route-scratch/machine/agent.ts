@@ -1,9 +1,10 @@
 /**
- * Which way the provider's management agent is reached on the machine: the address it listens on,
- * and for each connection it holds the interface the machine routes that peer through and the
- * peer's address class. The first run keeps the agent's port as the provider ships it; this is the
- * evidence for whether a later run may narrow it to one interface. Only classes and counts leave
- * this module: the run's log is public.
+ * Which way the provider's management agent is reached on the machine: the address class it listens
+ * on, and for each connection it holds the peer's address class and the interface the machine
+ * routes its replies to that peer through. That is the return route, not proof of where the
+ * connection came in: a later run that narrows the agent's port to one interface proves the
+ * ingress first. The first run keeps the port as the provider ships it. Only classes, counts and
+ * a closed set of interface kinds leave this module: the run's log is public.
  */
 import { boatAgentPort } from "./setup.ts";
 
@@ -14,17 +15,33 @@ export interface AgentPaths {
   readonly connections: ReadonlyArray<{ readonly via: string; readonly source: AddressClass }>;
 }
 
-// The last field of a listening line is its peer (`*:*`), the one before it the local address; an
-// established line's last field is its peer. That holds whether or not ss prints a state column.
+// Each ss runs alone first, so a missing or failing ss fails the whole read (set -e sees it), never
+// reads as "no connections". The last field of a listening line is its peer (`*:*`), the one
+// before it the local address; an established line's last field is its peer, whether or not ss
+// prints a state column. A dual-stack socket shows IPv4 peers as ::ffff:a.b.c.d; the route is
+// looked up for the plain IPv4, or the IPv6 table would answer.
 export const agentCommand = `set -eu
+listening=$(ss -Hltn '( sport = :${boatAgentPort} )')
+connected=$(ss -Htn state established '( sport = :${boatAgentPort} )')
 echo '--- listening'
-ss -Hltn '( sport = :${boatAgentPort} )' | awk '{print $(NF-1)}'
+printf '%s\\n' "$listening" | awk 'NF {print $(NF-1)}'
 echo '--- connected'
-ss -Htn state established '( sport = :${boatAgentPort} )' | awk '{print $NF}' | while read -r peer; do
+printf '%s\\n' "$connected" | awk 'NF {print $NF}' | while read -r peer; do
   address=\${peer%:*}; address=\${address#[}; address=\${address%]}
+  case "$address" in ::ffff:*.*.*.*) address=\${address#::ffff:} ;; esac
   via=$(ip route get "$address" 2>/dev/null | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1)
   echo "\${via:-unknown} $address"
 done`;
+
+/**
+ * The interfaces this machine has, by kind; any other name reads as "other", so no name that
+ * could carry an identifier (a MAC or a container id) reaches the log.
+ */
+export function interfaceKind(name: string) {
+  if (["lo", "wg0", "docker0", "rs-exit0"].includes(name)) return name;
+  if (/^(?:eth|ens|eno|enp)\d[a-z0-9]{0,10}$/u.test(name)) return "uplink";
+  return "other";
+}
 
 const octets = (text: string) => {
   const parts = text.split(".").map(Number);
@@ -69,8 +86,7 @@ export function parseAgentPaths(stdout: string): AgentPaths | undefined {
   const connections = lines(parts[2]!).map((line) => {
     const [via = "unknown", address = ""] = line.split(/\s+/u);
     return {
-      // Interface names only; anything else reads as unknown.
-      via: /^[a-z][a-z0-9._-]{0,14}$/u.test(via) ? via : "unknown",
+      via: interfaceKind(via),
       source: addressClass(address),
     };
   });

@@ -39,7 +39,7 @@ export interface ScratchMachine {
   ready(): Promise<void>;
   /** What the machine lets in from outside now: its input chain, Boat's tunnel port, Docker's published ports. */
   firewall(): Promise<FirewallView>;
-  /** Which interface and address class the provider agent's connections arrive on; undefined when unreadable. */
+  /** The provider agent's listener and connections by address class and return-route interface kind; undefined when unreadable. */
   agentPaths(): Promise<AgentPaths | undefined>;
   /** The machine generates its TLS key; returns only a PEM CSR. */
   csr(): Promise<string>;
