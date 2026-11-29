@@ -206,9 +206,17 @@ the earlier import's manifest as the proof requires.
 - `action=migrate`, `mode=dry-run` reconciles and plans. **It writes progress**: up
   to 256 rows in `basalt_model_import_reconcile`, which it deletes and starts again
   when the source has grown since they were stored. Each call stays inside the
-  pool's history session, so the run repeats calls, two seconds apart, up to 600
-  or 22 minutes. A source that changes again after one restart is refused with
-  `source_changed`.
+  pool's history session, so the run repeats calls, up to 600 or 22 minutes. A
+  source that changes again after one restart is refused with `source_changed`.
+  The optional input `pace_seconds` sets the pause between those calls, in whole
+  seconds from 2 to 60, with 6 as the default; any other value is refused before
+  any call, and the run prints the pace it runs at once. One call reads one range,
+  fetching about 1/256 of every history row from storage; on a fast database that
+  read takes well under a second, so the pause, not the read, sets how hard the
+  dry run presses the database. A longer pause spreads the same reads over more
+  time; it changes when ranges are read, never what is read or stored. Dispatch
+  it with `-f pace_seconds=<seconds>` beside the dry run's other inputs; verify
+  and apply ignore it.
   Progress is kept between runs; dispatching the same dry run again continues it.
   The run succeeds only with a plan an apply can record. Otherwise it fails and
   names each value that differs, with the expected and observed counts or digests.
