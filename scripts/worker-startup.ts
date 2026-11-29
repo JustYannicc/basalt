@@ -146,43 +146,50 @@ export const readBundle = (name: string, from: string): WorkerBundle => {
 
 /** A deploy library module in a source map's `sources`, by its name inside the package. */
 const deployLibrarySource = /(?:^|\/)node_modules\/alchemy\/(?:lib|src)\/(.+?)\.(?:[cm]?[jt]sx?)$/;
+/** Rolldown writes its own runtime helpers as a chunk without a map; it holds no package code. */
+const bundlerRuntime = /(?:^|\/)[^/]*rolldown-runtime[^/]*\.js$/;
 
 /**
  * The deploy library's modules among a Worker's uploaded modules, read from each module's source
- * map. A carry that patches the library changes the bytes of every Worker listed here, so its plan
- * rows can be predicted from this list; a module without a map leaves the list incomplete.
+ * map. A carry that patches the library can change the bytes of every Worker listed here, so its
+ * plan rows can be predicted from this list. A module whose map is missing or unreadable is named
+ * apart: the list says nothing about what it holds. Never throws, so the line cannot fail the check.
  */
 export const deployLibraryModules = (
   bundle: WorkerBundle,
   readMap: (map: string) => string | undefined,
 ) => {
   const names = new Set<string>();
-  let unmapped = 0;
+  const unmapped: string[] = [];
   for (const module of bundle.modules) {
-    if (!module.endsWith(".js")) continue;
-    const map = readMap(`${module}.map`);
-    if (map === undefined) {
-      unmapped += 1;
+    if (!module.endsWith(".js") || bundlerRuntime.test(module)) continue;
+    let sources: unknown;
+    try {
+      const map = readMap(`${module}.map`);
+      if (map === undefined) {
+        unmapped.push(module);
+        continue;
+      }
+      sources = (JSON.parse(map) as { sources?: unknown }).sources;
+    } catch {
+      unmapped.push(module);
       continue;
     }
-    const { sources } = JSON.parse(map) as { sources?: unknown };
     for (const source of Array.isArray(sources) ? sources : []) {
       const name = deployLibrarySource.exec(String(source))?.[1];
       if (name) names.add(name);
     }
   }
-  return { names: [...names].toSorted(), unmapped };
+  return { names: [...names].toSorted(), unmapped: unmapped.toSorted() };
 };
 
-/** One line per Worker: module names only, never the store path a source map records. */
+/** One line per Worker: module names and bundle file names only, never a store path. */
 export const deployLibraryLine = (
   name: string,
   { names, unmapped }: ReturnType<typeof deployLibraryModules>,
 ) =>
   `${name}: deploy library modules: ${names.length ? names.join(", ") : "none"}` +
-  (unmapped
-    ? `; incomplete, ${unmapped} uploaded ${unmapped === 1 ? "module has" : "modules have"} no source map`
-    : "");
+  (unmapped.length ? `; no readable source map for ${unmapped.join(", ")}` : "");
 
 /** Every Worker bundle the build wrote, keyed by its Alchemy resource ID. */
 export const findBundles = (roots: ReadonlyArray<string>) => {
