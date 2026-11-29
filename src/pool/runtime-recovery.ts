@@ -195,13 +195,11 @@ export class RuntimeRecovery {
         await this.storage.put(key, started);
         consumed = true;
       };
-      if (approval.action === "restart") await begin();
       let receipt: RecoveryReceipt;
       try {
-        // The lifecycle runs this guard after any pending warm, directly before its stop.
-        const status = await this.runtime.restart(
-          approval.action !== "restart" ? begin : undefined,
-        );
+        // Every route's guard runs inside the lifecycle, after any warm in flight and directly
+        // before its stop, so no stop runs on an approval that expired while it waited.
+        const status = await this.runtime.restart(begin);
         if (!consumed) throw new RecoveryRefused(503);
         const unchanged = approval.action !== "restart" && status.boot_id === approval.bootId;
         receipt = {
