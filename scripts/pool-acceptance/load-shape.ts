@@ -35,6 +35,11 @@ export interface LoadShape {
   readonly maxAttempts: number;
   readonly attemptTimeoutMs: number;
   readonly mix: readonly LoadKind[];
+  /**
+   * What a call that does not pass does to the run: `stop`, the default, stops it; `count` lets it
+   * run its whole length and counts every call, and such a run never passes.
+   */
+  readonly onNonPass: "stop" | "count";
 }
 
 /** A call is delayed when its first byte comes this much later than its profile's. Not an input. */
@@ -78,6 +83,7 @@ export const defaultShape: LoadShape = {
   maxAttempts: 4,
   attemptTimeoutMs: 5 * 60_000,
   mix: defaultMix,
+  onNonPass: "stop",
 };
 
 const refuse = (field: string, rule: string): never => {
@@ -101,6 +107,7 @@ const fields = {
     "ramp",
     "maxAttempts",
     "attemptTimeoutSeconds",
+    "onNonPass",
     "mix",
   ],
   ramp: ["from", "step", "intervalSeconds"],
@@ -159,6 +166,13 @@ function parseKind(input: unknown, index: number): LoadKind {
   };
 }
 
+/** Only the exact words: anything else is refused, so a misspelt count never runs as a stop. */
+function onNonPass(input: JsonObject): LoadShape["onNonPass"] {
+  const value = given(input, "onNonPass", "stop");
+  if (value !== "stop" && value !== "count") return refuse("onNonPass", "stop or count");
+  return value;
+}
+
 /** The shape a dispatch asks for, as JSON; empty is the default warm baseline. */
 export function parseLoadShape(text: string | undefined): LoadShape {
   if (!text?.trim()) return defaultShape;
@@ -199,6 +213,7 @@ export function parseLoadShape(text: string | undefined): LoadShape {
       integer(input, "attemptTimeoutSeconds", 10, 600, defaultShape.attemptTimeoutMs / 1_000) *
       1_000,
     mix: kinds,
+    onNonPass: onNonPass(input),
   };
 }
 

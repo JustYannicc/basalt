@@ -23,6 +23,8 @@ export async function readStream(
   streamed: boolean,
   since: () => number,
   timeoutMs: number,
+  /** Observing a restart: a break also counts the wait since the last content as a stall. */
+  timeBreak = false,
 ): Promise<StreamRead> {
   const reader = response.body?.getReader();
   const decoder = new TextDecoder();
@@ -52,6 +54,7 @@ export async function readStream(
       if (streamed) timer.observe(chunk, atMs);
     }
   } catch {
+    if (timeBreak && streamed) timer.end(since());
     return { end: since() >= timeoutMs ? "timeout" : "cut", ...timings() };
   }
   const endedMs = since();

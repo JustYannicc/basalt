@@ -22,7 +22,15 @@ export interface CallContext {
   readonly attemptTimeoutMs: number;
   /** The run's id in every send's marker, which the mock records each answer under. */
   readonly run: string;
+  /** Observing a restart: an answer the pool ended with its restart terminal is marked as such. */
+  readonly observe?: boolean;
 }
+
+/**
+ * The message the pool ends a stream with when its runtime went mid-answer, for Messages and
+ * Responses alike (src/pool/runtime-unavailable.ts; load-observe.test.ts holds the two equal).
+ */
+export const poolRestartMessage = "The model runtime restarted. Please retry this request.";
 
 /**
  * complete: a 200 read to its end. cut: a 200 whose body broke off. status: any other status, a
@@ -51,6 +59,8 @@ export interface Attempt {
   readonly verdict?: Verdict;
   /** The answer says a send again may work: a transport failure, a retryable status or Retry-After. */
   readonly retryable: boolean;
+  /** Observe mode only: the pool ended this answer with its own restart terminal. */
+  readonly poolRestart?: boolean;
 }
 
 export interface CallRecord {
@@ -146,7 +156,14 @@ export async function sendAttempt(
       !capped && (retryStatus(response.status) || answer.retryAfterMs !== undefined);
     return ended({ ...answer, refusal, end: "status", retryable });
   }
-  const read = await readStream(response, kind.shape, kind.stream, since, attemptTimeoutMs);
+  const read = await readStream(
+    response,
+    kind.shape,
+    kind.stream,
+    since,
+    attemptTimeoutMs,
+    context.observe === true,
+  );
   const { text, ...timings } = read;
   if (text === undefined) return ended({ ...answer, ...timings, retryable: false });
   let verdict: Verdict;
@@ -156,7 +173,19 @@ export async function sendAttempt(
     // An answer the pass rule cannot even read (a `data: null` frame, say) is no pass.
     verdict = { pass: false, reason: "verdict threw" };
   }
-  return ended({ ...answer, ...timings, verdict, retryable: false });
+  const poolRestart =
+    // Only the two protocols the pool closes with that message (chat streams are cut instead).
+    context.observe === true &&
+    kind.shape !== "chat" &&
+    !verdict.pass &&
+    text.includes(poolRestartMessage);
+  return ended({
+    ...answer,
+    ...timings,
+    verdict,
+    retryable: false,
+    ...(poolRestart ? { poolRestart } : {}),
+  });
 }
 
 export const servedClean = (attempt: Attempt) =>
