@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-host-read-audience",
+  "file": "0838-host-read-audience.patch",
+  "content_sha256": "4596f9fabdd87f1280dee43d5c73843a49e6439f44a9ea2ccd29108ac5ea5a50",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}
