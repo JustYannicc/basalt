@@ -6,6 +6,8 @@ import {
   chaosFrom,
   forward,
   gate,
+  leased,
+  leaseOpen,
   mockCalls,
   profileControlPath,
   profileRoute,
@@ -538,4 +540,30 @@ test("every page of the record names its recorder", async () => {
     await import("./sends.ts")
   ).sendsControl(new Request(`https://x${sendsPath}?run=${"a".repeat(16)}`), store);
   assert.equal((await answer.json()).recorder, "terminal-v1");
+});
+
+test("after its lease the stage refuses every call before the key gate, and the mock is never reached", async () => {
+  const deleteBy = String(Date.UTC(2026, 10, 28, 23, 50, 47));
+  let reached = 0;
+  const next = async () => {
+    reached++;
+    return new Response("mock");
+  };
+  const at = (ms) => leased(deleteBy, ms, next);
+  // Before the lease: the call goes on to the key gate and the mock.
+  assert.equal((await at(Number(deleteBy) - 1)).status, 200);
+  assert.equal(reached, 1);
+  // At and after it: refused, keyed or not, and nothing behind it runs.
+  for (const ms of [Number(deleteBy), Number(deleteBy) + 3_600_000]) {
+    const refused = await at(ms);
+    assert.equal(refused.status, 410);
+    assert.deepEqual(await refused.json(), { error: { type: "lease_ended" } });
+  }
+  assert.equal(reached, 1, "no call after the lease reached the gate or the mock");
+  // A missing or malformed lease is no lease: refused, never open-ended.
+  for (const value of [undefined, "", "soon", "1.5", "-1"])
+    assert.equal((await leased(value, 0, next)).status, 410, String(value));
+  assert.equal(reached, 1);
+  assert.equal(leaseOpen(deleteBy, Number(deleteBy) - 1), true);
+  assert.equal(leaseOpen(deleteBy, Number(deleteBy)), false);
 });

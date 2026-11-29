@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
-import { calm, chaosFrom, gate, mockCalls, type Chaos } from "./gateway.ts";
+import { calm, chaosFrom, gate, leased, mockCalls, type Chaos } from "./gateway.ts";
 import { mockStarter, port } from "./mock-start.ts";
 import { durableSends } from "./sends.ts";
 
 interface Environment {
   Mock: DurableObjectNamespace<Mock>;
   MOCK_KEY: string;
+  /** The deploy's lease, epoch milliseconds; past it the stage answers nothing. */
+  DELETE_BY: string;
 }
 
 const profileKey = "profile-b";
@@ -52,5 +54,7 @@ const mock = (env: Environment) => env.Mock.getByName("mock");
 
 export default {
   fetch: (request: Request, env: Environment) =>
-    gate(request, env.MOCK_KEY, (keyed) => mock(env).fetch(keyed)),
+    leased(env.DELETE_BY, Date.now(), () =>
+      gate(request, env.MOCK_KEY, (keyed) => mock(env).fetch(keyed)),
+    ),
 } satisfies ExportedHandler<Environment>;
