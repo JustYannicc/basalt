@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { productionOperation } from "../production-ops/client.ts";
+import { failureReceipt, OperationFailure } from "../production-ops/failure.ts";
+import { handleImportCompletionOps } from "../../src/pool/model-history/import-completion-ops.ts";
+import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
+import { importCompletionScope } from "../../src/pool/model-history/import-completion-contract.ts";
+import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
+import { pool, seriesFixture } from "./series-fixture.ts";
+
+const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+const key = "a".repeat(64);
+const target = "https://lane.test";
+const source = "11111111-2222-4333-8444-555555555555";
+const at = "2026-01-01T00:45:00.000000000Z";
+function idsDigest(ids: string[]) {
+  const prefixes = [...new Set(ids.map((id) => id.slice(0, 2)))].sort();
+  return sha(
+    prefixes
+      .map(
+        (prefix) =>
+          `${prefix}:${sha(
+            ids
+              .filter((id) => id.startsWith(prefix))
+              .sort()
+              .join("\n"),
+          )}`,
+      )
+      .join("\n"),
+  );
+}
+function connection(schema: string) {
+  const url = new URL(process.env.POOL_TEST_ADMIN_URL!);
+  assert.ok(["localhost", "127.0.0.1"].includes(url.hostname));
+  url.searchParams.set("options", `-c search_path=${schema}`);
+  return url.toString();
+}
+async function requestFor(ids: string[]) {
+  const scope = await importCompletionScope({ pool, source });
+  return {
+    poolScope: scope.pool,
+    sourceScope: scope.source,
+    frozenFrom: at,
+    frozenTo: at,
+    afterSourceId: "0",
+    upperSourceId: String(ids.length),
+    verifiedRows: String(ids.length),
+    manifestDigest: sha("manifest"),
+    accountMappingDigest: sha("map"),
+    idsDigest: idsDigest(ids),
+  };
+}
+
+/** The lane's own client, against the pool's real handler and route over the fixture database. */
+function lane(schema: string, options: { budgetMs?: number; signingKey?: string } = {}) {
+  let calls = 0;
+  const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    return handleImportCompletionOps(new Request(url, init), connection(schema), key, target, {
+      budgetMs: options.budgetMs ?? Number.POSITIVE_INFINITY,
+    });
+  }) as typeof fetch;
+  const run = (
+    action: "inventory" | "migrate",
+    mode: "dry-run" | "apply",
+    request: unknown,
+    apply: { previous?: unknown; planSha256?: string; go?: string } = {},
+  ) =>
+    productionOperation(
+      {
+        target,
+        signingKey: options.signingKey ?? key,
+        action,
+        mode,
+        selection: importCompletionOpsName,
+        request: JSON.stringify(request),
+        recipient: "",
+        planSha256: apply.planSha256 ?? "",
+        go: apply.go ?? "",
+        ...(apply.previous === undefined ? {} : { previous: apply.previous }),
+      },
+      fetcher,
+    );
+  return { run, calls: () => calls };
+}
+const goFor = (plan: Record<string, unknown>) => ({
+  previous: plan,
+  planSha256: String(plan.planSha256),
+  go: `GO ${String(plan.planSha256)}`,
+});
+async function refusal(work: Promise<unknown>) {
+  let caught: unknown;
+  await work.catch((error: unknown) => (caught = error));
+  assert.ok(caught instanceof OperationFailure, String(caught));
+  // As run.ts keeps it, after the closed-vocabulary copy.
+  return failureReceipt(caught.receipt)!;
+}
+
+test("the lane reconciles across calls, writes one certificate, reads it back, and a repeat writes nothing", async () => {
+  await seriesFixture(async ({ db, schema, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert(...Array.from({ length: 40 }, () => ({ source: scope.source })))).map(
+      (row) => row.id,
+    );
+    const request = await requestFor(ids);
+    // A zero budget stores one range per call, standing in for a source too large for one session.
+    const ops = lane(schema, { budgetMs: 0 });
+    const before = await ops.run("inventory", "dry-run", request);
+    assert.deepEqual(
+      { certificate: before.certificate, matches: before.matches },
+      { certificate: null, matches: false },
+    );
+
+    const plan = await ops.run("migrate", "dry-run", request);
+    assert.equal(plan.reconciled, true);
+    assert.equal(plan.contiguous, true);
+    assert.equal(plan.progressWrites, true);
+    assert.ok(Number(plan.calls) > reconcileRanges, `calls ${String(plan.calls)}`);
+    assert.match(String(plan.planSha256), /^[a-f0-9]{64}$/);
+    assert.deepEqual(plan.actual, {
+      rows: "40",
+      frozenFrom: at,
+      frozenTo: at,
+      idsDigest: request.idsDigest,
+    });
+    const progress = await db.query("SELECT count(*)::int AS n FROM basalt_model_import_reconcile");
+    assert.equal(progress.rows[0]!.n, reconcileRanges);
+    assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
+
+    const applied = await ops.run("migrate", "apply", request, goFor(plan));
+    const { poolScope: _pool, sourceScope: _source, afterSourceId: _after, ...terms } = request;
+    assert.deepEqual(
+      {
+        writes: applied.writes,
+        repeated: applied.repeated,
+        matches: applied.matches,
+        certificate: applied.certificate,
+      },
+      { writes: 1, repeated: false, matches: true, certificate: terms },
+    );
+    const stored = await db.query(
+      "SELECT pool,source,completed_at::text AS at FROM basalt_model_import_completion",
+    );
+    assert.deepEqual(
+      stored.rows.map(({ pool, source }) => ({ pool, source })),
+      [{ pool: scope.pool, source: scope.source }],
+    );
+
+    const again = await ops.run("migrate", "apply", request, goFor(plan));
+    assert.deepEqual(
+      { writes: again.writes, repeated: again.repeated, matches: again.matches },
+      { writes: 0, repeated: true, matches: true },
+    );
+    const after = await db.query(
+      "SELECT completed_at::text AS at FROM basalt_model_import_completion",
+    );
+    assert.deepEqual(after.rows, [{ at: stored.rows[0]!.at }]);
+
+    const verified = await ops.run("inventory", "dry-run", request);
+    assert.deepEqual(
+      { certificate: verified.certificate, matches: verified.matches },
+      { certificate: terms, matches: true },
+    );
+  });
+});
+
+test("a source missing one row is refused at the dry run, naming the values that differ", async () => {
+  await seriesFixture(async ({ db, schema, insert, row }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const stored = await insert({ source: scope.source }, { source: scope.source });
+    const missing = await row({ source: scope.source });
+    const request = await requestFor([...stored, missing].map((entry) => entry.id));
+    const receipt = await refusal(lane(schema).run("migrate", "dry-run", request));
+    assert.equal(receipt.completion?.reason, "differences");
+    assert.deepEqual(
+      receipt.completion?.differences?.find((item) => item.field === "verifiedRows"),
+      { field: "verifiedRows", comparison: "equal", expected: "3", observed: "2" },
+    );
+    assert.ok(receipt.completion?.differences?.some((item) => item.field === "idsDigest"));
+    assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
+  });
+});
+
+test("an apply whose plan went stale is refused and writes nothing; a mismatched checksum or GO never calls", async () => {
+  await seriesFixture(async ({ db, schema, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source }, { source: scope.source })).map(
+      (entry) => entry.id,
+    );
+    const request = await requestFor(ids);
+    const ops = lane(schema);
+    const plan = await ops.run("migrate", "dry-run", request);
+
+    const calls = ops.calls();
+    const other = "b".repeat(64);
+    for (const apply of [
+      { previous: plan, planSha256: other, go: `GO ${other}` },
+      { previous: plan, planSha256: String(plan.planSha256), go: "GO" },
+      { ...goFor(plan), previous: { ...plan, requestSha256: other } },
+    ]) {
+      const receipt = await refusal(ops.run("migrate", "apply", request, apply));
+      assert.equal(receipt.completion?.reason, "previous_mismatch");
+    }
+    assert.equal(ops.calls(), calls);
+
+    // A row added after the dry run: the stored progress no longer holds, so the plan is stale.
+    await insert({ source: scope.source });
+    const receipt = await refusal(ops.run("migrate", "apply", request, goFor(plan)));
+    assert.equal(receipt.completion?.reason, "differences");
+    assert.deepEqual(receipt.completion?.differences, [
+      {
+        field: "reconciledRanges",
+        comparison: "equal",
+        expected: String(reconcileRanges),
+        observed: "0",
+      },
+    ]);
+    assert.equal((await db.query("SELECT 1 FROM basalt_model_import_completion")).rows.length, 0);
+  });
+});
+
+test("a request with any other key, or naming the pool itself, is refused before any call", async () => {
+  await seriesFixture(async ({ schema, insert }) => {
+    const scope = await importCompletionScope({ pool, source });
+    const ids = (await insert({ source: scope.source })).map((entry) => entry.id);
+    const request = await requestFor(ids);
+    const { poolScope: _scope, ...unscoped } = request;
+    const ops = lane(schema);
+    for (const wrong of [
+      { ...request, note: "x" },
+      { ...unscoped, pool },
+      { ...request, verifiedRows: 1 },
+      [request],
+    ])
+      for (const [action, mode] of [
+        ["inventory", "dry-run"],
+        ["migrate", "dry-run"],
+      ] as const) {
+        const receipt = await refusal(ops.run(action, mode, wrong));
+        assert.equal(receipt.completion?.reason, "request_invalid");
+      }
+    assert.equal(ops.calls(), 0);
+
+    // Only the release signer's envelope has authority.
+    const forged = lane(schema, { signingKey: "c".repeat(64) });
+    const receipt = await refusal(forged.run("migrate", "dry-run", request));
+    assert.equal(receipt.completion?.reason, "unauthenticated");
+  });
+});

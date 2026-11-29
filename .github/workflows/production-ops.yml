@@ -52,7 +52,8 @@ jobs:
   operate:
     if: github.ref == 'refs/heads/main'
     runs-on: ${{ vars.BASALT_RELEASE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 5
+    # Import completion's dry run reconciles a large source across many bounded calls.
+    timeout-minutes: ${{ inputs.selection == 'model-history-import-completion-v1' && 30 || 5 }}
     environment:
       name: production-release
       deployment: false

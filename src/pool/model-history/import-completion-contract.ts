@@ -14,18 +14,19 @@ export interface ImportCompletionSelection {
   idsDigest: string;
   verifiedRows: string;
 }
+export type CompletionTerms = Omit<ImportCompletionSelection, "pool" | "source">;
+/** Where the certificate, its progress and the rows are stored: digests of the pool and source. */
+export interface CompletionScope {
+  pool: string;
+  source: string;
+}
 export const completionHash = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-export function importCompletionSelection(raw: unknown): ImportCompletionSelection {
-  const value = historyObject(raw);
+function completionTerms(value: Record<string, unknown>): CompletionTerms {
   const after = counter(value.afterSourceId),
     upper = counter(value.upperSourceId),
     rows = counter(value.verifiedRows);
   if (
-    typeof value.pool !== "string" ||
-    !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,511}$/.test(value.pool) ||
-    typeof value.source !== "string" ||
-    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.source) ||
     after === null ||
     upper === null ||
     rows === null ||
@@ -40,8 +41,6 @@ export function importCompletionSelection(raw: unknown): ImportCompletionSelecti
     frozenTo = timestamp(value.frozenTo);
   if (frozenFrom > frozenTo) return invalidHistory();
   return {
-    pool: value.pool,
-    source: value.source,
     frozenFrom,
     frozenTo,
     afterSourceId: after,
@@ -51,6 +50,56 @@ export function importCompletionSelection(raw: unknown): ImportCompletionSelecti
     accountMappingDigest: value.accountMappingDigest,
     idsDigest: value.idsDigest,
   };
+}
+export function importCompletionSelection(raw: unknown): ImportCompletionSelection {
+  const value = historyObject(raw);
+  if (
+    typeof value.pool !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,511}$/.test(value.pool) ||
+    typeof value.source !== "string" ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.source)
+  )
+    return invalidHistory();
+  return { pool: value.pool, source: value.source, ...completionTerms(value) };
+}
+
+/**
+ * The production-ops lane's request: the saved selection with the pool and source replaced by
+ * their stored scope. A workflow input is printed in its run's public log, so the pool's id never
+ * is one. Only these keys, each a count, digest or timestamp: no row content, no account.
+ */
+export interface ImportCompletionRequest extends CompletionTerms {
+  poolScope: string;
+  sourceScope: string;
+}
+export const importCompletionRequestKeys = [
+  "poolScope",
+  "sourceScope",
+  "frozenFrom",
+  "frozenTo",
+  "afterSourceId",
+  "upperSourceId",
+  "verifiedRows",
+  "manifestDigest",
+  "accountMappingDigest",
+  "idsDigest",
+] as const;
+export function importCompletionRequest(raw: unknown): ImportCompletionRequest {
+  const value = historyObject(raw);
+  const keys = Object.keys(value);
+  if (
+    keys.length !== importCompletionRequestKeys.length ||
+    !keys.every((key) => (importCompletionRequestKeys as readonly string[]).includes(key)) ||
+    typeof value.poolScope !== "string" ||
+    !/^[a-f0-9]{16}$/.test(value.poolScope) ||
+    !completionHash(value.sourceScope) ||
+    // Counts arrive as text, exactly as the saved selection holds them.
+    ![value.afterSourceId, value.upperSourceId, value.verifiedRows].every(
+      (count) => typeof count === "string",
+    )
+  )
+    return invalidHistory();
+  return { poolScope: value.poolScope, sourceScope: value.sourceScope, ...completionTerms(value) };
 }
 export async function importCompletionScope(
   selection: Pick<ImportCompletionSelection, "pool" | "source">,
@@ -77,30 +126,35 @@ export interface CompletionDifference {
   expected: string | null;
   observed: string | null;
 }
-/** A closed diagnostic vocabulary keeps backend text and connection details out of operator errors. */
-export function completionRefusal(raw: unknown): string {
-  const value = historyObject(raw);
-  if (
-    value.error !== "import_completion_refused" ||
-    !Array.isArray(value.differences) ||
-    !value.differences.length ||
-    value.differences.length > 16
-  )
-    return invalidHistory();
-  const scalar = (v: unknown) =>
+/**
+ * A closed diagnostic vocabulary keeps backend text and connection details out of operator errors:
+ * a field name, a comparison, and counts, digests or timestamps.
+ */
+export function completionDifferences(raw: unknown): CompletionDifference[] {
+  if (!Array.isArray(raw) || !raw.length || raw.length > 16) return invalidHistory();
+  const scalar = (v: unknown): v is string | null =>
     v === null ||
     (typeof v === "string" && /^(?:[a-f0-9]{64}|[0-9]{1,20}|[0-9TZ:.+-]{20,30})$/.test(v));
-  return value.differences
-    .map((raw) => {
-      const item = historyObject(raw);
-      if (
-        !differenceFields.includes(item.field as CompletionDifference["field"]) ||
-        !["equal", "greater-than", "at-most", "at-least"].includes(String(item.comparison)) ||
-        !scalar(item.expected) ||
-        !scalar(item.observed)
-      )
-        return invalidHistory();
-      return `${item.field} must be ${item.comparison} ${item.expected}; observed ${item.observed}`;
-    })
+  return raw.map((entry) => {
+    const item = historyObject(entry);
+    const field = differenceFields.find((name) => name === item.field);
+    const comparison = (["equal", "greater-than", "at-most", "at-least"] as const).find(
+      (name) => name === item.comparison,
+    );
+    if (!field || !comparison || !scalar(item.expected) || !scalar(item.observed))
+      return invalidHistory();
+    return { field, comparison, expected: item.expected, observed: item.observed };
+  });
+}
+export const completionDifferenceText = (differences: readonly CompletionDifference[]) =>
+  differences
+    .map(
+      (item) =>
+        `${item.field} must be ${item.comparison} ${item.expected}; observed ${item.observed}`,
+    )
     .join("; ");
+export function completionRefusal(raw: unknown): string {
+  const value = historyObject(raw);
+  if (value.error !== "import_completion_refused") return invalidHistory();
+  return completionDifferenceText(completionDifferences(value.differences));
 }
