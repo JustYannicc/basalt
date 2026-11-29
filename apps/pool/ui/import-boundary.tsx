@@ -1,9 +1,10 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChangeReadRetry, type ChangeWatch } from "apps/client";
+import { ChangeReadRetry } from "apps/client";
 import type { PoolApi } from "./api.ts";
 import { Button, Problem } from "./controls.tsx";
 import { ImportSession, importLine, type ImportProgress } from "./import-session.ts";
 import { ImportView } from "./import-view.tsx";
+import { observedWatch } from "./observed-watch.ts";
 import { pageWidth } from "./app.tsx";
 
 function checkpointKey() {
@@ -54,23 +55,13 @@ export function ImportBoundary({
       watch(options) {
         const current = feed.watch(options);
         accessReaders.current.add(current.request);
-        const observed: ChangeWatch = {
-          ...current,
-          async read(work, publish) {
-            try {
-              return await current.read(work, publish);
-            } catch (error) {
-              if (error instanceof ChangeReadRetry && error.reason !== "hidden")
-                setAccessError("Pool access could not be checked. Try again.");
-              throw error;
-            }
+        return observedWatch(current, {
+          failed: (error) => {
+            if (error instanceof ChangeReadRetry && error.reason !== "hidden")
+              setAccessError("Pool access could not be checked. Try again.");
           },
-          stop() {
-            accessReaders.current.delete(current.request);
-            current.stop();
-          },
-        };
-        return observed;
+          stopped: () => accessReaders.current.delete(current.request),
+        });
       },
     });
     const summary: PoolApi["summary"] = async (input) => {

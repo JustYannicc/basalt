@@ -1,7 +1,7 @@
 {
   "identity": "basalt-pool-view-cache-head-fallback",
   "file": "0640-pool-view-cache-head-fallback.patch",
-  "content_sha256": "388f9194e398c8b16d3f546154c0ac746588e9ae4710bb29737c16c02be7f435",
+  "content_sha256": "2324cc8fadc28f85af6ef8d694248fe3ec9e8233c0cc17d4fccc4079a587ec31",
   "kind": "overlay",
   "upstream_pull_request": null,
   "database_sensitive": true,
