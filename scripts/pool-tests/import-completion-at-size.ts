@@ -19,6 +19,7 @@ import { importCompletionOpsName } from "../../src/pool/model-history/import-com
 import { importCompletionScope } from "../../src/pool/model-history/import-completion-contract.ts";
 import { migrateModelHistory } from "../../src/pool/model-history/schema.ts";
 import { digest } from "../../src/pool/backend-users.ts";
+import { historySchemaFixture } from "./history-fixture.ts";
 
 const url = new URL(process.env.POOL_TEST_ADMIN_URL ?? "");
 assert.ok(["127.0.0.1", "localhost"].includes(url.hostname), "a loopback database only");
@@ -56,7 +57,7 @@ async function load() {
   await client.connect();
   try {
     await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await client.query(`CREATE SCHEMA ${schema}`);
+    await historySchemaFixture(client, schema);
     await client.query(`SET search_path TO ${schema}`);
     await migrateModelHistory(client);
     const scope = await importCompletionScope({ pool, source });
