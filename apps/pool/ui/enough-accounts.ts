@@ -155,6 +155,7 @@ export function enoughRows(
           capacity,
           summary,
           failed,
+          now,
         }),
       };
     })

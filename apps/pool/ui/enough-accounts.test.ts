@@ -163,6 +163,7 @@ const verdict = (
     weekly: null,
     summary: summary([]),
     failed: false,
+    now,
     ...input,
   });
 
@@ -309,11 +310,11 @@ test("Learning says what it waits for, in the pool's own sentences as they arriv
     waitingFor([
       forecast({
         status: "unavailable",
-        reasons: ["A current account balance is missing or older than 15 minutes."],
+        reasons: ["An account balance is missing, or its limit reset since it was read."],
         history: weeks(3),
       }),
     ]),
-    "Waiting for a current reading from every account; 3 full weeks of readings so far.",
+    "Waiting for a reading from every account; 3 full weeks of readings so far.",
   );
   // A sentence this page has no wording for is shown as the pool wrote it.
   assert.equal(
@@ -377,16 +378,13 @@ test("the verdict follows the capacity forecast and never invents a threshold", 
       forecast({
         status: "unavailable",
         history: weeks(3),
-        reasons: ["A current account balance is missing or older than 15 minutes."],
+        reasons: ["An account balance is missing, or its limit reset since it was read."],
       }),
     ]),
   });
   assert.deepEqual(
     [missing?.chip, missing?.text],
-    [
-      "Unavailable",
-      "Waiting for a current reading from every account; 3 full weeks of readings so far.",
-    ],
+    ["Unavailable", "Waiting for a reading from every account; 3 full weeks of readings so far."],
   );
   const out = verdict({
     weekly: { ...weekly, left: 0, share: 0, resetAt: "2026-11-30T08:00:00Z" },
@@ -412,6 +410,30 @@ test("the verdict follows the capacity forecast and never invents a threshold", 
   );
   // A failed usage read gets no capacity answer, so the verdict stops waiting for one.
   assert.equal(verdict({ capacity: undefined, failed: true })?.chip, "Unavailable");
+});
+
+// A run-out is the last reading's own instant. Once it has passed with nothing new read, the row
+// says that reading expected it, not that it happened: a number crossing a line, not an age rule.
+test("a run-out that has already passed is the last reading's expectation, not a confirmed one", () => {
+  const runsOutAt = Date.parse("2026-11-26T08:00:00Z");
+  const of = (windowSeconds: number, at: number) =>
+    verdict({
+      weekly,
+      now: at,
+      capacity: capacity([forecast({ status: "estimated", windowSeconds, runsOutAt })]),
+    });
+  assert.deepEqual(
+    [of(604_800, runsOutAt - hour)?.chip, of(604_800, runsOutAt - hour)?.text],
+    ["Tight", "Projected to run out ~Thu 09:00."],
+  );
+  assert.deepEqual(
+    [of(604_800, runsOutAt + hour)?.chip, of(604_800, runsOutAt + hour)?.text],
+    ["Tight", "Expected to run out ~Thu 09:00 by the last reading; not confirmed."],
+  );
+  assert.equal(
+    of(18_000, runsOutAt + hour)?.text,
+    "The 5-hour limit was expected to run out ~Thu 09:00 by the last reading; not confirmed.",
+  );
 });
 
 test("too little use states the forecast's own 30-day rule, and refusals come from history", () => {

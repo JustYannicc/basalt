@@ -579,7 +579,8 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
   const { CapacityHistory } = await import("./capacity/history.ts");
   const storage = new Memory();
   let clock = new Date("2026-11-13T12:00:00Z"),
-    stale = false;
+    stale = false,
+    rejected = false;
   const calls: string[] = [];
   const client = new HomeClient(
     async (path) => {
@@ -621,6 +622,7 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
           plan: { name: "Max 5x" },
           freshness: stale && id === "b" ? "stale" : "fresh",
           collection_status: "success",
+          ...(rejected && id === "b" ? { error: { code: "UPSTREAM_AUTH_REJECTED" } } : {}),
           observed_at: clock.toISOString(),
           primary_windows: [
             {
@@ -669,6 +671,15 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
   stale = true;
   await usage.observe();
   assert.equal((await new CapacityHistory(storage).read("pool-a")).length, 1);
+  // A reading Home calls stale says nothing about whether the account can serve.
+  const states = (await new CapacityHistory(storage).demandData("pool-a")).accountStates;
+  assert.ok(states.length === 2 && states.every((state) => state.usable));
+  // A read the provider refused for its credentials does: that account isn't serving.
+  clock = new Date(clock.getTime() + 300_000);
+  rejected = true;
+  await usage.observe();
+  const refused = (await new CapacityHistory(storage).demandData("pool-a")).accountStates;
+  assert.deepEqual(refused.map((state) => state.usable).sort(), [false, true]);
 });
 
 test("capacity history requires management rather than model-use authority and leaves absent readings empty", async () => {

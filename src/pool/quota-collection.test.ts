@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HomeClient } from "./control.ts";
-import { hasUsageLimits, QuotaCollection, quotaCollectInterval } from "./quota-collection.ts";
+import {
+  hasUsageLimits,
+  needsQuotaCollection,
+  QuotaCollection,
+  quotaCollectInterval,
+} from "./quota-collection.ts";
 import type { Json } from "./json.ts";
 
 class Storage {
@@ -487,4 +492,73 @@ test("field diagnostics live in pool storage and survive loss of Home's handoff"
   const restarted = await new QuotaCollection(f.storage, client, f.options).read("a");
   assert.deepEqual(restarted, first);
   assert.equal(reads, 2);
+});
+
+test("a window whose reset passed since it was read is read again once, never in a loop", () => {
+  const now = Date.parse("2026-11-29T10:00:00Z");
+  const iso = (at: number) => new Date(at).toISOString();
+  const detail = (read: number, resetAt: number) => ({
+    collection: { status: "success", freshness: "fresh", observed_at: iso(read) },
+    windows: [
+      { id: "weekly", window_seconds: 604_800, observed_at: iso(read), reset_at: iso(resetAt) },
+    ],
+  });
+  // Read 10 minutes ago, before a reset 5 minutes ago: the reading shows the old window.
+  assert.equal(needsQuotaCollection(detail(now - 10 * 60_000, now - 5 * 60_000), now), true);
+  // Read again after it, still reporting the old reset time: no second early read.
+  assert.equal(needsQuotaCollection(detail(now - 60_000, now - 5 * 60_000), now), false);
+  assert.equal(needsQuotaCollection(detail(now - 10 * 60_000, now + 60 * 60_000), now), false);
+});
+
+test("a window that resets after its read is collected once through the cap, never in a loop", async () => {
+  const f = fixture();
+  const start = Date.parse("2030-01-01T00:00:00Z");
+  const minute = 60_000;
+  const iso = (at: number) => new Date(at).toISOString();
+  const reading = (read: number, resetAt: number) => ({
+    credential: { credential_id: "a" },
+    collection: {
+      status: "success",
+      freshness: "fresh",
+      observed_at: iso(read),
+      last_attempt_at: iso(read),
+    },
+    windows: [
+      { id: "five-hour", window_seconds: 18_000, observed_at: iso(read), reset_at: iso(resetAt) },
+    ],
+  });
+  f.set(reading(start, start + 5 * minute));
+  const collector = new QuotaCollection(f.storage, f.client, f.options);
+  await collector.read("a", undefined, false);
+  assert.equal(f.posts(), 0);
+  // The window reset 5 minutes ago, 20 minutes before the 30-minute cap would open.
+  f.advance(10 * minute);
+  await collector.read("a", undefined, false);
+  assert.equal(f.posts(), 1);
+  // Home hasn't finished yet, then reports the old reset time again: no second early read.
+  f.advance(5 * minute);
+  await collector.read("a", undefined, false);
+  f.set(reading(start + 16 * minute, start + 5 * minute));
+  f.advance(5 * minute);
+  await collector.read("a", undefined, false);
+  assert.equal(f.posts(), 1);
+});
+
+test("only a 5-hour or weekly window's reset opens the cap, so a short window can't read every tick", () => {
+  const now = Date.parse("2026-11-29T10:00:00Z");
+  const iso = (at: number) => new Date(at).toISOString();
+  const read = now - 6 * 60_000;
+  const detail = (seconds: number) => ({
+    collection: {
+      status: "success",
+      freshness: "fresh",
+      observed_at: iso(read),
+      last_attempt_at: iso(read),
+    },
+    windows: [{ id: "w", window_seconds: seconds, reset_at: iso(now - 60_000) }],
+  });
+  assert.equal(needsQuotaCollection(detail(18_000), now), true);
+  assert.equal(needsQuotaCollection(detail(604_800), now), true);
+  // A minute-long window resets after every read; it waits for the 30-minute age like any other.
+  assert.equal(needsQuotaCollection(detail(60), now), false);
 });
