@@ -108,6 +108,7 @@ COPY billing_policy.py billing-settings.json /opt/pool/
 COPY readiness.py service_health.py policy_diagnostic.py /opt/pool/
 COPY output.py /opt/pool/
 COPY policy_monitor.py /opt/pool/policy_monitor.py
+COPY cpu_minute.py /opt/pool/cpu_minute.py
 COPY policy_check.py /opt/pool/policy_check.py
 COPY healthcheck.py /opt/pool/healthcheck.py
 COPY resume_layer.py /opt/pool/resume_layer.py

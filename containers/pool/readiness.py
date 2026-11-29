@@ -98,6 +98,7 @@ class Readiness:
         self._policy_observations_enabled = True
         self._diagnostics: Callable[[int], dict[str, object]] | None = None
         self._refresh_in_flight: tuple[int, int] | None = None
+        self._cpu_minute: dict[str, int] | None = None
         self._policy_healthy = False
         self._policy_deadline_ns = 0
         self._policy_instance_id: str | None = None
@@ -499,6 +500,19 @@ class Readiness:
         provider = self._diagnostics
         return None if provider is None else provider(after)
 
+    def set_cpu_minute(self, record: dict[str, int]) -> None:
+        """The cell's last complete minute of CPU by part (cpu_minute.py). Flat non-negative
+        integers or nothing: the Worker drops the whole object otherwise, so a bad record is not
+        kept rather than published."""
+        valid = 0 < len(record) <= 16 and all(
+            re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) is not None
+            and type(value) is int
+            and 0 <= value <= 9_007_199_254_740_991
+            for key, value in record.items()
+        )
+        with self._lock:
+            self._cpu_minute = dict(record) if valid else None
+
     def note_refresh_in_flight(self, count: int | None) -> None:
         """Home's count of refreshes it has started and not yet written back; None is unknown."""
         with self._lock:
@@ -545,6 +559,9 @@ class Readiness:
             if self._stalls:
                 payload["stalls"] = self._stalls
                 payload["last_stall"] = dict(self._last_stall or {})
+            # Absent until the first complete minute.
+            if self._cpu_minute is not None:
+                payload["cpu_last_minute"] = dict(self._cpu_minute)
             return ready, payload, lease_ms
 
     def authorized(self, header: str) -> bool:
