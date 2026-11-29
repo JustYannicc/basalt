@@ -32,6 +32,11 @@ on:
         default: release
         type: choice
         options: [release, test]
+      model:
+        description: device test only, the one model the test device's own turns use (emulated-chat); empty takes the test pool's only model. Refused with device release, which keeps its release setting
+        required: false
+        type: string
+        default: ""
       target-active:
         description: configure-and-accept only, the growth target to configure (1 to 100000); empty keeps the configured value
         required: false
@@ -99,6 +104,7 @@ jobs:
           # environment's jobs can read it.
           POOL_ACCEPTANCE_TEST_DEVICE: ${{ inputs.device == 'test' && secrets.POOL_ACCEPTANCE_TEST_DEVICE || '' }}
           POOL_FLEET_DEVICE: ${{ inputs.device }}
+          POOL_FLEET_MODEL: ${{ inputs.model }}
           POOL_APP_SIGNING_KEY: ${{ secrets.POOL_APP_SIGNING_KEY }}
           POOL_APP_SIGNING_KEY_PREVIOUS: ${{ secrets.POOL_APP_SIGNING_KEY_PREVIOUS }}
           POOL_ACCEPTANCE_MODEL: ${{ vars.POOL_ACCEPTANCE_MODEL }}
