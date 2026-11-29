@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import {
+  DependencyKeyMismatch,
   frameworkPreparation,
   generationName,
   pinPreparation,
@@ -68,14 +69,24 @@ test("rebuild inputs preserve logged profiles and refuse partial or injectable i
   for (const fields of [
     { REBUILD_COMMIT: "main" },
     { REBUILD_COMMIT: `${commit}; echo unsafe` },
-    { REBUILD_GENERATION_UUID: "" },
     { REBUILD_DEPENDENCY_KEY: "" },
     { REBUILD_DEPENDENCY_KEY: "../cache" },
+    { REBUILD_EXPECTED_FRAMEWORK: "a".repeat(64) },
+    { REBUILD_EXPECTED_FRAMEWORK: `1.0.0 -${"a".repeat(64)}` },
     { REBUILD_GENERATION_UUID: "not-a-uuid" },
     { REBUILD_TOOLCHAIN: "ubuntu-latest" },
     { REBUILD_TOOLCHAIN: "__proto__" },
   ])
     assert.throws(() => rebuildInput({ ...environment, ...fields }));
+  // A key-named source logs its key and no UUID.
+  const keyOnly = rebuildInput({ ...environment, REBUILD_GENERATION_UUID: "" });
+  assert.equal(keyOnly.uuid, "");
+  assert.equal(keyOnly.key, key);
+  const expected = `1.2.3-${"a".repeat(64)}`;
+  assert.equal(
+    rebuildInput({ ...environment, REBUILD_EXPECTED_FRAMEWORK: expected }).expectedFramework,
+    expected,
+  );
 });
 
 test("the historical calculated key refuses before an install while the UUID is pinned", () => {
@@ -115,6 +126,8 @@ test("framework preparation executes source and dependencies without later app o
     'await installUpstreamDependencies(upstream, pin.commit, process.argv.includes("--cache-hit-only"));',
     "await installUpstreamDependencies(upstream, pin.commit);",
     'run("bun", ["install", "--frozen-lockfile"], upstream);',
+    // The formatter's wrapped form, which preparation has used since 22-11.
+    'const dependencies = await installUpstreamDependencies(\n  upstream,\n  pin.commit,\n  process.argv.includes("--cache-hit-only"),\n);',
   ]) {
     const source = `const upstream = ".upstream", pin = { commit: "pin" };
 const calls = ["source"];
@@ -130,6 +143,21 @@ ${boundary}\nthrow new Error("must not build a Worker");`;
     assert.deepEqual(JSON.parse(result.stdout), ["source", "dependencies"]);
   }
   assert.throws(() => frameworkPreparation("unknown preparation"));
+  const wrapped = "await installUpstreamDependencies(\n  upstream,\n  pin.commit,\n);";
+  assert.throws(() => frameworkPreparation(wrapped + wrapped), /unsupported/);
+  assert.throws(
+    () => frameworkPreparation("await installUpstreamDependencies(\n  upstream,\n  other,\n);"),
+    /unsupported/,
+  );
+});
+
+test("the rebuild cuts today's own preparation after its dependency install", () => {
+  // The real entry, so a reformatted call cannot pass on a stand-in.
+  const source = readFileSync(new URL("./prepare-upstream.ts", import.meta.url), "utf8");
+  const cut = frameworkPreparation(source);
+  assert.ok(source.startsWith(cut.trimEnd()));
+  assert.match(cut.trimEnd(), /await installUpstreamDependencies\([^;]*\);$/);
+  assert.ok(cut.length < source.length);
 });
 
 test("historical entry and generation helper are restored; direct installs invent no identity", () => {
@@ -160,7 +188,7 @@ test("historical entry and generation helper are restored; direct installs inven
       join(root, ".upstream/.basalt-dependencies.json"),
       JSON.stringify({ key, store }),
     );
-    verifyGeneration(root, input, root, "pin");
+    assert.deepEqual(verifyGeneration(root, input, root, "pin"), { check: "key-verified", key });
     assert.throws(() => verifyGeneration(root, { ...input, uuid: "another" }, root, "pin"));
     assert.throws(() => verifyGeneration(root, direct, root, "pin"));
   } finally {
@@ -270,26 +298,40 @@ test("the complete manifest hashes real package files and emits no bodies or abs
       cwd: join(upstream, ".local/test-runtime"),
     });
     const actualInput = { ...input, commit: git(root, ["rev-parse", "HEAD"]) };
-    const manifest = hashManifest(root, actualInput, commit);
-    assert.equal(manifest.status, "built");
+    const unlogged = { check: "key-not-logged", key } as const;
+    const manifest = hashManifest(root, actualInput, commit, unlogged);
+    // Nothing to compare against: the manifest must not read as the recorded bytes.
+    assert.equal(manifest.status, "unverified");
+    assert.deepEqual(manifest.dependencies, unlogged);
+    assert.equal(
+      manifest.identity,
+      `${manifest.framework.version}-${manifest.framework.serverModuleMapSha256}`,
+    );
+    const compared = (expectedFramework: string) =>
+      hashManifest(root, { ...actualInput, expectedFramework }, commit, unlogged).status;
+    assert.equal(compared(manifest.identity), "matched");
+    assert.equal(compared(`${manifest.framework.version}-${"0".repeat(64)}`), "differs");
     assert.equal(manifest.bundles.length, 3);
     assert.equal(manifest.framework.declarations.length, 1);
     assert.doesNotMatch(JSON.stringify(manifest), /secret body|declaration body|framework-hashes-/);
     writeFileSync(join(root, "unexpected"), "changed");
-    assert.throws(() => hashManifest(root, actualInput, commit), /historical source changed/);
+    assert.throws(
+      () => hashManifest(root, actualInput, commit, { check: "key-verified", key }),
+      /historical source changed/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("workflow dispatch has four inputs, no credentials and uploads only the hash manifest", () => {
+test("workflow dispatch has five inputs, no credentials and uploads only the hash manifest", () => {
   const text = readFileSync(
     new URL("../.github/workflows/framework-rebuild.yml", import.meta.url),
     "utf8",
   );
   const workflow = parse(text);
   assert.deepEqual(Object.keys(workflow.on), ["workflow_dispatch"]);
-  assert.equal(Object.keys(workflow.on.workflow_dispatch.inputs).length, 4);
+  assert.equal(Object.keys(workflow.on.workflow_dispatch.inputs).length, 5);
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.equal(workflow.jobs.rebuild.if, "github.ref == 'refs/heads/main'");
   assert.equal(workflow.jobs.rebuild.environment, undefined);
@@ -323,7 +365,17 @@ test("a source that names its generation by its key rebuilds without a logged UU
     mkdirSync(join(root, ".upstream"));
     const record = join(root, ".upstream/.basalt-dependencies.json");
     writeFileSync(record, JSON.stringify({ key, store }));
-    verifyGeneration(root, direct, root, "pin");
+    // With no logged key the check says so instead of passing as verified.
+    assert.deepEqual(verifyGeneration(root, direct, root, "pin"), { check: "key-not-logged", key });
+    const logged = { ...direct, key };
+    assert.deepEqual(verifyGeneration(root, logged, root, "pin"), { check: "key-verified", key });
+    assert.throws(
+      () => verifyGeneration(root, { ...direct, key: "c".repeat(64) }, root, "pin"),
+      (error) =>
+        error instanceof DependencyKeyMismatch &&
+        error.expected === "c".repeat(64) &&
+        error.actual === key,
+    );
     // Any other name is a generation the source did not name.
     const other = join(store, "..", uuid);
     mkdirSync(other);

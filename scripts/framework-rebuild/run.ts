@@ -11,7 +11,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { rebuildInput, pinPreparation, verifyGeneration } from "./input.ts";
+import { DependencyKeyMismatch, rebuildInput, pinPreparation, verifyGeneration } from "./input.ts";
 import { hashManifest } from "./manifest.ts";
 
 const temporary = process.env.RUNNER_TEMP ?? "";
@@ -82,7 +82,7 @@ try {
     const pin: unknown = JSON.parse(readFileSync(join(root, "upstream.json"), "utf8"));
     if (!pin || typeof pin !== "object" || !("commit" in pin) || typeof pin.commit !== "string")
       throw new Error("historical upstream pin missing");
-    verifyGeneration(root, input, homedir(), pin.commit);
+    const dependencies = verifyGeneration(root, input, homedir(), pin.commit);
     if (git(root, ["status", "--porcelain"]) !== "")
       throw new Error("preparation source was not restored");
     phase = "framework-build";
@@ -94,18 +94,29 @@ try {
       root,
       input,
       readFileSync(join(controller, "controller-commit"), "utf8"),
+      dependencies,
     );
     writeFileSync(join(output, "hash-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     console.log(
-      `Framework ${manifest.framework.version} protocol ${manifest.framework.protocol}: ${manifest.framework.serverModuleMapSha256}`,
+      `Framework ${manifest.framework.version} protocol ${manifest.framework.protocol}: ${manifest.framework.serverModuleMapSha256} (${manifest.status})`,
     );
+    if (manifest.status === "differs") {
+      console.error(
+        `Rebuilt framework ${manifest.identity} is not the recorded ${input.expectedFramework}.`,
+      );
+      process.exitCode = 1;
+    }
   } else throw new Error("unknown rebuild command");
-} catch {
+} catch (error) {
   const diagnostic: {
     status: string;
     phase: string;
     dependencyKey?: { expected: string; actual: string };
   } = { status: "failed", phase };
+  if (error instanceof DependencyKeyMismatch) {
+    diagnostic.dependencyKey = { expected: error.expected, actual: error.actual };
+    console.error(`Dependency key differs: expected ${error.expected}, actual ${error.actual}.`);
+  }
   const prepareLog = join(temporary, "framework-rebuild-logs/prepare.log");
   if (phase === "prepare" && existsSync(prepareLog)) {
     const log = readFileSync(prepareLog, "utf8");

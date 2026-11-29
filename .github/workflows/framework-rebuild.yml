@@ -17,11 +17,15 @@ on:
           - ubuntu-24.04-bun-1.4.4
           - ubuntu-24.04-bun-1.4.4-workspace
       generation_uuid:
-        description: Logged prepared-generation UUID; empty for direct-install sources
+        description: Logged prepared-generation UUID; empty for direct-install and key-named sources
         required: false
         type: string
       dependency_key:
-        description: Logged dependency SHA-256; empty for direct-install sources
+        description: Logged dependency SHA-256; empty for direct-install sources or when none was logged
+        required: false
+        type: string
+      expected_framework:
+        description: Recorded framework identity (version-sha256); empty compares nothing and marks the run unverified
         required: false
         type: string
 
@@ -42,6 +46,7 @@ jobs:
       REBUILD_TOOLCHAIN: ${{ inputs.toolchain }}
       REBUILD_GENERATION_UUID: ${{ inputs.generation_uuid }}
       REBUILD_DEPENDENCY_KEY: ${{ inputs.dependency_key }}
+      REBUILD_EXPECTED_FRAMEWORK: ${{ inputs.expected_framework }}
     steps:
       - uses: actions/checkout@v4
         with:
