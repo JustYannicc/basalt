@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 /**
  * The pool Worker's entry, and the one generated module both the Worker and the tools service
@@ -9,9 +16,27 @@ import { dirname, join, relative, resolve } from "node:path";
 export const poolWorkerEntry = "src/pool/worker.ts";
 export const poolWorkerRevisionModule =
   ".upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+/** The Worker's compatibility date and flags: the deployment reads them, the bundle doesn't. */
+export const poolWorkerCompatibilityModule = "src/pool/worker-compatibility.ts";
+/** Every package the Worker bundles resolves from the prepared upstream's lockfile. */
+export const poolWorkerLockfile = ".upstream/bun.lock";
+/** Alchemy bundles the Worker, so its whole closure is an input whether or not the Worker imports it. */
+const bundler = "alchemy";
+/**
+ * The release commit. It is no input of the Worker's: it stands in only for an input the revision
+ * can't see, so such an input moves the revision with every release, as before the revision
+ * followed content.
+ */
+const releaseModule = ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
 
 const specifiers =
   /(?:import|export)\s[^"'`;]*?from\s*["'](\.{1,2}\/[^"']+)["']|import\s*\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)|import\s*["'](\.{1,2}\/[^"']+)["']/g;
+const packageSpecifiers =
+  /\bfrom\s*["']([@a-z][\w.@/:-]*)["']|\bimport\s*\(\s*["']([@a-z][\w.@/:-]*)["']\s*\)|^\s*import\s*["']([@a-z][\w.@/:-]*)["']/gm;
+// Provided by the runtime, which the compatibility date and flags pin.
+const platformModule = /^(?:node|cloudflare):/;
+// Export conditions the Worker's bundle resolves, most specific first.
+const conditions = ["workerd", "worker", "import", "module", "default"];
 
 function resolveLocal(from: string, specifier: string): string | null {
   const base = resolve(dirname(from), specifier);
@@ -20,55 +45,308 @@ function resolveLocal(from: string, specifier: string): string | null {
   return null;
 }
 
+function packageName(specifier: string) {
+  const parts = specifier.split("/");
+  const length = specifier.startsWith("@") ? 2 : 1;
+  return {
+    name: parts.slice(0, length).join("/"),
+    subpath: [".", ...parts.slice(length)].join("/"),
+  };
+}
+
+function exportTarget(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  for (const condition of conditions)
+    if (condition in value) {
+      const target = exportTarget((value as Record<string, unknown>)[condition]);
+      if (target) return target;
+    }
+  return undefined;
+}
+
+type Resolved =
+  | { kind: "registry"; name: string; lockfile: string }
+  | { kind: "source"; file: string };
+
+/** The nearest bun.lock at or above `directory` inside the tree, as a repository path. */
+function nearestLockfile(root: string, directory: string): string | undefined {
+  for (let current = directory; ; current = dirname(current)) {
+    if (existsSync(join(current, "bun.lock"))) return relative(root, join(current, "bun.lock"));
+    if (current === root || dirname(current) === current) return undefined;
+  }
+}
+
 /**
- * Every local file the pool Worker imports, followed from its entry. Package imports are left
- * out: what the tools service relies on is the Worker's own routes and contracts.
+ * Where a package import lands: an installed package by name and the lockfile that installed it,
+ * or a workspace package's source file.
  */
-export function poolWorkerSources(root: string): string[] {
-  const own = resolve(root, poolWorkerRevisionModule);
+function resolvePackage(root: string, from: string, specifier: string): Resolved | undefined {
+  const { name, subpath } = packageName(specifier);
+  let directory = dirname(from);
+  let found: string | undefined;
+  let installedIn: string | undefined;
+  for (;;) {
+    const candidate = join(directory, "node_modules", name);
+    if (existsSync(candidate)) {
+      found = realpathSync(candidate);
+      installedIn = directory;
+      break;
+    }
+    if (directory === root || dirname(directory) === directory) break;
+    directory = dirname(directory);
+  }
+  if (!found || !installedIn) return undefined;
+  // The prepared upstream's store, which its own lockfile describes.
+  if (found.includes(`${sep}node_modules${sep}.bun${sep}`))
+    return { kind: "registry", name, lockfile: poolWorkerLockfile };
+  // A package a nested install put in place, such as the telemetry module's own.
+  if (found.includes(`${sep}node_modules${sep}`)) {
+    const lockfile = nearestLockfile(root, installedIn);
+    return lockfile ? { kind: "registry", name, lockfile } : undefined;
+  }
+  // A workspace package: its sources are followed as the Worker's own are.
+  let manifest: { exports?: unknown; module?: unknown; main?: unknown };
+  try {
+    manifest = JSON.parse(readFileSync(join(found, "package.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+  const map = manifest.exports;
+  // `exports` names subpaths with keys that start with a dot; otherwise it is the root's target.
+  const subpaths =
+    typeof map === "object" && map !== null && !Array.isArray(map)
+      ? Object.keys(map).some((key) => key.startsWith("."))
+      : false;
+  const entry =
+    map === undefined
+      ? subpath === "."
+        ? (manifest.module ?? manifest.main ?? "./index.ts")
+        : subpath
+      : subpaths
+        ? (map as Record<string, unknown>)[subpath]
+        : subpath === "."
+          ? map
+          : undefined;
+  const target = exportTarget(entry);
+  const file = target ? resolveLocal(join(found, "package.json"), target) : null;
+  return file ? { kind: "source", file } : undefined;
+}
+
+export interface PoolWorkerInputs {
+  /** Repository paths of every source the Worker bundles, its workspace packages' included. */
+  readonly files: string[];
+  /**
+   * Installed packages it imports, and the bundler, as `lockfile#name`; their lockfile closure is
+   * folded in.
+   */
+  readonly packages: string[];
+  /** Imports the walk could not follow, or lockfile entries it could not find. */
+  readonly unseen: string[];
+}
+
+/**
+ * Every source the pool Worker bundles, followed from its entry through relative imports and into
+ * workspace packages, and the registry packages it imports. What it cannot follow it names, so the
+ * revision treats that as changed (`poolWorkerRevision`).
+ */
+export function poolWorkerInputs(root: string): PoolWorkerInputs {
+  // Packages resolve through links, so every path is taken from the real tree.
+  const real = realpathSync(root);
+  const path = (file: string) => relative(real, file).split("\\").join("/");
+  const own = resolve(real, poolWorkerRevisionModule);
   const seen = new Set<string>();
-  const pending = [resolve(root, poolWorkerEntry)];
+  const packages = new Set<string>([`${poolWorkerLockfile}#${bundler}`]);
+  const unseen = new Set<string>();
+  const pending = [resolve(real, poolWorkerEntry)];
   while (pending.length) {
     const file = pending.pop()!;
     if (seen.has(file) || file === own) continue;
     seen.add(file);
+    // Its path would name this machine's layout, which another machine doesn't share.
+    if (path(file).startsWith("../")) unseen.add(`${path(file)} (outside the tree)`);
     if (!/\.tsx?$/.test(file)) continue;
-    for (const match of readFileSync(file, "utf8").matchAll(specifiers)) {
-      const next = resolveLocal(file, match[1] ?? match[2] ?? match[3]!);
+    const source = readFileSync(file, "utf8");
+    for (const match of source.matchAll(specifiers)) {
+      const specifier = match[1] ?? match[2] ?? match[3]!;
+      // The revision's own module holds only what this computes, written after it.
+      if (resolve(dirname(file), specifier) === own) continue;
+      const next = resolveLocal(file, specifier);
       if (next) pending.push(next);
+      else unseen.add(`${path(file)}: ${specifier}`);
+    }
+    for (const match of source.matchAll(packageSpecifiers)) {
+      const specifier = match[1] ?? match[2] ?? match[3]!;
+      if (platformModule.test(specifier)) continue;
+      const found = resolvePackage(real, file, specifier);
+      if (!found) unseen.add(`${path(file)}: ${specifier}`);
+      else if (found.kind === "registry") packages.add(`${found.lockfile}#${found.name}`);
+      else pending.push(found.file);
     }
   }
-  return [...seen].map((file) => relative(root, file).split("\\").join("/")).sort();
+  return {
+    files: [...seen]
+      .filter((file) => !path(file).startsWith("../"))
+      .map(path)
+      .sort(),
+    packages: [...packages].sort(),
+    unseen: [...unseen].sort(),
+  };
+}
+
+/** Every local file the pool Worker imports, its workspace packages' included. */
+export const poolWorkerSources = (root: string) => poolWorkerInputs(root).files;
+
+type LockEntry = [
+  string,
+  string?,
+  { [field: string]: Record<string, string> | string[] }?,
+  string?,
+];
+
+// bun.lock is JSON with trailing commas.
+const parseLock = (text: string) =>
+  JSON.parse(text.replace(/,(\s*[}\]])/g, "$1")) as { packages?: Record<string, LockEntry> };
+
+/** A nested lockfile key's package names: `a/@s/b/c` is a, @s/b and c. */
+function keyNames(key: string) {
+  const names: string[] = [];
+  const parts = key.split("/");
+  for (let index = 0; index < parts.length; index++)
+    names.push(parts[index]!.startsWith("@") ? `${parts[index]}/${parts[++index]}` : parts[index]!);
+  return names;
+}
+
+/** The entry a dependency of `parent` resolves to: the nearest nested copy, then the hoisted one. */
+function dependencyKey(packages: Record<string, LockEntry>, parent: string, dependency: string) {
+  const names = keyNames(parent);
+  for (let length = names.length; length > 0; length--) {
+    const key = `${names.slice(0, length).join("/")}/${dependency}`;
+    if (key in packages) return key;
+  }
+  return dependency;
 }
 
 /**
- * A hash of the pool Worker's local sources, path and bytes. Unchanged sources give the same
- * revision, so it adds no per-release input of its own. A generated source the Worker imports
- * still counts: today the production ops release does, so the revision moves with each release.
+ * The lockfile entries of `roots` and everything they depend on: name, version and integrity, so a
+ * package that moves anywhere in the closure moves the revision.
  */
-export function poolWorkerRevision(root: string): string {
+export function poolWorkerLockEntries(root: string, roots: readonly string[], unseen: Set<string>) {
+  const entries: string[] = [];
+  const byLockfile = new Map<string, string[]>();
+  for (const entry of roots) {
+    const at = entry.lastIndexOf("#");
+    const lockfile = entry.slice(0, at);
+    byLockfile.set(lockfile, [...(byLockfile.get(lockfile) ?? []), entry.slice(at + 1)]);
+  }
+  for (const [lockfile, names] of [...byLockfile].sort(([left], [right]) =>
+    left < right ? -1 : 1,
+  ))
+    entries.push(...lockClosure(root, lockfile, names, unseen));
+  return entries;
+}
+
+function lockClosure(
+  root: string,
+  lockfile: string,
+  roots: readonly string[],
+  unseen: Set<string>,
+) {
+  const path = join(root, lockfile);
+  if (!existsSync(path)) {
+    unseen.add(lockfile);
+    return [];
+  }
+  const packages = parseLock(readFileSync(path, "utf8")).packages ?? {};
+  const seen = new Set<string>();
+  const entries: string[] = [];
+  const visit = (key: string, optional: boolean) => {
+    if (seen.has(key)) return;
+    const entry = packages[key];
+    if (!entry) {
+      if (!optional) unseen.add(`${lockfile}: ${key}`);
+      return;
+    }
+    seen.add(key);
+    // A workspace entry names no content of its own: the walk follows workspace sources instead.
+    if (entry[0].includes("@workspace:")) unseen.add(`${lockfile}: ${key} (workspace)`);
+    entries.push(`${lockfile}\0${key}\0${JSON.stringify(entry)}`);
+    const meta = entry[2] ?? {};
+    const names = (field: string) =>
+      Object.keys((meta[field] as Record<string, string> | undefined) ?? {});
+    for (const dependency of names("dependencies"))
+      visit(dependencyKey(packages, key, dependency), false);
+    // Optional and peer dependencies count when installed and are no gap when absent.
+    for (const dependency of [...names("optionalDependencies"), ...names("peerDependencies")])
+      visit(dependencyKey(packages, key, dependency), true);
+  };
+  for (const name of roots) visit(name, false);
+  return entries.sort();
+}
+
+/**
+ * What the pool Worker runs, as one hash: its sources and its workspace packages' sources, path
+ * and bytes; the lockfile entries of every registry package it imports and of the bundler, with
+ * their whole closures; and its compatibility date and flags. Equal content gives an equal
+ * revision, so a release that changes none of it uploads nothing.
+ *
+ * It fails closed: anything the walk could not follow makes the release commit part of the
+ * revision, so the revision then moves with every release, as it did before it followed content.
+ * Whatever it still can't see, such as env and bindings, the platform's version id covers: a
+ * controller drains for any version it hasn't run (`CodeHandover`).
+ */
+export const poolWorkerRevision = (root: string) => poolWorkerIdentity(root).revision;
+
+/** The revision, and what it could not see (empty when it follows content alone). */
+export function poolWorkerIdentity(root: string) {
+  const inputs = poolWorkerInputs(root);
+  const unseen = new Set(inputs.unseen);
+  const entries = poolWorkerLockEntries(root, inputs.packages, unseen);
   const hash = createHash("sha256");
-  for (const path of poolWorkerSources(root))
+  for (const path of [...inputs.files, poolWorkerCompatibilityModule])
     hash
       .update(path)
       .update("\0")
       .update(readFileSync(join(root, path)))
       .update("\0");
-  return hash.digest("hex");
+  hash.update("packages\0");
+  for (const entry of entries) hash.update(entry).update("\0");
+  if (unseen.size) {
+    if (!existsSync(join(root, releaseModule)))
+      throw new Error(
+        `The pool Worker's revision cannot see ${[...unseen].join("; ")}, and no release commit is prepared to stand in for it`,
+      );
+    hash.update("unseen\0").update(readFileSync(join(root, releaseModule)));
+  }
+  return { revision: hash.digest("hex"), unseen: [...unseen].sort() };
 }
+
+/** The 40-hex code candidate the controller and its cells record, derived from the revision alone. */
+export const poolWorkerCandidateOf = (revision: string) =>
+  createHash("sha256")
+    .update("pool-worker-candidate\0")
+    .update(revision)
+    .digest("hex")
+    .slice(0, 40);
 
 /** Where the module sits inside the prepared tools runtime. */
 export const poolWorkerRevisionPath =
   "apps/hosted/server/src/implementation/pool-worker-revision.ts";
 
-/** The exact module preparation writes; the connector source check compares against it. */
-export const poolWorkerRevisionSource = (root: string) =>
-  `// Generated by Basalt's upstream preparation from the pool Worker's sources.\nexport const poolWorkerRevision = ${JSON.stringify(poolWorkerRevision(root))};\n`;
+const revisionSource = (revision: string) =>
+  `// Generated by Basalt's upstream preparation from the pool Worker's sources.\nexport const poolWorkerRevision = ${JSON.stringify(revision)};\nexport const poolWorkerCandidate = ${JSON.stringify(poolWorkerCandidateOf(revision))};\n`;
 
-/** Run after every generated input the Worker imports, such as the production ops release. */
+/** The exact module preparation writes; the connector source check compares against it. */
+export const poolWorkerRevisionSource = (root: string) => revisionSource(poolWorkerRevision(root));
+
+/** Run after every generated input the Worker imports. */
 export function writePoolWorkerRevision(root: string, upstream: string): string {
+  const { revision, unseen } = poolWorkerIdentity(root);
+  // Loud, because the revision then moves with every release and each one drains the controller.
+  if (unseen.length)
+    console.warn(`POOL_WORKER_REVISION_UNSEEN ${JSON.stringify({ count: unseen.length, unseen })}`);
   const target = join(upstream, poolWorkerRevisionPath);
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, poolWorkerRevisionSource(root));
-  return poolWorkerRevision(root);
+  writeFileSync(target, revisionSource(revision));
+  return revision;
 }

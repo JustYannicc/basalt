@@ -9,10 +9,13 @@ import { signEnvelope } from "./token.ts";
 const target = { candidate: "a".repeat(40), workerInput: "b".repeat(64), imageHash: "1234abcd" };
 const key = "c".repeat(64),
   now = 100_000;
+// The upload the entrypoint answering runs; a ready controller runs the same one.
+const entryVersion = "11111111-1111-4111-8111-111111111111";
 const receipt = {
   ...target,
   desiredRevisionMatch: true as const,
   instanceId: "d".repeat(64),
+  version: entryVersion,
   bootId: "boot",
   readyAt: now,
 };
@@ -34,6 +37,7 @@ test("only the release's own signed target can warm or adopt", async () => {
         return receipt;
       },
       () => now,
+      entryVersion,
     );
   for (const input of [
     new Request("http://private/deployment-readiness"),
@@ -75,8 +79,37 @@ test("only the release's own signed target can warm or adopt", async () => {
     at: now,
     expiresAt: now + 60_000,
   });
-  assert.deepEqual(await (await invoke(request(valid))).json(), receipt);
+  assert.deepEqual(await (await invoke(request(valid))).json(), { ...receipt, entryVersion });
   assert.equal(calls, 1);
+});
+
+test("a controller on another upload is not ready although its code matches, so it is asked to adopt", async () => {
+  const signed = await signEnvelope(key, deploymentReadinessPrefix, {
+    ...target,
+    at: now,
+    expiresAt: now + 60_000,
+  });
+  const older = { ...receipt, version: "22222222-2222-4222-8222-222222222222" };
+  for (const [observed, entry] of [
+    [older, entryVersion],
+    // Two absent versions are never one upload.
+    [{ ...receipt, version: undefined }, entryVersion],
+    [receipt, undefined],
+    [{ ...receipt, version: undefined }, undefined],
+  ] as const) {
+    const response = await handleDeploymentReadiness(
+      request(signed),
+      target,
+      key,
+      async () => observed,
+      () => now,
+      entry,
+    );
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as { outcome: string; stage: string };
+    assert.equal(body.outcome, "adopting");
+    assert.equal(body.stage, "version");
+  }
 });
 
 test("an old or malformed runtime never qualifies as target readiness", () => {
@@ -124,6 +157,7 @@ test("signed code adoption reports only release identity without warming the run
       return observed;
     },
     () => now,
+    entryVersion,
   );
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), {
@@ -133,17 +167,35 @@ test("signed code adoption reports only release identity without warming the run
       workerInput: target.workerInput,
       imageHash: target.imageHash,
       instanceId: receipt.instanceId,
+      version: entryVersion,
+      entryVersion,
     },
   });
+  // The same code on another upload is still adopting.
+  const otherUpload = await handleDeploymentReadiness(
+    request(signed),
+    target,
+    key,
+    async () => ({ ...receipt, version: "22222222-2222-4222-8222-222222222222" }),
+    () => now,
+    entryVersion,
+  );
+  assert.equal(otherUpload.status, 503);
   const adopted = await handleDeploymentReadiness(
     request(signed),
     target,
     key,
     async () => receipt,
     () => now,
+    entryVersion,
   );
   assert.equal(adopted.status, 200);
-  assert.deepEqual(await adopted.json(), { ...target, instanceId: receipt.instanceId });
+  assert.deepEqual(await adopted.json(), {
+    ...target,
+    instanceId: receipt.instanceId,
+    version: entryVersion,
+    entryVersion,
+  });
 });
 
 test("code adoption never returns malformed or private identity values", async () => {

@@ -20,6 +20,8 @@ export const verifyRuntimeDatabaseBudget = (
       key: Input<Redacted.Redacted<string>>;
       imageHash: Output.Output<string, never>;
       workerInput: string;
+      /** The Worker's own code candidate, from its content; the release commit stays GITHUB_SHA. */
+      candidate: string;
     };
   },
 ) =>
@@ -37,6 +39,7 @@ export const verifyRuntimeDatabaseBudget = (
           POOL_DEPLOYMENT_KEY: target.key,
           DATABASE_BUDGET_IMAGE_HASH: target.imageHash,
           DATABASE_BUDGET_WORKER_INPUT: target.workerInput,
+          DATABASE_BUDGET_CANDIDATE: target.candidate,
         }
       : {};
     const ready = target
@@ -86,10 +89,13 @@ export const poolWorkerAcceptance = (
   inputs: {
     adminUrl: Input<Redacted.Redacted<string>>;
     runtimeLogin: Output.Output<string, never>;
+    /** The release commit, which every budget command records. */
     candidate: string;
     accountId: Input<string>;
     key: Input<Redacted.Redacted<string>>;
     workerInput: string;
+    /** The Worker's code candidate, which readiness waits for. */
+    workerCandidate: string;
     imageHash: Output.Output<string, never>;
   },
 ) =>
@@ -104,6 +110,7 @@ export const poolWorkerAcceptance = (
       accountId: inputs.accountId,
       key: inputs.key,
       workerInput: inputs.workerInput,
+      candidate: inputs.workerCandidate,
       imageHash: inputs.imageHash,
     },
   });

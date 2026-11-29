@@ -151,16 +151,22 @@ export async function readyAfterAdoption(
     signal: AbortSignal;
     pause: (signal: AbortSignal) => Promise<void>;
     refused: (refusal: ReadinessRefusal) => void;
+    /** Production already ran this code, image and upload at the first read: nothing to wait for. */
+    skipped?: (ready: RuntimeReady) => void;
   },
 ): Promise<RuntimeReady> {
   const { signal } = options;
   let observed: Pick<ReadinessRefusal, "adopted" | "candidateMatches"> = {};
-  for (;;) {
+  for (let first = true; ; first = false) {
     const answer = await bounded(connection.ready(signal), signal).catch((error: unknown) => {
       if (error instanceof ReadinessResponseError && settles(error.status)) return error;
       throw error;
     });
-    if (!(answer instanceof ReadinessResponseError)) return answer;
+    if (!(answer instanceof ReadinessResponseError)) {
+      if (first && answer.version !== undefined && answer.version === answer.entryVersion)
+        options.skipped?.(answer);
+      return answer;
+    }
     // Says which side refused: an object still on the old code, or the runtime behind a new one.
     // One slow answer may not use up the wait, so it gets no longer than a pause.
     const adoption = connection.adoption

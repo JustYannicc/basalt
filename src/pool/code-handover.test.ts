@@ -8,6 +8,9 @@ import {
   HandoverCount,
   handingOver,
   handoverRefusal,
+  laterVersion,
+  workerVersionOf,
+  type WorkerVersion,
 } from "./code-handover.ts";
 import {
   controllerReplayDelayMs,
@@ -19,6 +22,15 @@ import {
 const own = { candidate: "a".repeat(40), workerInput: "1".repeat(64) };
 const next = { candidate: "b".repeat(40), workerInput: "2".repeat(64) };
 const recordKey = "pool-code-handover-v1";
+// Two uploads, the second later: what the platform's version metadata names.
+const v1: WorkerVersion = {
+  id: "11111111-1111-4111-8111-111111111111",
+  timestamp: "2026-11-29T10:00:00.000Z",
+};
+const v2: WorkerVersion = {
+  id: "22222222-2222-4222-8222-222222222222",
+  timestamp: "2026-11-29T10:05:00.000Z",
+};
 
 function harness(
   context: TestContext,
@@ -27,6 +39,8 @@ function harness(
     inFlight?: (elapsed: number) => number;
     busy?: (elapsed: number) => boolean;
     code?: typeof own;
+    /** This instance's own version: v1 unless a test names another, or null for none. */
+    version?: WorkerVersion | null;
     putFails?: boolean;
     abortThrows?: boolean;
   } = {},
@@ -42,6 +56,7 @@ function harness(
   const aborted: string[] = [];
   const handover = new CodeHandover({
     own: options.code ?? own,
+    ...(options.version === null ? {} : { version: options.version ?? v1 }),
     storage: {
       get: async (key) => {
         reads++;
@@ -79,9 +94,9 @@ function harness(
   };
 }
 
-test("an adoption read naming this object's own code changes nothing", async (context) => {
+test("an adoption read naming this object's own code and upload changes nothing", async (context) => {
   const h = harness(context, { inFlight: () => 3 });
-  h.handover.offer(own);
+  h.handover.offer(own, v1);
   await h.settle();
   assert.equal(h.handover.draining, false);
   assert.deepEqual(h.aborted, []);
@@ -116,9 +131,16 @@ test("the drain ends as soon as nothing is in flight: it records the handover an
       waitedMs: 3_000,
       from: own,
       to: next,
+      fromVersion: v1.id,
+      toVersion: null,
     },
   ]);
-  assert.deepEqual(h.stored.get(recordKey), { from: own, to: next, at: 1_000_000 });
+  assert.deepEqual(h.stored.get(recordKey), {
+    from: own,
+    to: next,
+    at: 1_000_000,
+    fromVersion: v1.id,
+  });
 });
 
 test("with nothing in flight the handover is immediate", async (context) => {
@@ -164,15 +186,17 @@ test("new model calls are refused while it drains, and the refusal ends by itsel
 test("a new instance still on the old code finds the recent record and does not drain again", async (context) => {
   const h = harness(context, {
     inFlight: () => 1,
-    record: { from: own, to: next, at: 1_000_000 - 60_000 },
+    record: { from: own, to: next, at: 1_000_000 - 60_000, fromVersion: v1.id, toVersion: v2.id },
   });
-  h.handover.offer(next);
+  h.handover.offer(next, v2);
   await h.settle();
   assert.equal(h.handover.draining, false);
   assert.deepEqual(h.aborted, []);
-  assert.deepEqual(h.lines(), [{ outcome: "waiting_for_platform", from: own, to: next }]);
+  assert.deepEqual(h.lines(), [
+    { outcome: "waiting_for_platform", from: own, to: next, fromVersion: v1.id, toVersion: v2.id },
+  ]);
   // The adoption reads every 5 s until the platform resets it read and log nothing more.
-  for (let read = 0; read < 3; read++) h.handover.offer(next);
+  for (let read = 0; read < 3; read++) h.handover.offer(next, v2);
   await h.settle();
   assert.equal(h.reads(), 1);
   assert.equal(h.lines().length, 1);
@@ -188,13 +212,91 @@ test("a handover record past its expiry no longer counts", async (context) => {
 test("after the reset the new code's object admits at once, with no person involved", async (context) => {
   const h = harness(context, {
     code: next,
+    version: v2,
     inFlight: () => 1,
-    record: { from: own, to: next, at: 1_000_000 - 1_000 },
+    record: { from: own, to: next, at: 1_000_000 - 1_000, fromVersion: v1.id, toVersion: v2.id },
   });
-  h.handover.offer(next);
+  h.handover.offer(next, v2);
   await h.settle();
   assert.equal(h.handover.draining, false);
   assert.deepEqual(h.aborted, []);
+});
+
+test("a later upload of the same code drains once, as a code change does", async (context) => {
+  // A cell-image release changes the Worker's bindings only: its sources, so its code, stay equal.
+  const h = harness(context, { inFlight: (elapsed) => (elapsed < 1_000 ? 1 : 0) });
+  h.handover.offer(own, v2);
+  h.handover.offer(own, v2);
+  await h.settle();
+  assert.deepEqual(h.aborted, ["code handover"]);
+  assert.equal(h.lines().length, 1);
+  assert.deepEqual(h.stored.get(recordKey), {
+    from: own,
+    to: own,
+    at: 1_000_000,
+    fromVersion: v1.id,
+    toVersion: v2.id,
+  });
+});
+
+test("an unknown version on either side drains: two absent ids are never one upload", async (context) => {
+  const unknownOwn = harness(context, { version: null });
+  unknownOwn.handover.offer(own, v1);
+  await unknownOwn.settle();
+  assert.deepEqual(unknownOwn.aborted, ["code handover"]);
+  const unknownCaller = harness(context);
+  unknownCaller.handover.offer(own);
+  await unknownCaller.settle();
+  assert.deepEqual(unknownCaller.aborted, ["code handover"]);
+  const neither = harness(context, { version: null });
+  neither.handover.offer(own);
+  await neither.settle();
+  assert.deepEqual(neither.aborted, ["code handover"]);
+  // Once recorded, the same unknown handover read again waits for the platform instead.
+  const after = harness(context, {
+    version: null,
+    record: { from: own, to: own, at: 1_000_000 - 1_000 },
+  });
+  after.handover.offer(own);
+  await after.settle();
+  assert.deepEqual(after.aborted, []);
+});
+
+test("while both entrypoints answer, an older upload never pulls the controller back", async (context) => {
+  // The controller already runs the new upload; reads from the old and the new entrypoint alternate.
+  const h = harness(context, { version: v2, inFlight: () => 1 });
+  for (const version of [v1, v2, v1, v1, v2]) h.handover.offer(own, version);
+  await h.settle();
+  assert.deepEqual(h.aborted, []);
+  assert.equal(h.handover.draining, false);
+  assert.deepEqual(h.lines(), []);
+  assert.equal(h.reads(), 0);
+});
+
+test("versions order totally: of two different uploads exactly one is later", () => {
+  const sameTime = { id: "33333333-3333-4333-8333-333333333333", timestamp: v1.timestamp };
+  for (const [a, b] of [
+    [v1, v2],
+    [v1, sameTime],
+    [v2, sameTime],
+  ] as const)
+    assert.notEqual(laterVersion(a, b), laterVersion(b, a));
+  assert.equal(laterVersion(v1, v1), false);
+  assert.equal(laterVersion(undefined, v1), true);
+  assert.equal(laterVersion(v1, undefined), true);
+});
+
+test("only a well-formed version is read from the binding or the adoption read", () => {
+  assert.deepEqual(workerVersionOf({ ...v1, tag: "" }), v1);
+  for (const value of [
+    undefined,
+    null,
+    {},
+    { id: v1.id },
+    { id: v1.id, timestamp: "yesterday" },
+    { id: "not a version id!", timestamp: v1.timestamp },
+  ])
+    assert.equal(workerVersionOf(value), undefined);
 });
 
 test("an alarm pass, Home pass or handoff still running holds the reset until it ends", async (context) => {

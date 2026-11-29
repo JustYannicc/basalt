@@ -135,3 +135,49 @@ test("an already-aborted bound still handles a rejection from work that triggere
   })();
   await assert.rejects(bounded(work, abort.signal), { name: "AbortError" });
 });
+
+test("a wait is said to be skipped only when the first read finds the controller on the entrypoint's upload", async () => {
+  const { readyAfterAdoption, ReadinessResponseError } =
+    await import("./database-budget-readiness.ts");
+  const upload = "11111111-1111-4111-8111-111111111111";
+  const ready = {
+    ...target,
+    instanceId: "d".repeat(64),
+    desiredRevisionMatch: true as const,
+    bootId: "boot",
+    readyAt: 1,
+  };
+  const run = async (answers: unknown[]) => {
+    const skipped: unknown[] = [];
+    let call = 0;
+    await readyAfterAdoption(
+      {
+        ready: async () => {
+          const answer = answers[call++];
+          if (answer instanceof Error) throw answer;
+          return answer as typeof ready;
+        },
+      },
+      target,
+      {
+        signal: new AbortController().signal,
+        pause: async () => {},
+        refused: () => {},
+        skipped: (value) => skipped.push(value),
+      },
+    );
+    return skipped;
+  };
+  const same = { ...ready, version: upload, entryVersion: upload };
+  assert.deepEqual(await run([same]), [same]);
+  // Ready only after a refusal: the wait ran, so nothing says it was skipped.
+  assert.deepEqual(await run([new ReadinessResponseError(503), same]), []);
+  // Another upload, or an unknown one on either side, is no skip either.
+  for (const answer of [
+    { ...ready, version: "22222222-2222-4222-8222-222222222222", entryVersion: upload },
+    { ...ready, entryVersion: upload },
+    { ...ready, version: upload },
+    ready,
+  ])
+    assert.deepEqual(await run([answer]), []);
+});

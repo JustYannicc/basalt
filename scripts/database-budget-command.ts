@@ -77,7 +77,8 @@ export async function runDatabaseBudgetCommand(
   const path = source.DATABASE_BUDGET_RECEIPT ?? "";
   const candidate = source.GITHUB_SHA ?? "unknown";
   const target = {
-    candidate,
+    // The Worker's own content candidate; GITHUB_SHA is the release commit the receipt records.
+    candidate: source.DATABASE_BUDGET_CANDIDATE ?? candidate,
     workerInput: source.DATABASE_BUDGET_WORKER_INPUT ?? "",
     imageHash: source.DATABASE_BUDGET_IMAGE_HASH ?? "",
   };
@@ -95,6 +96,11 @@ export async function runDatabaseBudgetCommand(
           refused: (refusal) => {
             refusals = { count: (refusals?.count ?? 0) + 1, ...refusal };
           },
+          // Said in its own line, so a wait that never ran is never read as one that passed.
+          skipped: (ready) =>
+            console.log(
+              `pool adoption wait skipped: production already runs revision ${ready.workerInput} and image ${ready.imageHash}`,
+            ),
         });
       } catch (error) {
         // Only the bridge failing is worth a fresh one, after a pause, inside the same deadline.

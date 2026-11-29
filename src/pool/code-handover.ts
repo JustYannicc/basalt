@@ -26,6 +26,9 @@ const HandoverRecord = Schema.Struct({
   from: ControllerCode,
   to: ControllerCode,
   at: Schema.Number,
+  // The version ids of the handover, when they were known; a record from before them has neither.
+  fromVersion: Schema.optional(Schema.String),
+  toVersion: Schema.optional(Schema.String),
 });
 type EndReason = "drained" | "bound";
 
@@ -34,6 +37,46 @@ export const decodeControllerCode = (value: unknown) => {
   const decoded = Schema.decodeUnknownOption(ControllerCode)(value);
   return decoded._tag === "Some" ? decoded.value : undefined;
 };
+
+/**
+ * The platform's version of the Worker an object runs (its version metadata binding): a new id for
+ * every upload, whatever changed, with the upload's time.
+ */
+export const WorkerVersion = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/u)),
+  timestamp: Schema.String,
+});
+export type WorkerVersion = typeof WorkerVersion.Type;
+
+/** The version a binding or a read names, or nothing when it names none or not one. */
+export const workerVersionOf = (value: unknown): WorkerVersion | undefined => {
+  const decoded = Schema.decodeUnknownOption(WorkerVersion)(value);
+  return decoded._tag === "Some" && Number.isFinite(Date.parse(decoded.value.timestamp))
+    ? { id: decoded.value.id, timestamp: decoded.value.timestamp }
+    : undefined;
+};
+
+/**
+ * Whether `caller` is a version this object hands over to. An unknown version on either side is
+ * always one: two absent ids are never the same version. A known older one never is: while a
+ * release rolls out, the old entrypoint and the new one both answer, and only moving forward keeps
+ * the controller from draining back and forth between them. Upload time orders versions, then the
+ * id, so the order is total and two versions never each look newer than the other.
+ */
+export function laterVersion(caller: WorkerVersion | undefined, own: WorkerVersion | undefined) {
+  if (!caller || !own) return true;
+  if (caller.id === own.id) return false;
+  const [at, ownAt] = [Date.parse(caller.timestamp), Date.parse(own.timestamp)];
+  return at > ownAt || (at === ownAt && caller.id > own.id);
+}
+
+interface HandoverTarget {
+  code: ControllerCode;
+  version?: WorkerVersion | undefined;
+}
+
+const sameHandoverTarget = (left: HandoverTarget, right: HandoverTarget) =>
+  sameControllerCode(left.code, right.code) && left.version?.id === right.version?.id;
 
 /** The retryable answer clients already follow; nothing was sent, so a re-send starts nothing twice. */
 export function handoverRefusal(request: Request) {
@@ -112,6 +155,8 @@ function untilEnded(response: Response, end: () => void) {
 
 interface Dependencies {
   own: ControllerCode;
+  /** The version this instance runs; absent when the platform names none. */
+  version?: WorkerVersion | undefined;
   storage: { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void> };
   /** Finite model calls admitted on this object (HandoverCount). Sockets are left out. */
   inFlight(): number;
@@ -127,18 +172,19 @@ interface Dependencies {
 
 /**
  * Hands the controller over to newly deployed code without cutting a model stream. The new
- * entrypoint's signed adoption read names its code; when that differs from this object's own, the
- * object stops admitting new model calls, waits for those in flight within the bound, records the
- * handover, and resets itself. Without this the platform resets it unannounced minutes later and
- * cuts whatever is in flight.
+ * entrypoint's signed adoption read names its code and its version; when the code differs from
+ * this object's own, or the version is later (`laterVersion`), the object stops admitting new model
+ * calls, waits for those in flight within the bound, records the handover, and resets itself.
+ * Without this the platform resets it unannounced minutes later and cuts whatever is in flight. The
+ * version catches every upload the code can't show, such as a changed binding.
  */
 export class CodeHandover {
   private deps: Dependencies;
   private started?: number;
   private ended?: number;
   private starting = false;
-  /** The code this instance already found recorded, so its later adoption reads stay quiet. */
-  private waitingFor?: ControllerCode;
+  /** The handover this instance already found recorded, so its later adoption reads stay quiet. */
+  private waitingFor?: HandoverTarget;
   constructor(deps: Dependencies) {
     this.deps = deps;
   }
@@ -154,34 +200,43 @@ export class CodeHandover {
     if (this.started === undefined) return false;
     return this.now() < (this.ended ?? this.started + this.bound()) + graceMs;
   }
-  /** The deployed entrypoint's code, from its signed adoption read only. Idempotent. */
-  offer(caller: ControllerCode) {
+  /** The deployed entrypoint's code and version, from its signed adoption read only. Idempotent. */
+  offer(caller: ControllerCode, version?: WorkerVersion) {
+    const to = { code: caller, version };
     if (
-      sameControllerCode(caller, this.deps.own) ||
-      (this.waitingFor !== undefined && sameControllerCode(caller, this.waitingFor)) ||
+      (sameControllerCode(caller, this.deps.own) && !laterVersion(version, this.deps.version)) ||
+      (this.waitingFor !== undefined && sameHandoverTarget(to, this.waitingFor)) ||
       this.starting ||
       this.draining
     )
       return;
     this.starting = true;
     this.deps.defer(
-      this.begin(caller).finally(() => {
+      this.begin(to).finally(() => {
         this.starting = false;
       }),
     );
   }
-  private async begin(to: ControllerCode) {
-    const own = this.deps.own;
+  private async begin(to: HandoverTarget) {
+    const own = { code: this.deps.own, version: this.deps.version };
+    const versions = { fromVersion: own.version?.id ?? null, toVersion: to.version?.id ?? null };
     const raw = await this.deps.storage.get(recordKey);
     const record = raw === undefined ? undefined : Schema.decodeUnknownOption(HandoverRecord)(raw);
     if (
       record?._tag === "Some" &&
-      sameControllerCode(record.value.from, own) &&
-      sameControllerCode(record.value.to, to) &&
+      sameControllerCode(record.value.from, own.code) &&
+      sameControllerCode(record.value.to, to.code) &&
+      record.value.fromVersion === own.version?.id &&
+      record.value.toVersion === to.version?.id &&
       this.now() - record.value.at < recordTtlMs
     ) {
       this.waitingFor = to;
-      console.info("POOL_CODE_HANDOVER", { outcome: "waiting_for_platform", from: own, to });
+      console.info("POOL_CODE_HANDOVER", {
+        outcome: "waiting_for_platform",
+        from: own.code,
+        to: to.code,
+        ...versions,
+      });
       return;
     }
     const startedAt = this.now();
@@ -196,7 +251,13 @@ export class CodeHandover {
       // keeps a new instance on the old code from draining again, so losing it costs at most a
       // second drain and the handover goes ahead without it.
       await this.deps.storage
-        .put(recordKey, { from: own, to, at: startedAt })
+        .put(recordKey, {
+          from: own.code,
+          to: to.code,
+          at: startedAt,
+          ...(own.version ? { fromVersion: own.version.id } : {}),
+          ...(to.version ? { toVersion: to.version.id } : {}),
+        })
         .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"));
       const wait = this.deps.wait ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms)));
       const pending = () => this.deps.inFlight() > 0 || this.deps.busy?.() === true;
@@ -217,8 +278,9 @@ export class CodeHandover {
       busy,
       startedAt,
       waitedMs: this.ended - startedAt,
-      from: own,
-      to,
+      from: own.code,
+      to: to.code,
+      ...versions,
     });
     try {
       this.deps.abort("code handover");

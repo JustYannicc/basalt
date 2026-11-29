@@ -279,8 +279,8 @@ if (command === "boot" || command === "accept") {
       // The identity the deployed Worker embeds (src/pool/worker.ts), from the same generated files.
       const controllerCode = {
         candidate: await generated(
-          ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts",
-          "productionOpsRelease",
+          ".upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts",
+          "poolWorkerCandidate",
         ),
         workerInput: await generated(
           ".upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts",

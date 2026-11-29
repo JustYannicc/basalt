@@ -1573,9 +1573,7 @@ test("the actual controller reports its code identity without reading startup st
   context.after(async () => {
     await Promise.all(background);
   });
-  const { productionOpsRelease } =
-    await import("../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts");
-  const { poolWorkerRevision } =
+  const { poolWorkerCandidate, poolWorkerRevision } =
     await import("../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts");
   const instanceId = "d".repeat(64);
   const pool = new PoolContainer(
@@ -1599,28 +1597,29 @@ test("the actual controller reports its code identity without reading startup st
       POOL_IMAGE_HASH: "1234abcd",
       POOL_MANAGEMENT_KEY: "synthetic-management-key",
       POOL_APP_SIGNING_KEY: "a".repeat(64),
+      CF_VERSION_METADATA: { id: "v-1", tag: "", timestamp: "2026-11-29T10:00:00.000Z" },
     },
   );
   assert.deepEqual(await pool.deploymentIdentity(), {
-    candidate: productionOpsRelease,
+    candidate: poolWorkerCandidate,
     workerInput: poolWorkerRevision,
     imageHash: "1234abcd",
     instanceId,
+    version: "v-1",
   });
 });
 
 test("a deferred base controller receives no startup call from the signed adoption probe", async () => {
-  const { productionOpsRelease } =
-    await import("../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts");
-  const { poolWorkerRevision } =
+  const { poolWorkerCandidate, poolWorkerRevision } =
     await import("../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts");
   const target = {
-    candidate: productionOpsRelease,
+    candidate: poolWorkerCandidate,
     workerInput: poolWorkerRevision,
     imageHash: "1234abcd",
   };
   const key = "a".repeat(64);
-  const identity = { ...target, instanceId: "d".repeat(64) };
+  const version = { id: "v-2", tag: "", timestamp: "2026-11-29T10:05:00.000Z" };
+  const identity = { ...target, instanceId: "d".repeat(64), version: version.id };
   let warms = 0;
   const oldController = {
     async deploymentReady() {
@@ -1633,6 +1632,7 @@ test("a deferred base controller receives no startup call from the signed adopti
   const env = {
     POOL_DEPLOYMENT_KEY: key,
     POOL_IMAGE_HASH: target.imageHash,
+    CF_VERSION_METADATA: version,
     PoolContainer: {
       jurisdiction: () => ({ getByName: () => controller }),
     },
@@ -1660,7 +1660,7 @@ test("a deferred base controller receives no startup call from the signed adopti
   controller = { ...oldController, deploymentIdentity: async () => identity };
   const adopted = await PoolOperations.prototype.fetch.call({ env }, await request());
   assert.equal(adopted.status, 200);
-  assert.deepEqual(await adopted.json(), identity);
+  assert.deepEqual(await adopted.json(), { ...identity, entryVersion: version.id });
   assert.equal(warms, 0);
 });
 
