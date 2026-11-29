@@ -18,7 +18,8 @@ const Receipt = Schema.Struct({
   imageHash: Schema.String,
   release: Schema.String,
   previousBootId: Schema.String,
-  status: Schema.Literals(["started", "ready", "failed"]),
+  // An expired receipt is retained like any other that isn't ready: an inspection, never a refusal.
+  status: Schema.Literals(["started", "ready", "failed", "expired"]),
   startedAt: Schema.Number,
   finishedAt: Schema.optional(Schema.Number),
   bootId: Schema.optional(Schema.String),
