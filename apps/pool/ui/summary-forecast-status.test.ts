@@ -161,6 +161,44 @@ test("a projection leaves out what the producer withheld", () => {
     projectionLines(week, "cost", { gapDays: ["2026-11-24", "2026-11-01"], today: "2026-11-26" }),
     { value: "—", detail: "1 day in it isn't fully recorded" },
   );
+  // A forecast made as of today's start never waits on today, so today is never the reason given.
+  const startOfToday = { asOf: "2026-11-25T23:00:00.000Z", to: "2026-11-26T09:41:00.000Z" };
+  assert.deepEqual(
+    projectionLines(week, "cost", {
+      gapDays: ["2026-11-26"],
+      today: "2026-11-26",
+      ...startOfToday,
+    }),
+    { value: "—", detail: "a day so far is unpriced" },
+  );
+  assert.deepEqual(
+    projectionLines(week, "cost", {
+      gapDays: ["2026-11-24", "2026-11-26"],
+      today: "2026-11-26",
+      ...startOfToday,
+    }),
+    { value: "—", detail: "1 day in it isn't fully recorded" },
+  );
+  // A forecast made as of today's start says how far its "so far" reaches, so it never looks final.
+  const asOfStart = projection("2026-11-23", "2026-11-30", 3900, 13000, 10200, 15800);
+  assert.deepEqual(
+    projectionLines(asOfStart, "cost", {
+      gapDays: [],
+      today: "2026-11-26",
+      asOf: "2026-11-25T23:00:00.000Z",
+      to: "2026-11-26T09:41:00.000Z",
+    }),
+    { value: "~$13.0k", detail: "$10.2k – $15.8k · $3.9k so far, to 25 Nov" },
+  );
+  assert.deepEqual(
+    projectionLines(asOfStart, "cost", {
+      gapDays: [],
+      today: "2026-11-26",
+      asOf: "2026-11-26T09:41:00.000Z",
+      to: "2026-11-26T09:41:00.000Z",
+    }),
+    { value: "~$13.0k", detail: "$10.2k – $15.8k · $3.9k so far" },
+  );
   assert.deepEqual(projectionLines(week, "tokens", { gapDays: [], today: "2026-11-26" }), {
     value: "—",
     detail: "a day so far has no token counts",

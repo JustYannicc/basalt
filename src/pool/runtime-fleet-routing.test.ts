@@ -237,6 +237,33 @@ test("the growth target never rejects extra work at the approved resource ceilin
   assert.equal((await f.state.inspect())[0]?.active, 0);
 });
 
+test("an idle cell growth still asks for stays: long streams and no new calls start one cell, not one each idle timeout", async () => {
+  const f = fixture(3, 2);
+  await f.add();
+  // Three long streams on one cell against a growth target of two: growth asks for a second cell.
+  const held = await Promise.all(
+    Array.from({ length: 3 }, () => f.fleet.forward(request(), "pool", f.legacy, () => {})),
+  );
+  // Each pass comes well past the cells' idle timeout, with no new call to keep the new cell busy.
+  for (let pass = 1; pass <= 8; pass++) {
+    f.advance(200 + pass * upkeepCadenceMs);
+    await f.fleet.upkeep();
+    await f.settle();
+  }
+  assert.equal(f.calls.starts, 1, "the cell growth asked for is kept, not started again");
+  assert.equal((await f.state.inspect()).filter((row) => row.phase === "ready").length, 2);
+  // Once the streams end nothing asks for it, and the idle cell leaves as before.
+  await Promise.all(held.map((response) => response.body!.cancel()));
+  await f.settle();
+  for (let pass = 9; pass <= 12; pass++) {
+    f.advance(200 + pass * upkeepCadenceMs);
+    await f.fleet.upkeep();
+    await f.settle();
+  }
+  assert.ok((await f.state.inspect()).filter((row) => row.phase === "ready").length < 2);
+  assert.equal(f.calls.starts, 1);
+});
+
 test("planned drain lets an accepted delayed response finish before a single retirement", async () => {
   const f = fixture();
   const identity = await f.add();

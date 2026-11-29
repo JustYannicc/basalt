@@ -7,6 +7,8 @@ import {
   importCompletionSelection,
   type ImportCompletionSelection,
   type CompletionDifference,
+  type CompletionScope,
+  type CompletionTerms,
 } from "./import-completion-contract.ts";
 import {
   inLimitedTransaction,
@@ -19,7 +21,22 @@ import {
 
 const reconcileBudgetMs = 8_000;
 
-async function savedCompletion(db: HistoryDatabase, scope: { pool: string; source: string }) {
+/** The certificate's own values; a stored row is this certificate when all of them are equal. */
+export const certificateKeys = [
+  "frozenFrom",
+  "frozenTo",
+  "upperSourceId",
+  "manifestDigest",
+  "accountMappingDigest",
+  "idsDigest",
+  "verifiedRows",
+] as const;
+export const sameCertificate = (
+  row: Record<string, unknown> | null,
+  terms: CompletionTerms,
+): boolean => row !== null && certificateKeys.every((key) => row[key] === terms[key]);
+
+export async function savedCompletion(db: HistoryDatabase, scope: CompletionScope) {
   return (
     (
       await db.query(
@@ -36,7 +53,15 @@ export async function planImportCompletion(
   db: HistoryDatabase,
   selection: ImportCompletionSelection,
 ) {
-  const scope = await importCompletionScope(selection);
+  return planScopedCompletion(db, selection, await importCompletionScope(selection));
+}
+
+/** The plan binds whatever names the selection: the operator's ids, or the lane's scope digests. */
+async function planScopedCompletion(
+  db: HistoryDatabase,
+  selection: CompletionTerms,
+  scope: CompletionScope,
+) {
   const current = await savedCompletion(db, scope);
   const actual = await reconciledProgress(db, scope);
   const exact =
@@ -44,17 +69,7 @@ export async function planImportCompletion(
     actual.idsDigest === selection.idsDigest &&
     actual.frozenFrom === selection.frozenFrom &&
     actual.frozenTo === selection.frozenTo;
-  const same =
-    current !== null &&
-    [
-      "frozenFrom",
-      "frozenTo",
-      "upperSourceId",
-      "manifestDigest",
-      "accountMappingDigest",
-      "idsDigest",
-      "verifiedRows",
-    ].every((key) => current[key] === selection[key as keyof ImportCompletionSelection]);
+  const same = sameCertificate(current, selection);
   const contiguous =
     current === null
       ? selection.afterSourceId === "0"
@@ -137,9 +152,9 @@ const refused = (differences: unknown[]) =>
 /** Plans, and with approval records, inside one REPEATABLE READ snapshot over stored progress. */
 async function settle(
   db: HistoryDatabase,
-  raw: Record<string, unknown>,
-  selection: ImportCompletionSelection,
-  scope: { pool: string; source: string },
+  approved: unknown,
+  selection: CompletionTerms,
+  scope: CompletionScope,
   apply: boolean,
 ) {
   try {
@@ -153,22 +168,22 @@ async function settle(
           await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
             `model-import-completion:${scope.pool}:${scope.source}`,
           ]);
-        const plan = await planImportCompletion(db, selection);
+        const plan = await planScopedCompletion(db, selection, scope);
         if (
           apply &&
-          (raw.digest !== plan.digest ||
+          (approved !== plan.digest ||
             !plan.reconciled ||
             (!plan.contiguous && !plan.alreadyComplete))
         )
           throw refused([
             ...plan.differences,
-            ...(raw.digest === plan.digest
+            ...(approved === plan.digest
               ? []
               : [
                   {
                     field: "planDigest",
                     comparison: "equal",
-                    expected: raw.digest,
+                    expected: approved,
                     observed: plan.digest,
                   },
                 ]),
@@ -225,13 +240,39 @@ export async function handleImportCompletion(
   options: { budgetMs?: number } = {},
 ): Promise<Response> {
   const started = Date.now();
-  const budgetMs = options.budgetMs ?? reconcileBudgetMs;
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const raw = historyObject(await request.json()),
     selection = importCompletionSelection(raw.selection);
   const apply = raw.go === true;
   if (apply && !completionHash(raw.digest)) throw new HistoryInputError();
-  const scope = await importCompletionScope(selection);
+  return runImportCompletion(db, {
+    selection,
+    scope: await importCompletionScope(selection),
+    apply,
+    digest: raw.digest,
+    started,
+    budgetMs: options.budgetMs,
+  });
+}
+
+/**
+ * One call: a dry run advances reconciliation within the budget, then plans; an apply re-plans and
+ * records the approved digest's plan. Both the private operator route and the lane come here.
+ */
+export async function runImportCompletion(
+  db: HistoryDatabase,
+  call: {
+    selection: CompletionTerms;
+    scope: CompletionScope;
+    apply: boolean;
+    digest?: unknown;
+    started?: number;
+    budgetMs?: number;
+  },
+): Promise<Response> {
+  const { selection, scope, apply } = call;
+  const started = call.started ?? Date.now();
+  const budgetMs = call.budgetMs ?? reconcileBudgetMs;
   const reconciling = (ranges: number) =>
     Response.json(
       { status: "reconciling", progressWrites: true, ranges, totalRanges: reconcileRanges },
@@ -243,9 +284,10 @@ export async function handleImportCompletion(
       if (!step.complete || (step.computed && Date.now() - started >= budgetMs))
         return reconciling(step.ranges);
     }
-    const outcome = await settle(db, raw, selection, scope, apply);
+    const outcome = await settle(db, call.digest, selection, scope, apply);
     if (!(outcome instanceof ReconcileIncomplete)) return outcome;
-    if (outcome.ranges === 0) await resetReconcile(db, scope);
+    // Only a dry run starts reconciliation over; an apply writes nothing but the certificate.
+    if (outcome.ranges === 0 && !apply) await resetReconcile(db, scope);
     // A small source that grew since its last plan reconciles again within the same call; a large
     // one answers 202 rather than spend a second fence inside the session deadline.
     if (!apply && attempt === 0 && Date.now() - started < budgetMs / 4) continue;

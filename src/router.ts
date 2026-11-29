@@ -23,6 +23,7 @@ import { nativeSessionPath } from "./pool/native-contract.ts";
 import { tunnelPath } from "../clients/contracts/tunnel.ts";
 import { handleTunnel } from "./tunnel/host.ts";
 import { importRemovalPath } from "./pool/import-removal/paths.ts";
+import { importCompletionOpsPath } from "./pool/model-history/import-completion-ops-paths.ts";
 
 // Service bindings name the same gateways as the architecture.
 export const serviceArchitecture = {
@@ -258,7 +259,11 @@ async function routeRequest(
   if (pathname.startsWith("/share/v1/")) return handleShare(request, env);
   // Internal setup assertions are sent only through the private binding by the setup host.
   if (pathname.startsWith("/__setup/")) return Promise.resolve(notFoundPage());
-  if (pathname === nativeControlPath || pathname === importRemovalPath)
+  if (
+    pathname === nativeControlPath ||
+    pathname === importRemovalPath ||
+    pathname === importCompletionOpsPath
+  )
     return env.POOL_SERVICE.fetch(request);
   if (isPoolManagementPath(pathname)) {
     return Promise.resolve(
