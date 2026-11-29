@@ -48,6 +48,14 @@ export interface LoadInput {
   readonly clock?: Clock;
   /** The mock's own record of its sends. Without one, or unread, no call is in time. */
   readonly witness?: Witness;
+  /**
+   * The io probe's clock; wall time unless given. A test on a shared machine gives the loop
+   * thread's CPU time, so the scheduler holding the process off the CPU is not counted as the
+   * driver's own wait, while a block of the driver's loop still is. That clock misses a block
+   * spent asleep in a synchronous call (a sync write to a stalled disk, a spawnSync), which only
+   * the wall clock sees.
+   */
+  readonly ioProbeClock?: () => number;
 }
 
 export interface LoadRun {
@@ -105,7 +113,7 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
   const next = kindRotation(shape.mix);
   // How long an answer could have waited on the driver's own loop, measured for the whole run: a
   // wait there delays every clock read a timing depends on. The run starts once the probe answers.
-  const probe = await startIoProbe();
+  const probe = await startIoProbe(input.ioProbeClock);
   const started = clock.now();
   const end = started + shape.durationMs;
   // Aborted by the first non-pass, a worker's error or the budget's last call: no worker starts another.
