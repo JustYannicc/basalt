@@ -15,6 +15,8 @@ const Replacement = Schema.Struct({
   previous: SlotIdentity,
   replacement: SlotTarget,
   status: Schema.Literals(["reserved", "draining", "retired", "cancelled"]),
+  // Set on a cancel because the new row left, so it reads apart from a fleet disable's cancel.
+  left: Schema.optional(Schema.Literal(true)),
 });
 const pendingKey = "runtime-fleet-v1:replacement-pending";
 const key = (id: string) => `runtime-fleet-v1:replacement:${id}`;
@@ -99,6 +101,25 @@ export class RuntimeFleetReplacement {
         if (this.deps.drain) await this.deps.drain(record.previous);
         else await this.deps.state.drain(record.previous);
         await this.deps.storage.put(key(id), { ...record, status: "draining" });
+      } else if (record.status === "reserved" && !next) {
+        // Its row left before the old cell drained: held as unproven or abandoned and reclaimed,
+        // retired as never started, quarantined after it served, or cut by a promotion. Slot ids
+        // are never reused, so no row can carry its target again: the record ends here, the old
+        // cell idles out as any other and a new replacement can be planned. `plan` reserves the
+        // row in the same transaction as the record, so a reserved record with no row is never
+        // one still being planned.
+        await this.deps.storage.transaction(async (transaction) => {
+          const current = await this.inspect(id, transaction);
+          const left = !(await this.deps.state.inspect(transaction)).some((value) =>
+            sameTarget(value.target, record.replacement),
+          );
+          if (current?.status !== "reserved" || !left) return;
+          await transaction.put(key(id), { ...current, status: "cancelled", left: true });
+          await transaction.put(
+            pendingKey,
+            (await this.pending(transaction)).filter((value) => value !== id),
+          );
+        });
       }
     }
   }

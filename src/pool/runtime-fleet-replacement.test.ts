@@ -63,6 +63,7 @@ async function fixture() {
       },
       retired: async () => true,
       failed: async () => false,
+      abandon: async () => true,
     };
     cells.set(value.slotId, next);
     return next;
@@ -98,6 +99,9 @@ async function fixture() {
     },
     disable: () => {
       enabled = false;
+    },
+    advance: (ms: number) => {
+      now += ms;
     },
   };
 }
@@ -222,9 +226,53 @@ test("a planned replacement whose new row left unserved is cancelled, and the ol
   await f.state.startRefused(operation.replacement, { path: "start", rule: "unproven", reads: [] });
   await f.state.reclaimUnstarted(operation.replacement);
   await f.replacement.upkeep();
-  assert.equal((await f.replacement.inspect("replace"))?.status, "cancelled");
+  const cancelled = await f.replacement.inspect("replace");
+  assert.equal(cancelled?.status, "cancelled");
+  assert.equal(cancelled?.left, true);
   assert.equal(await f.replacement.keepReady(f.old), false);
   const again = await f.replacement.plan("again", f.old);
   assert.equal(again.status, "reserved");
   assert.notEqual(again.replacement.slotId, operation.replacement.slotId);
+});
+
+test("the controller's own start bound and abandon proof end a lost replacement cancelled after one start", async () => {
+  const f = await fixture();
+  f.fail();
+  const operation = await f.replacement.plan("replace", f.old);
+  const fleet = f.controller();
+  await fleet.upkeep();
+  await f.replacement.upkeep();
+  assert.equal((await f.replacement.inspect("replace"))?.status, "reserved");
+  f.advance(241_000);
+  await fleet.upkeep();
+  await fleet.upkeep();
+  await f.replacement.upkeep();
+  const rows = await f.state.inspect();
+  assert.equal(
+    rows.find((row) => row.target.slotId === operation.replacement.slotId),
+    undefined,
+  );
+  assert.equal((await f.replacement.inspect("replace"))?.status, "cancelled");
+  assert.equal(await f.replacement.keepReady(f.old), false);
+  assert.equal(f.starts(), 1);
+});
+
+test("a draining replacement whose new row left stays draining and retires with the old cell", async () => {
+  const f = await fixture();
+  const operation = await f.replacement.plan("replace", f.old);
+  const fleet = f.controller();
+  await fleet.upkeep();
+  await f.replacement.upkeep();
+  assert.equal((await f.replacement.inspect("replace"))?.status, "draining");
+  const identity = (await f.state.inspect()).find(
+    (row) => row.target.slotId === operation.replacement.slotId,
+  )!.identity!;
+  await f.state.quarantine(identity);
+  await f.state.reclaimQuarantined(identity);
+  await f.replacement.upkeep();
+  assert.equal((await f.replacement.inspect("replace"))?.status, "draining");
+  await fleet.upkeep();
+  await f.replacement.upkeep();
+  assert.equal(await f.state.released(f.old), true);
+  assert.equal((await f.replacement.inspect("replace"))?.status, "retired");
 });
