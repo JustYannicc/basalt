@@ -5,6 +5,7 @@ import {
   RuntimeCrashAuthorization,
   crashAuditKey,
   currentCrashCommand,
+  namesItsPool,
 } from "./runtime-crash-contract.ts";
 import {
   SlotRefused,
@@ -32,6 +33,7 @@ export async function crashOwnedRuntime(
     currentCrashCommand(command);
     const now = Date.now();
     if (
+      !namesItsPool(command) ||
       !sameControllerCode(command.controllerCode, code) ||
       command.identity.instanceId !== ctx.id.toString() ||
       command.identity.controllerId !== authorization.sibling.controllerId ||

@@ -4,7 +4,8 @@ import { Effect, Option, Result, Schema } from "effect";
 import type { PoolAccess } from "../pool-acceptance/types.ts";
 import type { ModelAuth, PoolAcceptanceClient } from "../pool-acceptance/client.ts";
 import { dependenciesFromEnvironment, dispatchInput } from "./environment.ts";
-import { quotaRefused, rootServes, runFleetAcceptance } from "./accept.ts";
+import { crashTrafficAccepted, quotaRefused, rootServes, runFleetAcceptance } from "./accept.ts";
+import { capReached, isCapReached, OwnTraffic, turnBudgets } from "./own-traffic.ts";
 import { poolWorkerName, type CloudflareAccess } from "./cloudflare.ts";
 import {
   inspectController,
@@ -14,8 +15,10 @@ import {
   UsageRollup,
   CaptureHours,
   type ControllerAccess,
+  type ReadSessions,
 } from "./controller.ts";
-import { crashReadyCell } from "./crash-cell.ts";
+import { crashReadyCell, testPoolPattern } from "./crash-cell.ts";
+import { testDeviceSecret } from "../release/acceptance-test-device-secret.ts";
 import { readEnd, type RuntimeEnd } from "../../src/pool/runtime-slots/container-end.ts";
 import {
   readFailure,
@@ -24,7 +27,7 @@ import {
 } from "../../src/pool/runtime-fleet/failure-record.ts";
 import { decodeReadySignals } from "../../src/pool/runtime-ready-signals.ts";
 import { RecoveryRecord } from "../../src/pool/runtime-slots/recovery-record.ts";
-import { describeError, FleetLaneRefused, redact, refuse } from "./errors.ts";
+import { describeError, FleetLaneRefused, redact, refuse, workerAnswer } from "./errors.ts";
 import {
   checkRetireRow,
   codeMismatch,
@@ -32,6 +35,7 @@ import {
   configureOperationId,
   disableFleet,
   handoverLeft,
+  refusedCode,
   retireRow,
   step,
   untilSettled,
@@ -66,11 +70,19 @@ export interface DispatchInput {
   ref: string;
   event: string;
 }
+/** The acceptance device: its assertion signs every model call and reads back its own usage. */
 export interface FleetAcceptance {
   client: PoolAcceptanceClient;
   credential: ModelAuth;
+  /**
+   * The test device's own pool, from its masked secret, present exactly when `access` is: the only
+   * pool a crash may cut. No input, env value, log line or output ever carries it.
+   */
+  pool?: string;
   model?: string;
-  /** Present only for a dedicated acceptance pool; absent, the lane never sends an owner token. */
+  /** Which device signs: the release's own, or the test pool's. */
+  device: "release" | "test";
+  /** Present only for the test pool of the acceptance identity; absent, no owner token is sent. */
   access?: PoolAccess;
 }
 export interface DispatchDependencies {
@@ -232,6 +244,39 @@ const needAcceptance = ({ acceptance }: DispatchDependencies) =>
   acceptance instanceof FleetLaneRefused ? Effect.fail(acceptance) : Effect.succeed(acceptance);
 
 /**
+ * A crash cuts calls, so it runs only on the test device of the acceptance identity, in that
+ * device's own pool. Nothing turns it on for the release's device, whose pool may hold people's work.
+ */
+const crashPool = (acceptance: FleetAcceptance) => {
+  if (acceptance.device !== "test")
+    return Effect.fail(
+      refuse(
+        "crash-needs-test-device",
+        "crash-cell runs only on the test pool's device; the release's device is never crashed.",
+        "Dispatch with device test once the test device is registered in its test pool.",
+      ),
+    );
+  if (acceptance.pool === undefined)
+    return Effect.fail(
+      refuse(
+        "test-device-not-acceptance",
+        `The test device (${testDeviceSecret}) is not the acceptance identity's, so its pool is not a test pool.`,
+        `Register the test device for the acceptance identity and update the ${testDeviceSecret} secret.`,
+      ),
+    );
+  // Its value is never echoed: it comes from a masked secret.
+  if (!testPoolPattern.test(acceptance.pool))
+    return Effect.fail(
+      refuse(
+        "test-pool-invalid",
+        `The test device's pool (${testDeviceSecret}) is not a real pool's id (app_ followed by 1 to 124 letters, digits, - or _); the crash may cut only that pool's calls.`,
+        `Register the test device in an app pool and update the ${testDeviceSecret} secret.`,
+      ),
+    );
+  return Effect.succeed(acceptance.pool);
+};
+
+/**
  * The GO is the gate. A model socket can outlive the isolate that took its lease, so the cell's own
  * read of its open connections is said plainly whenever it doesn't show the cell idle.
  */
@@ -242,7 +287,7 @@ const connectionWarning = (connections: number | null | undefined) =>
       ? `${connections} connections are open on this cell; the override may cut them`
       : "the connection read failed; nothing proves this cell is idle";
 
-const program = (input: DispatchInput, deps: DispatchDependencies) =>
+const program = (input: DispatchInput, deps: DispatchDependencies, retried: ReadSessions[]) =>
   Effect.gen(function* () {
     if (!modes.includes(input.mode as Mode))
       return yield* Effect.fail(
@@ -291,8 +336,17 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
           "Leave it empty for the default.",
         ),
       );
+    // Before anything is read, signed or sent.
+    if (mode === "crash-cell") yield* needAcceptance(deps).pipe(Effect.flatMap(crashPool));
     const worker = yield* poolWorkerName(deps.cloudflare);
-    const access = deps.controller(worker);
+    const access: ControllerAccess = {
+      ...deps.controller(worker),
+      // A read the pool never answered goes again on a fresh session; the run says each one.
+      sessions: (read) => {
+        retried.push(read);
+        deps.log(`read_sessions action=${read.action} sessions=${read.sessions} ok=${read.ok}`);
+      },
+    };
     const evidence: Record<string, unknown> = { controllerCode: access.code };
     // inspect and retire-check send nothing, so their probe waits out the controller's code handover
     // too, but only for what's left of it since the PoolWorker's latest deployment: the lane holds
@@ -338,7 +392,7 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
         ? work.pipe(Effect.mapError((failure) => ({ cause: describeError(failure), evidence })))
         : work;
     if (Result.isFailure(probe)) {
-      const failure = /slot_identity/u.test(describeError(probe.failure))
+      const failure = refusedCode(workerAnswer(probe.failure))
         ? codeMismatch(access)
         : probe.failure;
       return yield* keepingWait(Effect.fail(failure));
@@ -388,9 +442,7 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
       const acceptance =
         deps.acceptance instanceof FleetLaneRefused
           ? `refused (${deps.acceptance.reason})`
-          : deps.acceptance.access
-            ? "full"
-            : "device-only (no dedicated acceptance pool)";
+          : `${deps.acceptance.device} device, ${deps.acceptance.access ? "full" : "device-only (no owner token)"}`;
       deps.log(`acceptance=${acceptance}`);
       return { ...evidence, acceptance, ...(yield* keepingWait(read())) };
     }
@@ -420,18 +472,28 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
     if (mode === "bookmark")
       return { ...evidence, bookmark: yield* call(() => takeBookmark(access)) };
     const acceptance = yield* needAcceptance(deps);
-    const accept = () =>
+    const accept = (rootUsage = false) =>
       call(() =>
         runFleetAcceptance({
           ...acceptance,
           controller: () => inspectController(access),
           fleet: () => inspectFleet(access),
+          sleep: deps.sleep,
           log: deps.log,
+          rootUsage,
         }),
       );
-    if (mode === "accept") return { ...evidence, acceptance: yield* accept() };
+    // Mode accept changes nothing, so with no cell it still proves the root's usage. Configure-and-
+    // accept waits for a ready cell first and keeps requiring one.
+    if (mode === "accept") return { ...evidence, acceptance: yield* accept(true) };
     if (mode === "crash-cell") {
-      const catalog = yield* call(() => acceptance.client.modelCatalog(acceptance.credential));
+      const pool = yield* crashPool(acceptance);
+      const traffic = new OwnTraffic(
+        acceptance.client,
+        acceptance.credential,
+        turnBudgets.crashCell,
+      );
+      const catalog = yield* call(() => traffic.catalog());
       const model = acceptance.model ?? (catalog.ids.length === 1 ? catalog.ids[0]! : undefined);
       if (!model)
         return yield* Effect.fail(
@@ -441,24 +503,42 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
             "Set the acceptance model variable.",
           ),
         );
-      return {
-        ...evidence,
-        crash: yield* crashReadyCell({
-          controller: access,
-          go: input.go,
-          operator: "pool-fleet",
-          // Every fifth request is a streamed turn, so inference is proven, not only routing.
-          request: (index) =>
-            index % 5 === 0
-              ? acceptance.client.sendTurn(acceptance.credential, model, {
-                  id: crypto.randomUUID(),
-                  expectedRecords: 1,
-                })
-              : acceptance.client.modelCatalog(acceptance.credential),
+      // One served turn before anything else: a user at its cap stops the run here, before a kill.
+      yield* step("send", () => traffic.turn(model));
+      // The killed cell is gone after the crash, so its boot is known only from this read.
+      const before = yield* step("inspect", () => inspectFleet(access));
+      const crash = yield* crashReadyCell({
+        controller: access,
+        go: input.go,
+        operator: "pool-fleet",
+        // The controller lets the kill cut only this pool's calls.
+        pool,
+        // Every fifth request is a streamed turn, so inference is proven, not only routing.
+        // Past the turn budget, or once the user's cap answers, it reads the catalog instead:
+        // the cap is the user's, so its turn is no failed request.
+        request: (index) =>
+          index % 5 === 0 && traffic.turnsLeft(model) > 0
+            ? traffic.turn(model).catch((error: unknown) => {
+                if (isCapReached(error)) return traffic.catalog();
+                throw error;
+              })
+            : traffic.catalog(),
+        halted: () => (traffic.capped ? capReached() : undefined),
+        sleep: deps.sleep,
+        now: deps.now,
+      });
+      if (traffic.capped) return yield* capReached();
+      if (crash.status !== "proven") return { ...evidence, crash };
+      const ownTraffic = yield* step("inspect_after", () =>
+        crashTrafficAccepted({
+          traffic,
+          before,
+          controller: () => inspectController(access),
+          fleet: () => inspectFleet(access),
           sleep: deps.sleep,
-          now: deps.now,
         }),
-      };
+      );
+      return { ...evidence, crash: { ...crash, ownTraffic } };
     }
     // A rerun under the same GO only inspects, so another target would silently not apply. It is
     // refused here, before anything is sent.
@@ -511,9 +591,15 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
     );
     if (Result.isSuccess(attempt)) return { ...evidence, ...(yield* read()) };
     const cause = describeError(attempt.failure);
+    const couldNotTest = isCapReached(attempt.failure);
     if (!touched) {
       deps.log(`configure_and_accept status=failed before any send; the fleet is as it was`);
-      return yield* Effect.fail({ cause, rollback: { skipped: "nothing-sent" }, evidence });
+      return yield* Effect.fail({
+        cause,
+        couldNotTest,
+        rollback: { skipped: "nothing-sent" },
+        evidence,
+      });
     }
     // Every acceptance model refused for funding: Home's decision from the pool's accounts, which a
     // cell answers as the root would, so the permission stays in force, unproven, and the run fails
@@ -521,7 +607,7 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
     // fails to serve does (accept.ts).
     if (attempt.failure instanceof FleetLaneRefused && attempt.failure.reason === quotaRefused) {
       deps.log(
-        `configure_and_accept status=unproven; every acceptance model was refused for funding`,
+        `configure_and_accept status=unproven; the acceptance models were refused for funding`,
       );
       return yield* Effect.fail({
         cause,
@@ -539,6 +625,8 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
               : Effect.fail(error),
           ),
         );
+        // At the user's cap the root's turn would be refused too, and no turn follows the cap.
+        if (couldNotTest) return { disabled, root: { status: "not-tested" as const } };
         const root = yield* call(() =>
           rootServes({ ...acceptance, controller: () => inspectController(access), log: deps.log }),
         );
@@ -547,6 +635,7 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
     );
     return yield* Effect.fail({
       cause,
+      couldNotTest,
       rollback: Result.isSuccess(rollback)
         ? rollback.success
         : { failed: describeError(rollback.failure) },
@@ -556,11 +645,20 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
 
 export async function runPoolFleet(input: DispatchInput, deps: DispatchDependencies) {
   const startedAt = new Date(deps.now()).toISOString();
-  const outcome = await Effect.runPromise(Effect.result(program(input, deps)));
+  const retried: ReadSessions[] = [];
+  const outcome = await Effect.runPromise(Effect.result(program(input, deps, retried)));
   const secrets = [deps.cloudflare.accountId];
+  const readSessions = retried.length ? { readSessions: retried } : {};
   if (Result.isSuccess(outcome))
     return redact(
-      { mode: input.mode, go: input.go, startedAt, ok: true, result: outcome.success },
+      {
+        mode: input.mode,
+        go: input.go,
+        startedAt,
+        ok: true,
+        ...readSessions,
+        result: outcome.success,
+      },
       secrets,
     );
   const failure = outcome.failure;
@@ -571,22 +669,38 @@ export async function runPoolFleet(input: DispatchInput, deps: DispatchDependenc
     "cause" in failure &&
     ("rollback" in failure || "evidence" in failure)
       ? failure
-      : { cause: describeError(failure) };
-  return redact({ mode: input.mode, go: input.go, startedAt, ok: false, ...detail }, secrets);
+      : { cause: describeError(failure), couldNotTest: isCapReached(failure) };
+  return redact(
+    { mode: input.mode, go: input.go, startedAt, ok: false, ...readSessions, ...detail },
+    secrets,
+  );
 }
+
+const couldNotTest = (result: Awaited<ReturnType<typeof runPoolFleet>>) =>
+  !result.ok && "couldNotTest" in result && result.couldNotTest === true;
+
+/** Exit 4 matches the release's "could not test": not green, and nothing failed. */
+export const fleetExit = (result: Awaited<ReturnType<typeof runPoolFleet>>) =>
+  result.ok ? 0 : couldNotTest(result) ? 4 : 1;
 
 export function stepSummary(result: Awaited<ReturnType<typeof runPoolFleet>>) {
   const lines = [
     `## Pool fleet: ${modes.includes(result.mode as Mode) ? result.mode : "invalid mode"}`,
     "",
     `- GO: \`${goPattern.test(result.go) ? result.go : "none"}\``,
-    `- Outcome: ${result.ok ? "passed" : "**failed**"}`,
+    `- Outcome: ${result.ok ? "passed" : couldNotTest(result) ? "**could not test**: the acceptance device's user is at its cap" : "**failed**"}`,
   ];
   const bookmark =
     "result" in result
       ? (result.result as { bookmark?: { at?: unknown } } | undefined)?.bookmark
       : undefined;
   if (bookmark) lines.push(`- Controller storage bookmark taken at ${String(bookmark.at)}`);
+  if ("readSessions" in result && result.readSessions?.length)
+    lines.push(
+      `- Reads sent again because the pool never answered: ${result.readSessions
+        .map((read) => `${read.action} on ${read.sessions} sessions${read.ok ? "" : ", failed"}`)
+        .join("; ")}`,
+    );
   if (!result.ok && "cause" in result) lines.push(`- Cause: ${String(result.cause)}`);
   if (!result.ok && "rollback" in result)
     lines.push(`- Rollback: \`${JSON.stringify(result.rollback)}\``);
@@ -595,7 +709,7 @@ export function stepSummary(result: Awaited<ReturnType<typeof runPoolFleet>>) {
 
 if (import.meta.main) {
   const env = process.env;
-  let ok = false;
+  let exit = 1;
   try {
     const result = await runPoolFleet(dispatchInput(env), await dependenciesFromEnvironment(env));
     const output = env.POOL_FLEET_OUTPUT_DIRECTORY ?? "";
@@ -603,9 +717,9 @@ if (import.meta.main) {
     await writeFile(join(output, "result.json"), JSON.stringify(result, null, 2), { mode: 0o600 });
     if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, stepSummary(result));
     process.stdout.write(`ok=${result.ok}\n`);
-    ok = result.ok;
+    exit = fleetExit(result);
   } catch {
     process.stderr.write("Pool fleet result unavailable.\n");
   }
-  if (!ok) process.exitCode = 1;
+  if (exit) process.exitCode = exit;
 }
