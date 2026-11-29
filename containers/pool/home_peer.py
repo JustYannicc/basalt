@@ -8,7 +8,7 @@ import socket
 import threading
 from collections.abc import Callable
 
-from .home_peer_wire import CHUNK, WINDOW, PeerRefused, PeerWire
+from .home_peer_wire import CHUNK, WINDOW, PeerRefused, PeerWire, forwarding
 
 FIRST_PORT = 20000
 MAX_ORDINAL = 128
@@ -210,8 +210,9 @@ class HomePeers:
     def serve(self, local: socket.socket, ordinal: int) -> None:
         remote = None
         try:
+            forwarding(local)
             if ordinal == self.own_ordinal:
-                remote = socket.create_connection(("127.0.0.1", 8329), timeout=10)
+                remote = forwarding(socket.create_connection(("127.0.0.1", 8329), timeout=10))
                 remote.settimeout(None)
                 with self.lock:
                     if self.closed:
