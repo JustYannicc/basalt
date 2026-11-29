@@ -143,7 +143,7 @@ export async function runChecks({ origin, key, idleMs }: CheckOptions) {
 }
 
 /** The Home peer relay wire from the pool's side: credit-limited binary frames plus fin. */
-function tunnel(url: string) {
+export function tunnel(url: string) {
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
   let credit = 0;
@@ -179,6 +179,8 @@ function tunnel(url: string) {
     });
     socket.addEventListener("error", () => reject(new Error("tunnel error")));
   });
+  // A refusal check awaits only `closed`; a handshake that fails must not end the run unhandled.
+  opened.catch(() => {});
   const next = () => new Promise<void>((resolve) => waiters.push(resolve));
   return {
     opened,
