@@ -40,13 +40,18 @@ try {
     mkdirSync(output, { mode: 0o700 });
     const logs = join(temporary, "framework-rebuild-logs");
     mkdirSync(logs, { mode: 0o700 });
+    // Unset, each commit's own preparation picks the dependency install its production deploy
+    // made: release workflows never set the flag, so older sources install every lifecycle and
+    // newer ones omit the release-only runtimes.
+    const commandEnvironment = { ...process.env };
+    delete commandEnvironment.BASALT_CI_OMIT_RELEASE_DOWNLOADS;
     const execute = (command: string, args: string[], cwd: string) => {
       const log = openSync(join(logs, `${phase}.log`), "a", 0o600);
       try {
         const result = spawnSync(command, args, {
           cwd,
           stdio: ["ignore", log, log],
-          env: { ...process.env, BASALT_CI_OMIT_RELEASE_DOWNLOADS: "false" },
+          env: commandEnvironment,
         });
         if (result.status !== 0) throw new Error("framework command failed");
       } finally {

@@ -83,8 +83,6 @@ jobs:
     if: github.repository == 'JustYannicc/basalt'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      BASALT_CI_OMIT_RELEASE_DOWNLOADS: "true"
     steps:
       - uses: actions/checkout@v4
         with:
