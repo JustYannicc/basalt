@@ -1,0 +1,260 @@
+diff --git a/apps/hosted/server/src/implementation/account-observation-policy.ts b/apps/hosted/server/src/implementation/account-observation-policy.ts
+index fa02de4..6e8a381 100644
+--- a/apps/hosted/server/src/implementation/account-observation-policy.ts
++++ b/apps/hosted/server/src/implementation/account-observation-policy.ts
+@@ -8,12 +8,14 @@ import { AccessConflict } from "../contracts/resource-access.ts";
+ import { HostedExecutor } from "../contracts/executor.ts";
+ import {
+   accountAccess,
++  accountAccesses,
+   currentResourceAuthority,
+   lockCurrentActor,
+   policyDatabase,
+   type ResourceAuthority,
+ } from "./resource-policy.ts";
+ import { requireGroupSharing } from "./group-sharing.ts";
++import { inspectableAccounts } from "./proofs/account-access.ts";
+ 
+ const table = "hosted_account_observation_access";
+ const defaults: ObservationPolicy = {
+@@ -145,22 +147,73 @@ export const readObservationInspections = (
+   actor: ResourceAuthority,
+   accesses: ReadonlyMap<AccountId, { readonly canManage: boolean; readonly canUse: boolean }>,
+ ) =>
+-  Effect.gen(function* () {
+-    const ids = health
++  inspections(
++    health
+       .filter((entry) => entry.apps.some((app) => app.check?.displayStatus !== undefined))
+-      .map((entry) => entry.account);
++      .map((entry) => entry.account),
++    actor,
++    accesses,
++  );
++
++/**
++ * The accounts among `accounts` whose figures and state the caller may read: the observation read
++ * rule, beside what `inspectableAccounts` allows (use or manage, and an API token's own apps).
++ * Credit routing, routing decisions and account traffic use it.
++ */
++export const readableAccounts = (accounts: readonly AccountId[]) =>
++  Effect.gen(function* () {
++    const usable = yield* inspectableAccounts(accounts);
++    if (usable.length === 0) return [];
++    const actor = yield* currentResourceAuthority;
++    return yield* readableAmong(actor, yield* accountAccesses(usable, actor));
++  });
++
++/** {@link readableAccounts} for an actor and account policies already read, in their order. */
++export const readableAmong = (
++  actor: ResourceAuthority,
++  accesses: readonly {
++    readonly account: AccountId;
++    readonly canManage: boolean;
++    readonly canUse: boolean;
++  }[],
++) =>
++  inspections(
++    accesses.map((access) => access.account),
++    actor,
++    new Map(accesses.map((access) => [access.account, access] as const)),
++  ).pipe(
++    Effect.map((readable) =>
++      accesses.map((access) => access.account).filter((account) => readable.get(account) === true),
++    ),
++  );
++
++/** One read of the saved policies for `ids`: whether the actor may inspect each. */
++const inspections = (
++  ids: readonly AccountId[],
++  actor: ResourceAuthority,
++  accesses: ReadonlyMap<AccountId, { readonly canManage: boolean; readonly canUse: boolean }>,
++) =>
++  Effect.gen(function* () {
+     if (ids.length === 0) return new Map<AccountId, boolean>();
++    // Only an account the actor uses without managing it needs its read grant looked up.
++    const granting = ids.filter((account) => {
++      const access = accesses.get(account);
++      return access !== undefined && !access.canManage && access.canUse;
++    });
+     const sql = yield* policyDatabase;
+     const policies = new Map(
+-      (yield* sql`select account_id as account, read_audience, refresh_audience, revision
++      (granting.length === 0
++        ? []
++        : yield* sql`select account_id as account, read_audience, refresh_audience, revision
+     from hosted_account_observation_access where organization_id = ${actor.organization}
+-      and ${sql.in("account_id", ids)}`.pipe(
+-        Effect.flatMap(
+-          Schema.decodeUnknownEffect(
+-            Schema.Array(Schema.Struct({ account: AccountId, ...PolicyRow.fields })),
+-          ),
+-        ),
+-      )).map((row) => [row.account, row]),
++      and ${sql.in("account_id", granting)}`.pipe(
++            Effect.flatMap(
++              Schema.decodeUnknownEffect(
++                Schema.Array(Schema.Struct({ account: AccountId, ...PolicyRow.fields })),
++              ),
++            ),
++          )
++      ).map((row) => [row.account, row]),
+     );
+     const groups = [
+       ...new Set(
+diff --git a/apps/hosted/server/src/implementation/account-resets.ts b/apps/hosted/server/src/implementation/account-resets.ts
+index bcca298..a38328a 100644
+--- a/apps/hosted/server/src/implementation/account-resets.ts
++++ b/apps/hosted/server/src/implementation/account-resets.ts
+@@ -21,6 +21,7 @@ import {
+ } from "../contracts/account-resets.ts";
+ import { OrganizationForbidden } from "../contracts/organization.ts";
+ import { AccountGrants } from "./proofs/account-access.ts";
++import { requireObservationAccess } from "./account-observation-policy.ts";
+ import type { AccountProof } from "../contracts/account-grants.ts";
+ import { browserOnly } from "./access.ts";
+ import {
+@@ -52,6 +53,10 @@ const target = (
+     where o.id = ${actor.organization} and app.id = ${pool}`;
+     if (rows.length !== 1 || rows[0]?.owner !== actor.user)
+       return yield* new OrganizationForbidden();
++    // Resets are the account's figures: reading them follows the account's read rule, and
++    // spending one, which changes them for everyone who uses it, its refresh rule too. Either
++    // refusal is the one anyone else gets.
++    yield* requireObservationAccess(grant.account, spend);
+     const executor = yield* Effect.flatten(HostedExecutor);
+     let reference: string | undefined;
+     const membership = yield* nativePoolMembership(actor.organization, pool, executor).pipe(
+diff --git a/apps/hosted/server/src/implementation/account-traffic.ts b/apps/hosted/server/src/implementation/account-traffic.ts
+index 6e87796..f37da46 100644
+--- a/apps/hosted/server/src/implementation/account-traffic.ts
++++ b/apps/hosted/server/src/implementation/account-traffic.ts
+@@ -4,18 +4,19 @@ import { HttpApiBuilder } from "effect/http-api";
+ import { trafficTickHours, type AccountTraffic } from "../contracts/account-traffic.ts";
+ import { HostedApi } from "../contracts/api.ts";
+ import { HostedExecutor } from "../contracts/executor.ts";
+-import { inspectableAccounts } from "./proofs/account-access.ts";
++import { readableAccounts } from "./account-observation-policy.ts";
+ 
+ const hour = 3_600_000;
+ const week = 7 * 24 * hour;
+ 
+ /**
+- * The tool calls each named account served in the last 7 days, for those the caller may inspect.
+- * Each account is judged on its own, so one the caller may not see never hides the others.
++ * The tool calls each named account served in the last 7 days, for those whose figures the caller
++ * may read. Each account is judged on its own, so one the caller may not see never hides the
++ * others.
+  */
+ export const readAccountTraffic = (accounts: readonly AccountId[]) =>
+   Effect.gen(function* () {
+-    const visible = yield* inspectableAccounts([...new Set(accounts)]);
++    const visible = yield* readableAccounts([...new Set(accounts)]);
+     const executor = yield* Effect.flatten(HostedExecutor);
+     const now = yield* Clock.currentTimeMillis;
+     const current = Math.floor(now / hour) * hour;
+diff --git a/apps/hosted/server/src/implementation/organization-changes.ts b/apps/hosted/server/src/implementation/organization-changes.ts
+index ab2aa1b..9c19cda 100644
+--- a/apps/hosted/server/src/implementation/organization-changes.ts
++++ b/apps/hosted/server/src/implementation/organization-changes.ts
+@@ -1,6 +1,7 @@
+ import { AccountId, AppId } from "@executor-js/sdk/core";
+ import { accountAccesses, resourceAuthority, requireAppAccessAs } from "./resource-policy.ts";
+-import { Effect, Schema } from "effect";
++import { readableAmong } from "./account-observation-policy.ts";
++import { Data, Effect, Schema } from "effect";
+ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+ import { Authentication, Unauthorized } from "../contracts/auth.ts";
+ import { GroupDatabase } from "../contracts/groups.ts";
+@@ -31,6 +32,12 @@ export const organizationChangeKeys = ["accounts", "observations", "apps", "memb
+ export const sessionChangeKeys = [{ topic: "session", resource: "*" }];
+ const Params = Schema.Struct({ organization: OrganizationReference });
+ const Expires = Schema.Array(Schema.Struct({ expiresAt: Schema.Date }));
++/**
++ * Which watched accounts the caller may read has changed. Not a denial: the stream ends with a
++ * resync, and the client's next one watches the accounts they may read then.
++ */
++class TrafficWatchChanged extends Data.TaggedError("TrafficWatchChanged")<{}> {}
++
+ export const deniedChange = (error: unknown) =>
+   Schema.is(Unauthorized)(error) || Schema.is(OrganizationForbidden)(error);
+ 
+@@ -94,8 +101,10 @@ export const makeOrganizationChanges = () => {
+         Schema.isMaxLength(Math.max(0, maxTrafficWatchAccounts - pools.length * 4)),
+       ),
+     )([...new Set(query.getAll("account"))]);
+-    const authorizeResources = Effect.gen(function* () {
+-      if (pools.length === 0 && accounts.length === 0) return;
++    // Each watched account's traffic is its figures, so only an account the caller may read is
++    // watched; one they may only use is left out, as a refusal would say no more.
++    const resources = Effect.gen(function* () {
++      if (pools.length === 0 && accounts.length === 0) return [];
+       const actor = yield* resourceAuthority(identity.organization, identity.user);
+       yield* Effect.forEach(pools, (app) => requireAppAccessAs(actor, app, "read"), {
+         discard: true,
+@@ -106,8 +115,18 @@ export const makeOrganizationChanges = () => {
+         permitted.some((account) => !account.canUse && !account.canManage)
+       )
+         return yield* new OrganizationForbidden();
++      return accounts.length === 0 ? [] : yield* readableAmong(actor, permitted);
+     });
+-    yield* authorizeResources;
++    const watched = yield* resources;
++    // A watched account that stops being readable, or a requested one that becomes readable,
++    // ends the stream with a resync, so the next one watches exactly the readable accounts.
++    const authorizeResources = resources.pipe(
++      Effect.flatMap((readable) =>
++        readable.length === watched.length && watched.every((account) => readable.includes(account))
++          ? Effect.void
++          : Effect.fail(new TrafficWatchChanged()),
++      ),
++    );
+     // Slugs can move; this stream keeps checking the canonical scope it subscribed to.
+     const authorize = Effect.gen(function* () {
+       const latest = yield* organizationChangeAuthority(headers, identity.organization);
+@@ -134,7 +153,7 @@ export const makeOrganizationChanges = () => {
+               ...source,
+               keys: [
+                 ...source.keys,
+-                ...accounts.map((account) => ({
++                ...watched.map((account) => ({
+                   topic: "account-traffic",
+                   resource: account,
+                 })),
+diff --git a/apps/hosted/server/src/implementation/pool-usage-series-accounts.ts b/apps/hosted/server/src/implementation/pool-usage-series-accounts.ts
+index 1ccb777..b4349d4 100644
+--- a/apps/hosted/server/src/implementation/pool-usage-series-accounts.ts
++++ b/apps/hosted/server/src/implementation/pool-usage-series-accounts.ts
+@@ -4,6 +4,7 @@ import { SqlClient } from "effect/sql";
+ import { HostedExecutor } from "../contracts/executor.ts";
+ import { OrganizationForbidden } from "../contracts/organization.ts";
+ import { inspectableAccounts } from "./proofs/account-access.ts";
++import { readableAccounts } from "./account-observation-policy.ts";
+ import { nativePoolMembership, sharedPoolMembership } from "./pool-membership.ts";
+ import { policyDatabase } from "./resource-policy.ts";
+ import { historyReadPhase } from "./pool-history-read-phase.ts";
+@@ -26,6 +27,15 @@ const inspectable = (accounts: readonly AccountId[]) =>
+         ),
+       );
+ 
++/** The accounts the caller may read the figures of; routing tells nothing about any other. */
++const readable = (accounts: readonly AccountId[]) =>
++  accounts.length === 0
++    ? Effect.succeed(new Set<AccountId>())
++    : readableAccounts(accounts).pipe(
++        Effect.map((ids) => new Set<AccountId>(ids)),
++        Effect.catchTag("OrganizationForbidden", () => Effect.succeed(new Set<AccountId>())),
++      );
++
+ const digest = async (value: string) => {
+   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+@@ -150,7 +160,7 @@ export const creditRoutingAccounts = (pool: {
+       ...new Map(membership.accounts.map((account) => [account.account, account])).values(),
+     ];
+     if (accounts.length > 500) return yield* new StorageError();
+-    const allowed = yield* inspectable(accounts.map((account) => account.account));
++    const allowed = yield* readable(accounts.map((account) => account.account));
+     return yield* Effect.forEach(accounts, (account) =>
+       Effect.gen(function* () {
+         if (account.homeReference === null || !allowed.has(account.account)) return [];
