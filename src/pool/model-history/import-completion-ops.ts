@@ -81,8 +81,11 @@ function causeOf(error: unknown) {
   for (let item = error, depth = 0; item !== undefined && depth < 4; depth++) {
     const timeout = historyTimeoutReason(item);
     if (timeout) return { cause: "timeout" as const, timeout };
+    // A Postgres error carries its severity beside its SQL state; a socket error's code is no class.
     const code =
-      typeof item === "object" && item !== null && "code" in item ? item.code : undefined;
+      typeof item === "object" && item !== null && "severity" in item && "code" in item
+        ? item.code
+        : undefined;
     if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code))
       return { cause: "database" as const, sqlStateClass: code.slice(0, 2) };
     if (item instanceof SyntaxError) return { cause: "decode" as const };

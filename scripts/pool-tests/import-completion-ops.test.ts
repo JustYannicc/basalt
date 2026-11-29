@@ -351,15 +351,33 @@ test("each call reads a bounded share of the history table, however large the so
       ])
     ).rows.map((row) => String(row.id));
     const perCall: number[] = [];
+    const shape: { ranges: number; statements: number }[] = [];
     let before = await historyReads(db);
-    // One range per call, every call in this test's own session so its reads can be counted.
+    let statements = 0;
+    const stored = async () =>
+      Number(
+        (await db.query("SELECT count(*)::int AS n FROM basalt_model_import_reconcile")).rows[0]!.n,
+      );
+    let storedBefore = 0;
+    // Every call in this test's own session, so its reads and range statements can be counted.
+    const counted: HistoryDatabase = {
+      query: (text, values) => {
+        if (/FROM basalt_model_requests\s+WHERE pool=\$1 AND source=\$2 AND id >= \$3/.test(text))
+          statements++;
+        return db.query(text, values);
+      },
+    };
     const ops = lane(schema, {
       budgetMs: 0,
-      session: (work) => work(db),
+      session: (work) => work(counted),
       afterCall: async () => {
         const now = await historyReads(db);
         perCall.push(now - before);
         before = now;
+        const ranges = await stored();
+        shape.push({ ranges: ranges - storedBefore, statements });
+        storedBefore = ranges;
+        statements = 0;
       },
     });
     const plan = await ops.run("migrate", "dry-run", await requestFor(ids));
@@ -369,6 +387,11 @@ test("each call reads a bounded share of the history table, however large the so
     // table's lowest and highest IDs. None of it grows with the source.
     const bound = 2 * Math.ceil(size / reconcileRanges) + 16 * 16 * 4;
     assert.ok(perCall.length > reconcileRanges);
+    // At production's estimated size: one range per call, read in 16 statements; the plan reads none.
+    assert.deepEqual(
+      [...new Set(shape.map((call) => `${call.ranges}:${call.statements}`))].sort(),
+      ["0:0", "1:16"],
+    );
     assert.ok(
       perCall.every((rows) => rows <= bound),
       `largest call read ${Math.max(...perCall)} rows, bound ${bound}`,
@@ -442,13 +465,23 @@ test("a call the pool cannot answer says why, where and after how long, in fixed
     const database = lane(schema, {
       session: () =>
         Promise.reject(
-          Object.assign(new Error("terminating connection, host db.example"), { code: "57P01" }),
+          Object.assign(new Error("terminating connection, host db.example"), {
+            code: "57P01",
+            severity: "FATAL",
+          }),
         ),
     });
     const failed = await refusal(database.run("inventory", "dry-run", request));
     assert.equal(failed.completion?.cause, "database");
     assert.equal(failed.completion?.sqlStateClass, "57");
     assert.ok(!JSON.stringify(failed).includes("example"));
+    // A socket's error code is not a SQL state.
+    const socket = lane(schema, {
+      session: () => Promise.reject(Object.assign(new Error("write EPIPE"), { code: "EPIPE" })),
+    });
+    const broken = await refusal(socket.run("inventory", "dry-run", request));
+    assert.equal(broken.completion?.cause, "other");
+    assert.equal(broken.completion?.sqlStateClass, undefined);
   });
 });
 

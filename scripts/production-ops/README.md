@@ -212,9 +212,16 @@ the earlier import's manifest as the proof requires.
   Progress is kept between runs; dispatching the same dry run again continues it.
   The run succeeds only with a plan an apply can record. Otherwise it fails and
   names each value that differs, with the expected and observed counts or digests.
-  Reconciling reads every history row once, range by range, and the first call,
-  the plan and the apply each count the whole source from its index, so on the
-  smallest database size run it in a quiet hour.
+  Reconciling reads every history row once: each call reads at most one of the
+  256 ID-prefix ranges (1/256 of the whole table, every source), in statements
+  of about a thousand rows. No call counts the source. The plan and the apply
+  read only the stored ranges and a change mark. On the smallest database size
+  run it in a quiet hour.
+  It refuses with `table_too_large` before reading when the table is estimated
+  past the size one range per call can read, and with `unguarded` while the usage
+  rollup's insert trigger, which keeps the change mark, is missing or not enabled
+  for every session. A call the pool cannot answer names its cause, phase and
+  elapsed time in `failure.json` and in the run's error line.
 - `mode=apply` takes `source_run` set to that dry run, `plan_sha256` set to its
   `planSha256` and `go` exactly `GO <plan_sha256>`. It re-plans under an advisory
   lock in one REPEATABLE READ transaction, refuses when the plan changed, writes

@@ -8,10 +8,13 @@ export const reconcileRanges = bounds.length - 1;
 type Scope = { pool: string; source: string };
 
 /**
- * About this many rows per statement: a range is read in as many equal ID-prefix sub-ranges as its
- * share of the table's estimated size needs, so each statement stays far inside its 5 s bound.
+ * At most about this many rows per statement: a range is read in as many equal ID-prefix sub-ranges
+ * (16 per extra hex digit) as its share of the table's estimated size needs, so each statement
+ * stays far inside its 5 s bound. Up to `maxTableRows` that is 16 statements of at most ~1,400.
  */
-const statementRows = 1_000;
+const statementRows = 2_000;
+/** What one cold range costs, as measured below; the pacing assumes it before it has seen one. */
+const coldRowsPerSecond = 1_900;
 /**
  * One range is 1/256 of the whole table, every source, and its rows are fetched from the heap at
  * random by primary key. Measured cold at production size on the smallest database size with
@@ -20,7 +23,7 @@ const statementRows = 1_000;
  * reads, instead of failing in the middle; a range then needs a cheaper read, not a longer call.
  */
 export const maxTableRows = 5_800_000;
-/** Memory bound for one range's IDs in the Worker: about 65 bytes each. */
+/** Memory bound for one range's IDs in the Worker: about 65 bytes each, so at most about 3 MB. */
 const maxRangeRows = 2 * Math.ceil(maxTableRows / 256);
 
 /** The table holds more rows than one range can be read in, inside a call, with room. */
@@ -69,10 +72,11 @@ async function readRange(db: HistoryDatabase, scope: Scope, index: number, table
   let first: string | null = null,
     last: string | null = null;
   for (const [low, high] of subRanges(index, tableRows)) {
+    // The limit bounds memory even when the table's statistics are stale or missing.
     const { rows } = await db.query(
       `SELECT id::text AS id, timestamp_exact AS at FROM basalt_model_requests
-      WHERE pool=$1 AND source=$2 AND id >= $3 AND id < $4`,
-      [scope.pool, scope.source, low, high],
+      WHERE pool=$1 AND source=$2 AND id >= $3 AND id < $4 LIMIT $5`,
+      [scope.pool, scope.source, low, high, maxRangeRows + 1 - ids.length],
     );
     for (const row of rows) {
       const id = String(row.id),
@@ -143,9 +147,12 @@ export async function inLimitedTransaction<T>(
  * every inserted row inside the inserting transaction, in every session, replica-mode imports
  * included, so a snapshot sees the rows and the mark move together. History rows are append-only
  * (UPDATE, DELETE and TRUNCATE are refused by trigger), so an equal mark means no row was added
- * since the first range was read, and the table's rewrite counter turns a bypassed trigger, or a
- * stats reset, into stale. A recompute of an hour can move the mark without an insert; that only
- * starts reconciliation over. The source's exact count is the stored ranges' sum.
+ * since the first range was read; the table's update and delete counter, read from statistics,
+ * also turns a bypassed rewrite trigger into stale. A recompute of an hour can move the mark
+ * without an insert; that only starts reconciliation over. The source's exact count is the stored
+ * ranges' sum. Not seen: the database owner's own DDL, such as an insert aimed at one partition
+ * directly (the parent's statement trigger does not fire), disabling the trigger around an insert
+ * between two reads, or truncating or detaching a partition. No product path does any of these.
  */
 async function changeMark(db: HistoryDatabase, scope: Scope) {
   const trigger = await db.query(
@@ -174,8 +181,6 @@ async function changeMark(db: HistoryDatabase, scope: Scope) {
  */
 export async function reconcileStep(db: HistoryDatabase, scope: Scope, budgetMs: number) {
   const started = Date.now();
-  const tableRows = await estimatedRows(db);
-  if (tableRows > maxTableRows) throw new ReconcileTooLarge();
   const stored = (
     await db.query(
       `SELECT range_index, fence::text AS fence, rewrites::text AS rewrites
@@ -191,11 +196,16 @@ export async function reconcileStep(db: HistoryDatabase, scope: Scope, budgetMs:
         () => changeMark(db, scope),
       );
   const done = new Set(stored.map((row) => Number(row.range_index)));
+  if (done.size === reconcileRanges) return { computed: 0, ranges: done.size, complete: true };
+  // Only before a range is read: a table that grew after the last range still plans.
+  const tableRows = await estimatedRows(db);
+  if (tableRows > maxTableRows) throw new ReconcileTooLarge();
+  // The next range is assumed as slow as the slowest so far, and never faster than a cold one.
   let computed = 0,
-    lastRangeMs = 0;
+    slowestRangeMs = (tableRows / reconcileRanges / coldRowsPerSecond) * 1000;
   for (let index = 0; index < reconcileRanges; index++) {
     if (done.has(index)) continue;
-    if (computed && Date.now() - started + lastRangeMs > budgetMs) break;
+    if (computed && Date.now() - started + slowestRangeMs > budgetMs) break;
     const rangeStarted = Date.now();
     // One snapshot for the range's sub-ranges and its stored row.
     await inLimitedTransaction(
@@ -222,7 +232,7 @@ export async function reconcileStep(db: HistoryDatabase, scope: Scope, budgetMs:
         );
       },
     );
-    lastRangeMs = Date.now() - rangeStarted;
+    slowestRangeMs = Math.max(slowestRangeMs, Date.now() - rangeStarted);
     done.add(index);
     computed++;
   }
