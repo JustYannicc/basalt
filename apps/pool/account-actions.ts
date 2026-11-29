@@ -78,7 +78,11 @@ export const clearCooldown = mutation(
  * Reading an account's resets follows the account's own read rule, as the pool view does: pool
  * ownership alone doesn't make an account's figures the owner's to read.
  */
-async function readableAccount(ctx: Context, id: string): Promise<Refusal | null> {
+async function readableAccount(
+  ctx: Context,
+  id: string,
+  outcome = "its resets aren't shown",
+): Promise<Refusal | null> {
   const seen = await accountAsSeen(ctx, id);
   if (!seen.ok) return seen;
   if (!withheldFromViewer(seen.value)) return null;
@@ -86,8 +90,8 @@ async function readableAccount(ctx: Context, id: string): Promise<Refusal | null
     ok: false,
     error: "not_readable",
     message: seen.value.viewUnavailable
-      ? "This account couldn't be read on the last check, so its resets aren't shown."
-      : "You may not read this account, so its resets aren't shown.",
+      ? `This account couldn't be read on the last check, so ${outcome}.`
+      : `You may not read this account, so ${outcome}.`,
   };
 }
 type Refusal = Extract<Result<never>, { ok: false }>;
@@ -117,10 +121,39 @@ export const resetAttempt = query(
   },
   async (ctx: Context, { id }) => resetAttemptAsSeen(ctx, id),
 );
+/**
+ * Spending follows the account's read rule too. The gate runs before the pool is asked, so for an
+ * account the caller may not read every credit id, and every state the account is in, gets the
+ * same refusal; and without a credit id they may read, a spend there would be blind anyway.
+ */
+export async function useResetAsSeen(
+  ctx: Context,
+  input: {
+    readonly id: string;
+    readonly creditId: string;
+    readonly requestId: string;
+    readonly kind?: string | undefined;
+    readonly scope?: { readonly kind: string; readonly id?: string | undefined } | undefined;
+  },
+) {
+  const { id, creditId, requestId, kind, scope } = input;
+  return (
+    (await readableAccount(ctx, id, "its resets can't be spent")) ??
+    control<ResetResult>(ctx, path(id, "resets/use"), {
+      method: "POST",
+      body: {
+        creditId,
+        requestId,
+        ...(kind === undefined ? {} : { kind }),
+        ...(scope === undefined ? {} : { scope }),
+      },
+    })
+  );
+}
 export const useReset = mutation(
   {
     description:
-      "Spend the selected banked reset. Read resetCredits first, and copy the chosen credit's kind and scope here: the pool then refuses, unspent, a credit of any other kind, so a weekly reset is never spent as a model's or the other way round. Supply a fresh UUID requestId for one intended spend and reuse it unchanged for every retry. If the outcome is unknown, never start another spend. Confirmed redemptions retain separate cooldown-cleared and usage-refresh-queued results. Only the pool owner can do this.",
+      "Spend the selected banked reset. Read resetCredits first, and copy the chosen credit's kind and scope here: the pool then refuses, unspent, a credit of any other kind, so a weekly reset is never spent as a model's or the other way round. Supply a fresh UUID requestId for one intended spend and reuse it unchanged for every retry. If the outcome is unknown, never start another spend. Confirmed redemptions retain separate cooldown-cleared and usage-refresh-queued results. Only the pool owner can do this, and only for an account they may read.",
     approval: always(),
     input: object({
       id: string({ minLength: 1 }),
@@ -130,14 +163,5 @@ export const useReset = mutation(
       scope: object({ kind: string(), id: string().optional() }).optional(),
     }),
   },
-  async (ctx: Context, { id, creditId, requestId, kind, scope }) =>
-    control<ResetResult>(ctx, path(id, "resets/use"), {
-      method: "POST",
-      body: {
-        creditId,
-        requestId,
-        ...(kind === undefined ? {} : { kind }),
-        ...(scope === undefined ? {} : { scope }),
-      },
-    }),
+  async (ctx: Context, input) => useResetAsSeen(ctx, input),
 );

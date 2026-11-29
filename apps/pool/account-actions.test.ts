@@ -6,7 +6,9 @@ import {
   refreshAsSeen,
   resetAttemptAsSeen,
   resetCreditsAsSeen,
+  useResetAsSeen,
 } from "./account-actions.ts";
+import { control } from "./control.ts";
 import type { Account, PoolView } from "./contract.ts";
 
 /** The pool's own copy of an account: every figure, as the Worker answers a refresh with it. */
@@ -50,8 +52,46 @@ const native = (id: string) =>
  */
 /** The pool's reset routes this context asked, so a refusal can be shown to ask nothing. */
 let asked: string[] = [];
+/** The pool's own answers to a spend, by the state of the account it's asked about. */
+const spends: Record<string, { readonly status: number; readonly body: unknown }> = {
+  "a reset already pending": {
+    status: 409,
+    body: {
+      error: "invalid_query",
+      message:
+        "The previous reset outcome is unknown. Retry with its original request id before starting another reset.",
+    },
+  },
+  "a sign-in the provider refuses": {
+    status: 503,
+    body: {
+      error: "backend_unavailable",
+      message: "The pool backend is unavailable. Try again later.",
+    },
+  },
+  "the account at its limit, with a grant the caller holds": {
+    status: 200,
+    body: {
+      requestId: "request-1",
+      outcome: "reset",
+      cooldownCleared: true,
+      usageRefreshQueued: true,
+    },
+  },
+  "the account not at its limit, with a grant the caller holds": {
+    status: 409,
+    body: { error: "invalid_query", message: "This reset cannot be used right now." },
+  },
+  "no such credit": {
+    status: 404,
+    body: { error: "not_found", message: "This reset credit is no longer available." },
+  },
+};
+let spend = spends["no such credit"]!;
+/** What the last spend sent the pool. */
+let spentWith: unknown;
 /** What the pool answers a cooldown clear with: whether there was one to clear, or a failure. */
-let cooldown: boolean | "fails" | "gone" = true;
+let cooldown: boolean | "fails" | "gone" | "not owner" = true;
 function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers") {
   asked = [];
   // The pool's copy is an older reading than the refresh's, so an answer shows which it came from.
@@ -96,6 +136,11 @@ function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers
       if (refresh && init?.method === "POST") return Response.json(raw(refresh[1]!));
       if (/\/accounts\/[^/]+\/cooldown\/clear$/.test(path) && init?.method === "POST") {
         asked.push(path);
+        if (cooldown === "not owner")
+          return Response.json(
+            { error: "not_owner", message: "Only the pool owner can use this endpoint." },
+            { status: 403 },
+          );
         if (cooldown === "fails")
           return Response.json(
             { error: "backend_unavailable", message: "The pool backend is unavailable." },
@@ -108,6 +153,11 @@ function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers
             { status: 404 },
           );
         return Response.json({ cleared: cooldown });
+      }
+      if (/\/accounts\/[^/]+\/resets\/use$/.test(path) && init?.method === "POST") {
+        asked.push(path);
+        spentWith = JSON.parse(String(init.body));
+        return Response.json(spend.body, { status: spend.status });
       }
       if (/\/accounts\/[^/]+\/resets$/.test(path)) {
         asked.push(path);
@@ -228,4 +278,59 @@ test("clearing the cooldown of an account the caller may not read answers the sa
   cooldown = true;
   const outside = await clearCooldownAsSeen(member(), "z");
   assert.deepEqual(outside.ok === false && outside.error, "not_found");
+});
+
+// Spending follows the account's read rule: for an account the caller may not read, one refusal
+// whatever its state, and the spend route is never asked, so neither its answer nor its time can
+// depend on that state.
+const spendOf = (id: string) => ({ id, creditId: "credit-1", requestId: "request-1" });
+const refusedSpend = JSON.stringify({
+  ok: false,
+  error: "not_readable",
+  message: "You may not read this account, so its resets can't be spent.",
+});
+for (const [state, answer] of Object.entries(spends))
+  test(`a spend for an account the caller may not read is refused the same with ${state}`, async () => {
+    spend = answer;
+    assert.equal(JSON.stringify(await useResetAsSeen(member(), spendOf("b"))), refusedSpend);
+    assert.deepEqual(asked, []);
+  });
+
+test("a spend for an account the caller may read answers as the pool does, as before", async () => {
+  for (const answer of Object.values(spends)) {
+    spend = answer;
+    const ctx = member();
+    const before = await control(ctx, "/accounts/a/resets/use", {
+      method: "POST",
+      body: { creditId: "credit-1", requestId: "request-1" },
+    });
+    const now = await useResetAsSeen(member(), spendOf("a"));
+    assert.deepEqual(now, before);
+    assert.equal(asked.length, 1);
+  }
+});
+
+test("a spend for an account the caller may read sends the pool the credit's kind and scope", async () => {
+  spend = spends["the account at its limit, with a grant the caller holds"]!;
+  await useResetAsSeen(member(), {
+    ...spendOf("a"),
+    kind: "weekly",
+    scope: { kind: "account" },
+  });
+  assert.deepEqual(spentWith, {
+    creditId: "credit-1",
+    requestId: "request-1",
+    kind: "weekly",
+    scope: { kind: "account" },
+  });
+});
+
+// A refusal about the caller says nothing about the account, so it comes back as it is.
+test("a cooldown clear refused for the caller says so, for any account", async () => {
+  cooldown = "not owner";
+  for (const id of ["a", "b"]) {
+    const answer = await clearCooldownAsSeen(member(), id);
+    assert.deepEqual(answer.ok === false && answer.error, "not_owner");
+  }
+  cooldown = true;
 });
