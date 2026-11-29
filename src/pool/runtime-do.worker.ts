@@ -1,5 +1,7 @@
-import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
 import { DurableObject } from "cloudflare:workers";
 import { RuntimeEndpoint, type EndpointEnvironment } from "./runtime-slots/endpoint.ts";
 import { runtimeCallerSignal, runtimeRequest } from "./runtime-slots/transport.ts";
@@ -24,7 +26,7 @@ export class PoolRuntime extends DurableObject<EndpointEnvironment> {
       env,
       "runtime",
       {
-        candidate: productionOpsRelease,
+        candidate: poolWorkerCandidate,
         workerInput: poolWorkerRevision,
       },
       nativeResponse,

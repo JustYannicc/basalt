@@ -16,10 +16,13 @@ const target = {
   workerInput: "b".repeat(64),
   imageHash: "1234abcd",
 };
+// The upload the fixture deployment serves; a ready controller runs the same one.
+const upload = "11111111-1111-4111-8111-111111111111";
 const ready = {
   ...target,
   desiredRevisionMatch: true,
   instanceId: "c".repeat(64),
+  version: upload,
   bootId: "fixture-boot",
   readyAt: Date.now(),
 };
@@ -140,6 +143,11 @@ function fixture(directory: string) {
     }
   `,
   );
+  // The serving version read, offline: the fixture deployment serves one upload at 100%.
+  writeFileSync(
+    join(directory, "version.mjs"),
+    `export const servedVersion = () => async () => ${JSON.stringify(upload)};\n`,
+  );
   const preload = join(directory, "preload.mjs");
   writeFileSync(
     preload,
@@ -151,6 +159,7 @@ function fixture(directory: string) {
         return {url: pathToFileURL(${JSON.stringify(join(directory, "receipt.mjs"))}).href, shortCircuit: true};
       if (specifier === "./database-budget-command.ts") return {url: pathToFileURL(${JSON.stringify(join(directory, "command.mjs"))}).href, shortCircuit: true};
       if (specifier === "wrangler") return {url: pathToFileURL(${JSON.stringify(bridge)}).href, shortCircuit: true};
+      if (specifier === "./database-budget-version.ts") return {url: pathToFileURL(${JSON.stringify(join(directory, "version.mjs"))}).href, shortCircuit: true};
       if (specifier === "pg") return {url: pathToFileURL(${JSON.stringify(driver)}).href, shortCircuit: true};
       return next(specifier, context);
     }});
