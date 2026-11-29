@@ -153,7 +153,13 @@ test("a release that reaches a start's endpoint before the controller hands over
   const s = await stuckFleet(context, { demand: 1 });
   // The platform resets the endpoint object onto the release first; the controller still runs the
   // code before it, as when its own handover is still draining.
-  const start = await startAcrossRelease(s, { replace: () => s.f.ctx.abort("platform reset") });
+  const start = await startAcrossRelease(s, {
+    replace: () => {
+      const reset = s.f.ctx.abort;
+      assert.ok(reset, "the fixture's object can't be reset");
+      reset("platform reset");
+    },
+  });
   start.healthy();
   let row = await s.pass();
   assert.notEqual(row?.phase, "quarantined", "quarantined while the controller hadn't handed over");

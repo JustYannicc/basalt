@@ -28,6 +28,7 @@ import type { Snapshot } from "./plan-summary.ts";
 import { resolvePathFlags } from "./entry-paths.ts";
 import { assignEnvironment } from "./process-env.ts";
 import { failureReport, progressTracker } from "./public-report.ts";
+import { planIdentityLine } from "./identity-line.ts";
 import { isRehearsalStage } from "./rehearsal-stage.ts";
 import { safeJson } from "./safe-json.ts";
 import { readOnlyRun, stageRowsOf, wireConfigFor, wireHolds } from "./wire-config.ts";
@@ -868,17 +869,9 @@ try {
           yield* Effect.promise(() =>
             summary(["Why the rows plan:", ...reasons.map((reason) => `- ${reason}`)].join("\n")),
           );
-          // Which identity the pool Worker has, content or the commit fallback, in every plan.
-          const { poolWorkerIdentityLine } = yield* Effect.promise(
-            () => import("../pool-worker-revision.ts"),
-          );
-          const identity = (() => {
-            try {
-              return poolWorkerIdentityLine(root);
-            } catch {
-              return "Pool Worker identity: could not be read for this plan.";
-            }
-          })();
+          // Which identity the pool Worker has, content or the commit fallback, in every plan. It
+          // never rejects, so it can't change the digest, rows or outcome computed above.
+          const identity = yield* Effect.promise(() => planIdentityLine(root));
           yield* Effect.promise(() => summary(identity));
           return { snapshot, digest, planned };
         }
