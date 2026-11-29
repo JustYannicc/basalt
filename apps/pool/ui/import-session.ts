@@ -10,6 +10,17 @@ export type ImportPhase =
   | "paused"
   | "complete"
   | "error";
+/** An import in flight or interrupted: the page keeps showing it until it ends. */
+export const importActive = (phase: ImportPhase) =>
+  phase === "previewing" || phase === "importing" || phase === "paused" || phase === "error";
+
+/**
+ * Where a manager sees the import line: while an import runs, on every page; otherwise only on
+ * History, where imported records land. The App tab keeps the approved mock's top.
+ */
+export const importLine = (phase: ImportPhase, page: "app" | "history") =>
+  importActive(phase) ? "progress" : page === "history" ? "offer" : null;
+
 export interface ImportProgress {
   phase: ImportPhase;
   label: string;

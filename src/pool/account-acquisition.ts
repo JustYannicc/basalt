@@ -36,11 +36,14 @@ interface Attempt {
   session?: string;
   /** The image the start proved carries the session proxy. */
   image?: string;
+  /** A direct start whose host said its owner has no rules (hasRules:false). */
+  ruleless?: true;
 }
 /** The route side of a sign-in; absent where routing isn't wired. */
 export interface SignInRoutes {
   beginSignIn(session: string, route: { routeId: string; owner: string }): Promise<void>;
   settleSignIn(session: string, references: readonly string[]): Promise<void>;
+  settleRuleless(references: readonly string[]): Promise<void>;
   /**
    * The one image every runtime that can take a sign-in call runs, or null when they disagree.
    * Any of them may receive the callback, so one Home's word for the session proxy speaks for all
@@ -173,6 +176,7 @@ export class HomeAccountAcquisitions {
           before,
           ...(text(value.reconnect) ? { reconnect: String(value.reconnect) } : {}),
           ...(route && image ? { route, session, image } : {}),
+          ...(route === null && value.hasRules === false ? { ruleless: true as const } : {}),
         };
         attempts[session] = attempt;
         // An uncertain start is retained and refused; repeating it could create another credential.
@@ -503,6 +507,9 @@ export class HomeAccountAcquisitions {
           attempt.result?.state === "connected" ? homeReferences(attempt.result.ref) : [],
         ),
       );
+    const saved = attempt.result?.state === "connected" ? attempt.result.ref : undefined;
+    if (attempt.ruleless && saved && this.routes)
+      await acquisitionStep("state", () => this.routes!.settleRuleless(homeReferences(saved)));
     await acquisitionStep("attribution", () =>
       this.attribution.settle(attempt.marker, attempt.observed ?? []),
     );

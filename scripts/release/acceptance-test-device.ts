@@ -20,52 +20,23 @@ import { brand } from "../../brand.ts";
 import { nativeControlPath, nativeControlPrefix } from "../../src/pool/native-contract.ts";
 import { setupTtl, signIntent } from "../../src/pool/setup-links.ts";
 import { hostAssertionTtlMs, isSigningKey, signEnvelope } from "../../src/pool/token.ts";
-import { AcceptanceDevice, AcceptanceDeviceRefused } from "./acceptance-device.ts";
+import {
+  acceptanceIdentity,
+  AcceptanceTestDevice,
+  isAcceptanceIdentity,
+} from "./acceptance-test-device-secret.ts";
 import { stageOrigin } from "./rehearsal-acceptance-device.ts";
 import { isRehearsalStage } from "./rehearsal-stage.ts";
 
-/** The user, owner and organization the acceptance-pool operation creates the test pool for. */
-export const acceptanceIdentity = "acceptance";
-export const testDeviceSecret = "POOL_ACCEPTANCE_TEST_DEVICE";
+export {
+  acceptanceIdentity,
+  AcceptanceTestDevice,
+  acceptanceTestDevice,
+  isAcceptanceIdentity,
+  testDeviceSecret,
+} from "./acceptance-test-device-secret.ts";
 
-/** The test device's secret: the release device's ids plus the pool's owner and organization. */
-export const AcceptanceTestDevice = Schema.Struct({
-  ...AcceptanceDevice.fields,
-  owner: Schema.NonEmptyString,
-  organization: Schema.NonEmptyString,
-});
-export type AcceptanceTestDevice = typeof AcceptanceTestDevice.Type;
 const decodeTestDevice = Schema.decodeUnknownExit(Schema.fromJsonString(AcceptanceTestDevice));
-
-/**
- * Only for this identity may an owner token be minted: the pool's owner token then names an
- * organization that owns nothing but the test pool.
- */
-export const isAcceptanceIdentity = (device: {
-  readonly user: string;
-  readonly owner: string;
-  readonly organization: string;
-}) =>
-  device.user === acceptanceIdentity &&
-  device.owner === acceptanceIdentity &&
-  device.organization === acceptanceIdentity;
-
-const refused = (why: string) =>
-  new AcceptanceDeviceRefused({
-    field: testDeviceSecret,
-    why,
-    fix: `set the ${testDeviceSecret} secret to the test device's JSON: computer, grant, user, pool, owner and organization`,
-  });
-
-/** The test device `POOL_ACCEPTANCE_TEST_DEVICE` names; unset is refused, never replaced. */
-export function acceptanceTestDevice(env: NodeJS.ProcessEnv): AcceptanceTestDevice {
-  const raw = env[testDeviceSecret]?.trim();
-  if (!raw) throw refused("unset");
-  // The decode error quotes the value, so only the verdict leaves here.
-  const decoded = decodeTestDevice(raw);
-  if (Exit.isFailure(decoded)) throw refused("malformed");
-  return decoded.value;
-}
 
 /** A tools-service pool app's id, the only kind of pool id production can have. */
 const appPool = /^app_[A-Za-z0-9_-]{1,124}$/u;
@@ -82,6 +53,37 @@ export const SetupReceipt = Schema.Struct({
   app: Schema.String.check(Schema.isPattern(appPool)),
 });
 const decodeReceipt = Schema.decodeUnknownExit(SetupReceipt);
+
+/**
+ * The intent's lifetime is short of `setupTtl` by this much. The pool accepts an intent that
+ * expires at most `setupTtl` after its own clock, and a runner's clock may be ahead of it.
+ */
+export const intentClockMarginMs = 60_000;
+
+/** Which of the pool's checks refused, from the pool's own message; never the message itself. */
+export type TestPoolCheck = "assertion" | "intent" | "other";
+const poolChecks: ReadonlyArray<readonly [prefix: string, check: TestPoolCheck]> = [
+  ["A current native host assertion is required", "assertion"],
+  ["Open setup again from your pool", "intent"],
+];
+
+/** The test pool refused a registration or a revoke, by status and closed check word. */
+export class TestPoolRefused extends Error {
+  readonly status: number;
+  readonly check: TestPoolCheck;
+  constructor(action: "registration" | "revoke", status: number, check: TestPoolCheck) {
+    super(`The test pool refused the ${action} (HTTP ${status}) check=${check}`);
+    this.status = status;
+    this.check = check;
+  }
+}
+
+async function poolRefusal(action: "registration" | "revoke", response: Response) {
+  const body = (await response.json().catch(() => undefined)) as { message?: unknown } | undefined;
+  const message = typeof body?.message === "string" ? body.message : "";
+  const check = poolChecks.find(([prefix]) => message.startsWith(prefix))?.[1] ?? "other";
+  return new TestPoolRefused(action, response.status, check);
+}
 
 export interface TestPoolTarget {
   readonly stage: string;
@@ -136,7 +138,7 @@ export async function registerAcceptanceTestDevice(
     owner,
     organization,
     user,
-    expiresAt: at + setupTtl,
+    expiresAt: at + setupTtl - intentClockMarginMs,
   });
   const envelope = await signEnvelope(target.signingKey, nativeControlPrefix, {
     action: "register",
@@ -153,10 +155,7 @@ export async function registerAcceptanceTestDevice(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ envelope }),
   });
-  if (response.status !== 200) {
-    await response.body?.cancel();
-    throw new Error(`The test pool refused the registration (HTTP ${response.status})`);
-  }
+  if (response.status !== 200) throw await poolRefusal("registration", response);
   const reply = (await response.json()) as { computer?: { id?: unknown }; pool?: unknown };
   const computer = reply.computer?.id;
   if (typeof computer !== "string" || !computer || reply.pool !== pool)
@@ -185,10 +184,7 @@ export async function revokeAcceptanceTestDevice(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ envelope }),
   });
-  if (response.status !== 200) {
-    await response.body?.cancel();
-    throw new Error(`The test pool refused the revoke (HTTP ${response.status})`);
-  }
+  if (response.status !== 200) throw await poolRefusal("revoke", response);
   const reply = (await response.json()) as { revoked?: unknown };
   if (reply.revoked !== true) throw new Error("The test pool did not confirm the revoke");
 }

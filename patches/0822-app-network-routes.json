@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-app-network-routes",
+  "file": "0822-app-network-routes.patch",
+  "content_sha256": "b2e5e4a74892ce12045a365c35639bd7d4ad100e274153483b90fa48ab8338f2",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}

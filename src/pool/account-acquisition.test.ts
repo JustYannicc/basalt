@@ -156,6 +156,9 @@ function routeRecorder() {
       settleSignIn: async (_session: string, references: readonly string[]) => {
         events.push(`settle ${references.join(",")}`);
       },
+      settleRuleless: async (references: readonly string[]) => {
+        events.push(`ruleless ${references.join(",")}`);
+      },
     },
   };
 }
@@ -477,4 +480,22 @@ test("a routed sign-in whose running Home stops routing sessions under the same 
     state: "failed",
     message: "route_unavailable",
   });
+});
+
+test("a direct sign-in whose start said hasRules:false records its saved credentials as ruleless; without that word nothing changes", async () => {
+  for (const [routing, expected] of [
+    [{ hasRules: false }, ["ruleless fresh"]],
+    [{}, []],
+    [{ hasRules: true, route: null }, []],
+  ] as const) {
+    const recorder = routeRecorder();
+    const f = fixture([], "claude", {}, recorder.routes);
+    const started = await body(await f.send("start", routing));
+    f.complete(["fresh"]);
+    assert.equal(
+      (await body(await f.send("status", { session: started.session }))).state,
+      "connected",
+    );
+    assert.deepEqual(recorder.events, expected, JSON.stringify(routing));
+  }
 });

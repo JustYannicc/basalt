@@ -1,0 +1,7 @@
+model {
+  extend basalt.toolsGateway.appPages {
+    metadata {
+      constraint "While an app's App tab exists (its screen is present or still being checked), the host's app strip shows App, the pages its active version declares, Accounts, Tools, Workflows and Settings, and a trailing More menu built on the host's dropdown menu holds Skills, Schedules, Webhooks, Source and Versions in that order; an app without a screen keeps every tab in the strip and has no More menu. For every app the strip wraps onto further rows when its tabs do not fit and never scrolls sideways, so every tab and the More menu stay in view at any width. A screen app's generic Overview tab is in neither the strip nor the menu except while Overview is the open view, so the app name's overview link and older direct links still show where the person is. While the open tab sits in More, the menu's trigger names it and carries the current-page state, and the menu marks it. Every menu item is a link reachable by keyboard and touch; Source and Versions stay focusable for people who cannot inspect source and say why they are unavailable. The tab order and the More set live in one pure module the unit tests read, and the embedded app's Open in new tab action stays in the header."
+    }
+  }
+}

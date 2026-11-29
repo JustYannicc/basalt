@@ -234,8 +234,9 @@ test("a start beside a stopping sibling proceeds, and retire, start and crash ne
   f.demand(3);
   await f.pass();
   for (const slot of ["slot-a", "slot-b", "slot-c"]) assert.equal(await f.phase(slot), "ready");
-  // A retires; its stop outlasts the retire call, so its instance is still stopping.
+  // A retires once growth no longer asks for it; its stop outlasts the retire call.
   f.letIdle("slot-a");
+  f.demand(2);
   await f.until("slot-a", "retiring");
   assert.equal(f.listed("slot-a"), "stopping");
   // Demand comes back while A stops: D starts and serves beside it, and A still holds its place.
@@ -274,6 +275,7 @@ test("a call never reaches a cell that is draining, retiring or crashed, only a 
   await f.pass();
   assert.deepEqual(await callable(f.state), ["slot-a", "slot-b", "slot-c"]);
   f.letIdle("slot-a");
+  f.demand(2);
   await f.until("slot-a", "draining");
   assert.deepEqual(await callable(f.state), ["slot-b", "slot-c"]);
   await f.until("slot-a", "retiring");
@@ -349,6 +351,7 @@ test("a retirement that begins while another cell still starts proceeds, and end
   await f.pass();
   assert.equal(f.listed("slot-d"), "provisioning");
   f.letIdle("slot-a");
+  f.demand(3);
   await f.until("slot-a", "retiring");
   f.endStop("slot-a");
   await holds(f, "slot-a", undefined, 1);
@@ -364,6 +367,7 @@ test("a retirement ends retired when a sibling starts after it began and still p
   f.demand(3);
   await f.pass();
   f.letIdle("slot-a");
+  f.demand(2);
   await f.until("slot-a", "retiring");
   const began = await entered(f, "slot-a");
   // Only now does demand start D, and its start is slow.

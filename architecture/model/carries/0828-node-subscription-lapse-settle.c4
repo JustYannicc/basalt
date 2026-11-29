@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "When a node's Home subscription ends on its own, such as a heartbeat that came late, the node fences new dispatches and waits for the ones already sent to settle before it closes its connections. A switch to another Home of its cluster only retargets the next lifetime, so the lifetime is taken over and every execution already running keeps going. A dispatch still pending at carry 0827's settle bound is closed and drains the lifetime as before."
+    }
+  }
+}

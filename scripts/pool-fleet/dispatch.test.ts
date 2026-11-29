@@ -7,8 +7,18 @@ import { providerDigest } from "../../src/pool/runtime-provider/canonical.ts";
 import { runtimeApplicationSettings } from "../../src/pool/runtime-provider/settings.ts";
 import { runPoolFleet, stepSummary, type DispatchInput } from "./dispatch.ts";
 import { FleetLaneRefused, refuse } from "./errors.ts";
+import { CrashPoolRefused } from "../../src/pool/runtime-crash-contract.ts";
+import { ownerReadVerdict } from "./accept.ts";
+import { AcceptanceFailure, UserCapReached } from "../pool-acceptance/types.ts";
 import { resolvedApplication } from "./test/cloudflare-shapes.ts";
-import { accountId, colours, harness, ownRow, type HarnessOptions } from "./test/harness.ts";
+import {
+  accountId,
+  colours,
+  harness,
+  ownRow,
+  testPool,
+  type HarnessOptions,
+} from "./test/harness.ts";
 import { usageRollupInspect } from "../../src/pool/model-history/usage-rollup-auto.ts";
 import { captureHoursInspect } from "../../src/pool/model-history/capture-hours-auto.ts";
 
@@ -308,10 +318,14 @@ test("crash-cell kills one ready non-primary cell, sees it restart, and keeps re
     assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
     const crash = dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" });
     const sentAfter = Date.now();
-    const result = await runPoolFleet(crash, lane.deps());
+    const log: string[] = [];
+    const result = await runPoolFleet(crash, { ...lane.deps(), log: (line) => log.push(line) });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(lane.crashes.length, 1);
     assert.equal(lane.crashes[0]!.kind, "cell");
+    assert.equal(lane.crashes[0]!.onlyPool, testPool, "the packet names the device's own pool");
+    for (const output of [JSON.stringify(result), stepSummary(result), ...log])
+      assert.ok(!output.includes(testPool), "the device's pool never reaches the output");
     assert.equal(lane.crashes[0]!.identity.bootId, "cell-boot");
     // The result names the cell it killed and when, by ids alone.
     const killed = lane.crashes[0]!.identity;
@@ -347,6 +361,226 @@ test("crash-cell kills one ready non-primary cell, sees it restart, and keeps re
       assert.equal(authorization, null, call);
       assert.equal(assertion, `assertion ${call}`, call);
     }
+  } finally {
+    await lane.close();
+  }
+});
+
+test("crash-cell refuses the release's device and a test device of another identity before it reads, signs or sends anything", async () => {
+  for (const [options, cause] of [
+    [
+      { deviceOnly: true },
+      /^crash-needs-test-device: crash-cell runs only on the test pool's device; the release's device is never crashed\./u,
+    ],
+    [
+      { otherIdentity: true },
+      /^test-device-not-acceptance: The test device \(POOL_ACCEPTANCE_TEST_DEVICE\) is not the acceptance identity's/u,
+    ],
+  ] as const) {
+    const lane = await harness(options);
+    try {
+      assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
+      const before = {
+        calls: lane.modelCalls.length,
+        actions: lane.actions.length,
+        reads: lane.cloudflareReads.length,
+      };
+      const result = await runPoolFleet(
+        dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
+        lane.deps(),
+      );
+      assert.equal(result.ok, false);
+      assert.match(String("cause" in result && result.cause), cause);
+      assert.deepEqual(lane.crashes, [], "no crash was sent");
+      assert.deepEqual(
+        {
+          calls: lane.modelCalls.length,
+          actions: lane.actions.length,
+          reads: lane.cloudflareReads.length,
+        },
+        before,
+        "no model call, controller command or Cloudflare read",
+      );
+    } finally {
+      await lane.close();
+    }
+  }
+});
+
+test("crash-cell cuts only the test device's own pool, whichever real pool its secret names", async () => {
+  const devicePool = "app_22222222-2222-4222-8222-222222222222";
+  const lane = await harness({ devicePool });
+  try {
+    assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
+    const result = await runPoolFleet(
+      dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
+      lane.deps(),
+    );
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(
+      lane.crashes.map((command) => command.onlyPool),
+      [devicePool],
+    );
+  } finally {
+    await lane.close();
+  }
+});
+
+test("crash-cell refuses a test device whose pool is not a real pool's id, sends no crash and never prints it", async () => {
+  for (const devicePool of ["acceptance-run-7", "pool-a", "app_x y", `app_${"a".repeat(125)}`]) {
+    const lane = await harness({ devicePool });
+    try {
+      assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
+      const calls = lane.modelCalls.length;
+      const actions = lane.actions.length;
+      const reads = lane.cloudflareReads.length;
+      const log: string[] = [];
+      const result = await runPoolFleet(
+        dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
+        {
+          ...lane.deps(),
+          log: (line) => log.push(line),
+        },
+      );
+      assert.equal(result.ok, false, devicePool);
+      assert.match(
+        String("cause" in result && result.cause),
+        /^test-pool-invalid: The test device's pool \(POOL_ACCEPTANCE_TEST_DEVICE\) is not a real pool's id/u,
+      );
+      for (const output of [JSON.stringify(result), stepSummary(result), ...log])
+        assert.ok(!output.includes(devicePool), `${devicePool} is never printed`);
+      assert.deepEqual(lane.crashes, []);
+      assert.equal(lane.modelCalls.length, calls, "no model call was sent for the proof");
+      assert.equal(lane.actions.length, actions, "no controller command, before or after");
+      assert.equal(lane.cloudflareReads.length, reads, "no Cloudflare read");
+    } finally {
+      await lane.close();
+    }
+  }
+});
+
+test("a run that stops testing while the last cell refuses ends as its own stop, not as other-pool-in-flight", async () => {
+  const { lane, result } = await cappedWhileRefusing(1, () => true);
+  try {
+    assert.equal(result.ok, false);
+    assert.equal("couldNotTest" in result && result.couldNotTest, true, JSON.stringify(result));
+    assert.doesNotMatch(String("cause" in result && result.cause), /other-pool-in-flight/u);
+    assert.equal(lane.crashes.length, 1);
+  } finally {
+    await lane.close();
+  }
+});
+
+test("crash-cell tries the next ready cell after each other-pool refusal, once per cell, under the one nonce", async () => {
+  const lane = await harness({
+    cells: 3,
+    crashRefusal: (identity) =>
+      identity.slotId === "runtime-cell-3" ? undefined : new CrashPoolRefused(1, 0),
+  });
+  try {
+    assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
+    const result = await runPoolFleet(
+      dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
+      lane.deps(),
+    );
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(
+      lane.crashes.map((command) => command.identity.slotId),
+      ["runtime-cell-1", "runtime-cell-2", "runtime-cell-3"],
+      "the first-cell order, each cell once",
+    );
+    assert.equal(new Set(lane.crashes.map((command) => command.nonce)).size, 1);
+    const record = ("result" in result && result.result) as {
+      crash?: { status?: string; target?: { slotId?: string }; cellsTried?: number };
+    };
+    assert.equal(record.crash?.status, "proven");
+    assert.equal(record.crash?.target?.slotId, "runtime-cell-3");
+    assert.equal(record.crash?.cellsTried, 3);
+  } finally {
+    await lane.close();
+  }
+});
+
+/**
+ * A lane whose own turn gets the user's cap while the given cells refuse their kill: the cap is
+ * answered by the device's client itself, so the lane knows it before the refusal returns.
+ */
+async function cappedWhileRefusing(cells: number, refusing: (slotId: string) => boolean) {
+  let capping = false;
+  let capped!: () => void;
+  const capAnswered = new Promise<void>((resolve) => (capped = resolve));
+  const lane = await harness({
+    cells,
+    crashRefusal: async (identity) => {
+      if (!refusing(identity.slotId)) return undefined;
+      capping = true;
+      await capAnswered;
+      // The lane's own handler of that answer runs before the refusal is sent back.
+      await new Promise((resolve) => setImmediate(resolve));
+      return new CrashPoolRefused(1, 0);
+    },
+  });
+  const configured = await runPoolFleet(dispatch("configure-and-accept"), lane.deps());
+  assert.equal(configured.ok, true);
+  const deps = lane.deps();
+  if (deps.acceptance instanceof FleetLaneRefused) assert.fail(deps.acceptance.message);
+  const { client } = deps.acceptance;
+  const send = client.sendTurn.bind(client);
+  client.sendTurn = async (...args) => {
+    if (!capping) return send(...args);
+    capped();
+    throw new UserCapReached("/v1/chat/completions returned HTTP 429");
+  };
+  const result = await runPoolFleet(
+    dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
+    deps,
+  );
+  return { lane, result };
+}
+
+test("a run that stops testing while one cell refuses kills no later cell", async () => {
+  const { lane, result } = await cappedWhileRefusing(2, (slotId) => slotId === "runtime-cell-1");
+  try {
+    assert.equal(result.ok, false);
+    assert.equal("couldNotTest" in result && result.couldNotTest, true, JSON.stringify(result));
+    assert.deepEqual(
+      lane.crashes.map((command) => command.identity.slotId),
+      ["runtime-cell-1"],
+      "the second cell is never asked",
+    );
+  } finally {
+    await lane.close();
+  }
+});
+
+test("crash-cell reports the controller's other-pool refusal by name, kills nothing, and a rerun under the same GO may send again", async () => {
+  let refusing = true;
+  const lane = await harness({
+    cells: 2,
+    crashRefusal: () => (refusing ? new CrashPoolRefused(1, 0) : undefined),
+  });
+  try {
+    assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
+    const crash = dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" });
+    const refused = await runPoolFleet(crash, lane.deps());
+    assert.equal(refused.ok, false);
+    assert.match(
+      String("cause" in refused && refused.cause),
+      /^other-pool-in-flight: The controller refused the kill on every ready non-primary cell \(2 tried\): .* Nothing was killed\. Fix: Rerun under the same GO/u,
+    );
+    assert.match(stepSummary(refused), /Cause: other-pool-in-flight: /u);
+    assert.deepEqual(
+      lane.crashes.map((command) => command.identity.slotId),
+      ["runtime-cell-1", "runtime-cell-2"],
+      "each ready cell was asked once",
+    );
+    // The refusals consumed no nonce, so the same GO sends once more and is proven on the first cell.
+    refusing = false;
+    const again = await runPoolFleet(crash, lane.deps());
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.match(JSON.stringify("result" in again && again.result), /"status":"proven"/u);
+    assert.equal(lane.crashes.length, 3);
+    assert.equal(lane.crashes[2]!.identity.slotId, "runtime-cell-1");
   } finally {
     await lane.close();
   }
@@ -444,11 +678,11 @@ test("a usage fault or an unknown boot in the lane's own traffic fails acceptanc
 test("crash-cell holds its own traffic to the same isolation rule", async () => {
   let outside = false;
   const lane = await harness({
-    deviceOnly: true,
     usage: (i) => [ownRow(i, outside ? { inPool: false, account: null } : {})],
   });
   try {
     assert.equal((await runPoolFleet(dispatch("configure-and-accept"), lane.deps())).ok, true);
+    const ownerReads = lane.poolReads.length;
     outside = true;
     const result = await runPoolFleet(
       dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
@@ -457,7 +691,7 @@ test("crash-cell holds its own traffic to the same isolation rule", async () => 
     assert.equal(result.ok, false);
     assert.match(String("cause" in result && result.cause), /usage-outside-pool/u);
     assert.equal(lane.crashes.length, 1);
-    assert.deepEqual(lane.poolReads, []);
+    assert.equal(lane.poolReads.length, ownerReads, "the crash's own check reads no owner usage");
   } finally {
     await lane.close();
   }
@@ -534,13 +768,13 @@ test("with a device outside a dedicated acceptance pool, the device alone proves
     );
     for (const { call, authorization } of lane.modelCalls) assert.equal(authorization, null, call);
 
-    // crash-cell needs only the device's credential.
+    // A crash cuts calls, so this device never runs one.
     const crash = await runPoolFleet(
       dispatch("crash-cell", { go: "coordinator-2026-11-18-crash" }),
       lane.deps(),
     );
-    assert.equal(crash.ok, true, JSON.stringify(crash));
-    assert.match(JSON.stringify("result" in crash && crash.result), /"status":"proven"/u);
+    assert.match(String("cause" in crash && crash.cause), /^crash-needs-test-device:/u);
+    assert.deepEqual(lane.crashes, []);
     assert.deepEqual(lane.poolReads, []);
   } finally {
     await lane.close();
@@ -1240,4 +1474,110 @@ test("accept judges the turns served before every model was refused for quota", 
         await lane.close();
       }
     });
+});
+
+// With an owner token, the pool owner's usage read is the second witness of each turn's charge.
+test("a turn charged twice in the pool owner's usage ends the acceptance as a duplicate", async (t) => {
+  await t.test("with a cell, configure-and-accept", async () => {
+    const lane = await harness({ ownerRows: 2 });
+    try {
+      const result = await runPoolFleet(dispatch("configure-and-accept"), lane.deps());
+      assert.equal(result.ok, false);
+      assert.match(
+        String("cause" in result && result.cause),
+        /^usage-duplicate: One of the lane's own turns has 2 success rows in the pool owner's usage/u,
+      );
+      assert.equal(
+        (await lane.configuration.inspect())?.enabled,
+        false,
+        "a failed acceptance disables",
+      );
+    } finally {
+      await lane.close();
+    }
+  });
+  await t.test("while another turn's owner read fails, the double charge still wins", async () => {
+    // The first owner read answers 500 at once; every other one finds two success rows.
+    const lane = await harness({ ownerRows: 2, ownerFailure: (read) => read === 0 });
+    try {
+      const result = await runPoolFleet(dispatch("configure-and-accept"), lane.deps());
+      assert.equal(result.ok, false);
+      assert.match(String("cause" in result && result.cause), /^usage-duplicate: /u);
+    } finally {
+      await lane.close();
+    }
+  });
+  await t.test("while another turn's owner read fails, a foreign account still wins", async () => {
+    const lane = await harness({
+      usageAccount: "someone-else",
+      ownerFailure: (read) => read === 0,
+    });
+    try {
+      const result = await runPoolFleet(dispatch("configure-and-accept"), lane.deps());
+      assert.equal(result.ok, false);
+      assert.match(String("cause" in result && result.cause), /^usage-outside-pool: /u);
+    } finally {
+      await lane.close();
+    }
+  });
+  await t.test("after every model was refused for quota, accept", async () => {
+    let turns = 0;
+    const lane = await harness({
+      ownerRows: 2,
+      models: ["claude-opus-5-5", "gpt-6.1-sol"],
+      quota: () => (++turns > 6 ? "usage_credit_policy_denied" : undefined),
+      boot: () => "primary-boot",
+    });
+    try {
+      const deps = lane.deps();
+      if (deps.acceptance instanceof FleetLaneRefused) assert.fail(deps.acceptance.message);
+      const result = await runPoolFleet(dispatch("accept"), {
+        ...deps,
+        acceptance: { ...deps.acceptance, model: "claude-opus-5-5" },
+      });
+      assert.equal(result.ok, false);
+      const cause = String("cause" in result && result.cause);
+      assert.match(cause, /^usage-duplicate: /u);
+      assert.doesNotMatch(cause, /acceptance-quota-refused/u, "never beside the quota ending");
+    } finally {
+      await lane.close();
+    }
+  });
+  await t.test("without a cell, accept", async () => {
+    const lane = await harness({ ownerRows: 2, boot: () => "primary-boot" });
+    try {
+      const result = await runPoolFleet(dispatch("accept"), lane.deps());
+      assert.equal(result.ok, false);
+      const cause = String("cause" in result && result.cause);
+      assert.match(cause, /^usage-duplicate: /u);
+      assert.doesNotMatch(
+        cause,
+        /cell-served-proof-missing/u,
+        "never beside the missing cell proof",
+      );
+    } finally {
+      await lane.close();
+    }
+  });
+});
+
+test("every other failure of the owner read stays as it is", () => {
+  for (const message of [
+    "Pool usage records matched 0 rows; expected 1 before the polling deadline",
+    "Pool usage records remained incomplete after 45000 ms",
+    "Pool usage records contained duplicate IDs",
+    "/pool/v1/usage returned HTTP 500",
+    // Only the client's exact wording for more rows than one turn's counts; one row is no duplicate.
+    "Pool usage records matched 1 rows; expected 1",
+    "Pool usage records matched 2 rows; expected 1 before the polling deadline",
+  ]) {
+    const error = new AcceptanceFailure(message);
+    assert.equal(ownerReadVerdict(error), error, message);
+  }
+  const other = new Error("Pool usage records matched 2 rows; expected 1");
+  assert.equal(ownerReadVerdict(other), other, "only the client's own failure is read");
+  const duplicate = ownerReadVerdict(
+    new AcceptanceFailure("Pool usage records matched 3 rows; expected 1"),
+  );
+  assert.ok(duplicate instanceof FleetLaneRefused && duplicate.reason === "usage-duplicate");
 });
