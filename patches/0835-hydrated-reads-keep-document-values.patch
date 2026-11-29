@@ -1,0 +1,441 @@
+diff --git a/apps/hosted/self-host/web/src/client.tsx b/apps/hosted/self-host/web/src/client.tsx
+--- a/apps/hosted/self-host/web/src/client.tsx
++++ b/apps/hosted/self-host/web/src/client.tsx
+@@ -5,6 +5,7 @@ import { BrowserTelemetry } from "@executor-js/telemetry/browser";
+ import { RouterProvider } from "@tanstack/react-router";
+ import { hydrateStart } from "@tanstack/react-start/client";
+ import { hydrateRoot } from "react-dom/client";
++import { documentStillStreaming } from "@executor-js/dashboard-start/document-state";
+ import { recoverableErrorHandler } from "./implementation/hydration-report.ts";
+ 
+ // Start page-owned listeners independently of component query lifetimes.
+@@ -31,5 +32,5 @@ if (import.meta.hot)
+     void PageTelemetry.dispose().catch((error) => console.error(error));
+   });
+ hydrateRoot(document, <RouterProvider router={router} />, {
+-  onRecoverableError: recoverableErrorHandler(reportError),
++  onRecoverableError: recoverableErrorHandler(reportError, documentStillStreaming),
+ });
+diff --git a/apps/hosted/self-host/web/src/implementation/hydration-report.ts b/apps/hosted/self-host/web/src/implementation/hydration-report.ts
+--- a/apps/hosted/self-host/web/src/implementation/hydration-report.ts
++++ b/apps/hosted/self-host/web/src/implementation/hydration-report.ts
+@@ -8,6 +8,7 @@
+ export const recoverableErrorReport = (
+   error: unknown,
+   componentStack: string | null | undefined,
++  streaming?: boolean,
+ ): unknown => {
+   const message = error instanceof Error ? error.message : String(error);
+   const code =
+@@ -26,14 +27,22 @@ export const recoverableErrorReport = (
+     const name = /^\s*at (?:async )?([\w$.-]+)(?: \(|$)/u.exec(line)?.[1];
+     if (name !== undefined && names.at(-1) !== name) names.push(name);
+   }
++  // Whether the document was still streaming its values tells a read that rendered before its
++  // value arrived from one whose value was gone by the time it rendered.
++  const stream =
++    streaming === undefined
++      ? ""
++      : streaming
++        ? ", while the document still streamed"
++        : ", after the document had streamed";
+   return new Error(
+-    `Minified React error #${code} (${kind}) at ${names.slice(0, 40).join(" < ") || "an unknown component"}`,
++    `Minified React error #${code} (${kind}) at ${names.slice(0, 40).join(" < ") || "an unknown component"}${stream}`,
+     { cause: error },
+   );
+ };
+ 
+ /** React's own reporting, kept: the page still records each error, now with where it happened. */
+ export const recoverableErrorHandler =
+-  (report: (error: unknown) => void) =>
++  (report: (error: unknown) => void, streaming?: () => boolean) =>
+   (error: unknown, info: { readonly componentStack?: string | null | undefined }) =>
+-    report(recoverableErrorReport(error, info.componentStack));
++    report(recoverableErrorReport(error, info.componentStack, streaming?.()));
+diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/src/contracts/change-signal.ts
+--- a/apps/hosted/web/src/contracts/change-signal.ts
++++ b/apps/hosted/web/src/contracts/change-signal.ts
+@@ -7,6 +7,10 @@ import {
+ } from "@executor-js/ui/contracts/refresh";
+ import { Option, Schema } from "effect";
+ import { apiFetchAtom } from "@executor-js/dashboard-start/api";
++import {
++  documentStreamingAtom,
++  whenDocumentLeft,
++} from "@executor-js/dashboard-start/document-state";
+ import { acceptedRead } from "./accepted-read.ts";
+ import { AsyncResult, Atom } from "effect/reactivity";
+ import {
+@@ -21,58 +25,43 @@ type Registry = Atom.AtomContext["registry"];
+ /** Feeds are shared only within one registry, so another registry never sees its heads. */
+ const feeds = new WeakMap<Registry, Map<string, ChangeFeed>>();
+ const retainedReads = new WeakMap<Registry, Map<string, Map<object, () => void>>>();
+-
+-/** After the page's root has hydrated and it has loaded, Safari's stand-in for an idle moment. */
+-const hydrationFallbackMs = 250;
+-/** The longest a document may count as hydrating, whatever its load does. */
+-const hydrationCeilingMs = 10_000;
+ /**
+- * Per registry, the reads still holding the server's value from the document, and whether that
+- * document has finished hydrating. Until it has, every evaluation of such a read shows the
+- * server's value, however often the page evaluates it; then all of them give up the server's
+- * flag together and follow the change feed like any other held value.
++ * Per registry, the reads asked to read again while they waited for a streaming value, such as by
++ * a person's own write acknowledging its result: each asks once it starts, so no request is lost.
+  */
+-const documents = new WeakMap<
+-  Registry,
+-  { hydrated: boolean; startedAt: number; reads: Map<object, () => void> }
+->();
+-/** Runs `then` once the dashboard's root has hydrated: its first effect marks the document. */
+-const whenRootHydrated = (then: () => void) => {
+-  const root = window.document.documentElement;
+-  if (root.hasAttribute("data-hydrated")) return then();
+-  const observer = new MutationObserver(() => {
+-    if (!root.hasAttribute("data-hydrated")) return;
+-    observer.disconnect();
+-    then();
+-  });
+-  observer.observe(root, { attributes: true, attributeFilter: ["data-hydrated"] });
++const requestedWhileWaiting = new WeakMap<Registry, WeakSet<object>>();
++const waitingRequests = (registry: Registry) => {
++  let requested = requestedWhileWaiting.get(registry);
++  if (requested === undefined) {
++    requested = new WeakSet();
++    requestedWhileWaiting.set(registry, requested);
++  }
++  return requested;
+ };
++
++/**
++ * Per registry, the reads still holding the server's value from the document, and whether the
++ * browser is still on that document. Until it leaves, every evaluation of such a read shows the
++ * server's value, however often the page evaluates it: React hydrates each server-rendered Suspense
++ * boundary in a later pass of its own, so a page's reads can first run well after its shell is
++ * interactive. On the first route load all of them give up the server's flag together and follow
++ * the change feed like any other held value. The document's page keeps those values current while
++ * it is shown, through the reads it has on screen; a read first shown later on that page shows the
++ * last accepted value at once, and the feed confirms or replaces it on its first answer.
++ */
++const documents = new WeakMap<Registry, { hydrated: boolean; reads: Map<object, () => void> }>();
+ const documentOf = (registry: Registry) => {
+   let state = documents.get(registry);
+-  // A page whose load never comes (a hung image) still stops counting as hydrating.
+-  if (state !== undefined && !state.hydrated && Date.now() - state.startedAt > hydrationCeilingMs)
+-    finishDocumentHydration(registry);
+   if (state === undefined) {
+-    state = { hydrated: false, startedAt: Date.now(), reads: new Map() };
++    state = { hydrated: false, reads: new Map() };
+     documents.set(registry, state);
+-    const finish = () => finishDocumentHydration(registry);
+-    // Loaded, the root hydrated, and then idle: every streamed part of the document has arrived
+-    // and the browser has run out of queued work, the later boundaries' hydration included.
+-    // Without idle callbacks (Safari) a short delay stands in for the idle moment.
+-    const idle = () =>
+-      whenRootHydrated(() =>
+-        "requestIdleCallback" in window
+-          ? window.requestIdleCallback(finish, { timeout: hydrationCeilingMs })
+-          : setTimeout(finish, hydrationFallbackMs),
+-      );
+-    if (typeof window.document === "object" && window.document.readyState === "complete") idle();
+-    else window.addEventListener("load", idle, { once: true });
++    whenDocumentLeft(registry, () => finishDocumentHydration(registry));
+   }
+   return state;
+ };
+ /**
+- * The document in this registry has hydrated: its reads give up the server's flag, and from now on
+- * show a held value only once the change feed confirms it.
++ * The browser has left the document in this registry: its reads give up the server's flag, and
++ * from now on show a held value only once the change feed confirms it.
+  */
+ export const finishDocumentHydration = (registry: Registry) => {
+   const state = documents.get(registry);
+@@ -231,6 +220,21 @@ const changeRetained =
+         }
+         entries.set(cache, () => registry.set(cache, undefined));
+         const snapshot = get.once(cache);
++        // A value the document has not delivered yet may still be streaming in. Reading it here
++        // would pin this read to its own answer and never take the server's, so it waits, and only
++        // reads on its own once the document has streamed without it.
++        if (
++          snapshot === undefined &&
++          carriesDocument &&
++          typeof window !== "undefined" &&
++          get(documentStreamingAtom)
++        ) {
++          // Only while it waits does this read follow its cache: the value's arrival, applied
++          // straight into that cache, evaluates it again, and it then shows the server's value.
++          get(cache);
++          get.subscribe(requests, () => void waitingRequests(registry).add(cache));
++          return AsyncResult.initial(true);
++        }
+         const failed = snapshot !== undefined && "failure" in snapshot ? snapshot : undefined;
+         let held = snapshot !== undefined && "receipt" in snapshot ? snapshot : undefined;
+         if (held?.receipt.validUntil !== undefined && held.receipt.validUntil <= Date.now()) {
+@@ -390,6 +394,11 @@ const changeRetained =
+                 revoked,
+               });
+         get.subscribe(requests, () => (watch === undefined ? void fenced() : watch.request()));
++        // The ask runs after this evaluation: asking now would publish into the read mid-build.
++        if (watch !== undefined && requestedWhileWaiting.get(registry)?.delete(cache))
++          queueMicrotask(() => {
++            if (!ended) watch.request();
++          });
+         get.addFinalizer(() => {
+           // The request ended while its read still waited for an answer.
+           if (watch === undefined && !ended && inFlight > 0)
+diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browser/change-feed.ts
+--- a/packages/apps/src/browser/change-feed.ts
++++ b/packages/apps/src/browser/change-feed.ts
+@@ -370,8 +370,11 @@ export function makeChangeFeed(input: {
+       if (watch.failed === "moving") {
+         if (!watch.reading) watch.reconfirmations = 0;
+         reconfirm(watch);
+-      } else if (behind(watch)) mark(watch);
+-      else watch.options.confirmed?.();
++      } else if (watch.requested || behind(watch)) {
++        // A read asked for before the stream was live, such as by a person's own write confirming
++        // its result, reads now even when its heads are current: confirming it would drop that ask.
++        mark(watch);
++      } else watch.options.confirmed?.();
+     }
+   };
+   /** Stream hints and acknowledged writes both raise what an accepted read must cover. */
+diff --git a/packages/dashboard-start/package.json b/packages/dashboard-start/package.json
+--- a/packages/dashboard-start/package.json
++++ b/packages/dashboard-start/package.json
+@@ -19,7 +19,8 @@
+     "./batch-browser": "./src/implementation/batch-browser.ts",
+     "./document-build": "./src/implementation/document-build.ts",
+     "./build-header": "./src/implementation/build-header.ts",
+-    "./build-change": "./src/implementation/build-change.ts"
++    "./build-change": "./src/implementation/build-change.ts",
++    "./document-state": "./src/implementation/document-state.ts"
+   },
+   "dependencies": {
+     "@effect/atom-react": "4.0.1",
+diff --git a/packages/dashboard-start/src/implementation/document-state.ts b/packages/dashboard-start/src/implementation/document-state.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/dashboard-start/src/implementation/document-state.ts
+@@ -0,0 +1,78 @@
++import { Atom, type AtomRegistry } from "effect/reactivity";
++
++/**
++ * Whether the document this registry hydrated is still streaming its values: from hydration's
++ * start until its stream has ended, or until the browser has parsed the whole document and every
++ * value it carried has been applied. A read that finds no document value while this holds can
++ * still receive one, so it waits for it instead of reading on its own. Every other registry, a
++ * server render's included, never streams.
++ */
++export const documentStreamingAtom = Atom.make(false).pipe(Atom.keepAlive);
++/** Registries whose document still streams: a browser page's one, while it streams. */
++const streaming = new Set<AtomRegistry.AtomRegistry>();
++
++/** The document of `registry` starts streaming its values; the result ends that, once. */
++export const streamDocument = (registry: AtomRegistry.AtomRegistry) => {
++  registry.set(documentStreamingAtom, true);
++  streaming.add(registry);
++  return () => {
++    if (!streaming.delete(registry)) return;
++    registry.set(documentStreamingAtom, false);
++  };
++};
++
++/** Whether this page's document still streams, for a report made outside React and the registry. */
++export const documentStillStreaming = () => streaming.size > 0;
++
++/**
++ * Per registry, whether the browser has left the document it hydrated: the router's first load of a
++ * route after hydration. Until then the page on screen is the one the server rendered, however late
++ * React hydrates its Suspense boundaries, so its reads may still show what the server rendered.
++ */
++const documents = new WeakMap<object, { left: boolean; waiting: Set<() => void> }>();
++const stateOf = (registry: object) => {
++  let state = documents.get(registry);
++  if (state === undefined) {
++    state = { left: false, waiting: new Set() };
++    documents.set(registry, state);
++  }
++  return state;
++};
++
++/** Runs `then` once the router has left the document, at once if it already has. */
++export const whenDocumentLeft = (registry: object, then: () => void) => {
++  const state = stateOf(registry);
++  if (state.left) then();
++  else state.waiting.add(then);
++};
++
++/**
++ * Whether a route load leaves the document: every load does, but one the router starts while it
++ * mounts, with no location resolved yet, finishes the document it hydrated (a match the server left
++ * pending or for the browser to render) rather than opening another page.
++ */
++const routeLoadLeavesDocument = (load: { readonly fromLocation?: unknown }) =>
++  load.fromLocation !== undefined;
++
++/** Ends the document of `registry` on the router's first load that leaves it. */
++export const leaveOnRouteLoad = (
++  router: {
++    readonly subscribe: (
++      event: "onBeforeLoad",
++      listener: (load: { readonly fromLocation?: unknown }) => void,
++    ) => unknown;
++  },
++  registry: object,
++) =>
++  router.subscribe("onBeforeLoad", (load) => {
++    if (routeLoadLeavesDocument(load)) leaveDocument(registry);
++  });
++
++/** The router started loading another route, or the same one again: the document is left. */
++export const leaveDocument = (registry: object) => {
++  const state = stateOf(registry);
++  if (state.left) return;
++  state.left = true;
++  for (const then of state.waiting) then();
++  state.waiting.clear();
++};
+diff --git a/packages/dashboard-start/src/implementation/hydrate-atoms.ts b/packages/dashboard-start/src/implementation/hydrate-atoms.ts
+--- a/packages/dashboard-start/src/implementation/hydrate-atoms.ts
++++ b/packages/dashboard-start/src/implementation/hydrate-atoms.ts
+@@ -1,5 +1,6 @@
+ /** Applying a server-rendered document's values in the browser, without JSX, so tests import it. */
+ import { AsyncResult, Atom, type AtomRegistry, Hydration } from "effect/reactivity";
++import { streamDocument, whenDocumentLeft } from "./document-state.ts";
+ 
+ /** A value with this tag, in the encodings `AsyncResult.Schema` and `Schema.Option` write. */
+ const tagged = (value: unknown, tag: string): value is Readonly<Record<string, unknown>> =>
+@@ -82,3 +83,88 @@ export const applyAtoms = (
+   // Reading an existing node applies its preloaded value and notifies the components using it.
+   for (const atom of loading) registry.get(atom);
+ };
++
++/**
++ * Resolves once the browser has stopped parsing the document, so none of its scripts can still
++ * run: parsed to its end, or stopped by the person or the page, which leaves the document loading
++ * no further without a DOMContentLoaded.
++ */
++export const documentParsed = (target: Pick<Document, "readyState" | "addEventListener">) =>
++  new Promise<void>((resolve) => {
++    const settled = () => {
++      if (target.readyState !== "loading") resolve();
++    };
++    settled();
++    target.addEventListener("readystatechange", settled);
++    target.addEventListener("DOMContentLoaded", () => resolve(), { once: true });
++  });
++
++const nothing: unique symbol = Symbol("nothing waiting");
++
++/**
++ * Applies the values the server streams with its document, and resolves once that stream has
++ * ended: with the server's marker after its last value, or with the document. Once the browser has
++ * parsed the whole document, every value it carried is already waiting in the stream, so a read
++ * that does not answer in the same turn means none is still coming, as when a response is cut off
++ * midway. A stream that fails before then rejects; one that fails later is logged. No timer is
++ * involved; a value arriving later is still applied.
++ */
++export const applyStreamedAtoms = async (
++  reader: Pick<ReadableStreamDefaultReader<ReadonlyArray<Hydration.DehydratedAtom>>, "read">,
++  apply: (values: ReadonlyArray<Hydration.DehydratedAtom>) => void,
++  parsed: Promise<void>,
++) => {
++  let documentEnded = false;
++  const ended: Promise<typeof nothing> = parsed.then(() => {
++    documentEnded = true;
++    return nothing;
++  });
++  const rest = async (pending: ReturnType<typeof reader.read>) => {
++    for (let next = await pending; !next.done; next = await reader.read()) apply(next.value);
++  };
++  for (;;) {
++    const read = reader.read();
++    // Once the document has ended, a value it carries is already waiting and answers this same
++    // turn; a read that does not means the stream holds nothing more.
++    const next = await Promise.race([
++      read,
++      documentEnded ? Promise.resolve<typeof nothing>(nothing) : ended,
++    ]);
++    if (next === nothing) {
++      const waiting = await Promise.race([read, Promise.resolve<typeof nothing>(nothing)]);
++      if (waiting === nothing) {
++        void rest(read).catch((error: unknown) =>
++          console.error("Dashboard data stream failed", error),
++        );
++        return;
++      }
++      if (waiting.done) return;
++      apply(waiting.value);
++      continue;
++    }
++    if (next.done) return;
++    apply(next.value);
++  }
++};
++
++/**
++ * Follows the stream of the document `registry` hydrated: applies its values as they come and,
++ * until it has ended, marks the document as still streaming, so a read whose value has not arrived
++ * waits for it instead of reading on its own. The stream ends with its marker, with its error, with
++ * the parsed document, or when the router leaves the document, whichever comes first, so no read
++ * waits on a stream that will not end.
++ */
++export const followDocumentStream = (
++  registry: AtomRegistry.AtomRegistry,
++  stream: ReadableStream<ReadonlyArray<Hydration.DehydratedAtom>>,
++  parsed: Promise<void>,
++) => {
++  const reader = stream.getReader();
++  const ended = streamDocument(registry);
++  whenDocumentLeft(registry, ended);
++  return applyStreamedAtoms(
++    reader,
++    (values) => applyAtoms(registry, values, Date.now()),
++    parsed,
++  ).finally(ended);
++};
+diff --git a/packages/dashboard-start/src/implementation/registry.tsx b/packages/dashboard-start/src/implementation/registry.tsx
+--- a/packages/dashboard-start/src/implementation/registry.tsx
++++ b/packages/dashboard-start/src/implementation/registry.tsx
+@@ -11,7 +11,8 @@ import type { AnyRouter, ParsedLocation, StaticDataRouteOption } from "@tanstack
+ import { Cause, Effect } from "effect";
+ import { AsyncResult, Atom, AtomRegistry, Hydration } from "effect/reactivity";
+ import { createContext, useContext, useSyncExternalStore, type ReactNode } from "react";
+-import { applyAtoms } from "./hydrate-atoms.ts";
++import { applyAtoms, documentParsed, followDocumentStream } from "./hydrate-atoms.ts";
++import { leaveOnRouteLoad } from "./document-state.ts";
+ import { nodeKey } from "./loaded-value.ts";
+ 
+ interface DehydratedAtoms {
+@@ -314,14 +315,11 @@ const hydrateAtoms = (router: AnyRouter, registry: AtomRegistry.AtomRegistry) =>
+   router.options.hydrate = async (dehydrated: { readonly atoms: DehydratedAtoms }) => {
+     await original?.(dehydrated);
+     applyAtoms(registry, dehydrated.atoms.initial, Date.now());
+-    const reader = dehydrated.atoms.stream.getReader();
+-    void (async () => {
+-      for (;;) {
+-        const { done, value } = await reader.read();
+-        if (done) return;
+-        applyAtoms(registry, value, Date.now());
+-      }
+-    })().catch((error: unknown) => console.error("Dashboard data stream failed", error));
++    // Hydration starts now, without the values still streaming: a read whose value has not
++    // arrived waits for it while the stream lasts, instead of reading on its own.
++    void followDocumentStream(registry, dehydrated.atoms.stream, documentParsed(document)).catch(
++      (error: unknown) => console.error("Dashboard data stream failed", error),
++    );
+   };
+ };
+ 
+@@ -415,6 +413,7 @@ export const dashboardRegistry = (initialValues: InitialValues) => {
+     connect: <R extends AnyRouter>(router: R, reads?: RouteReads): R => {
+       if (guards === undefined) {
+         hydrateAtoms(router, registry);
++        leaveOnRouteLoad(router, registry);
+         if (reads !== undefined) prefetchRouteReads(router, registry, reads);
+       } else streamAtoms(router, registry, () => view.dispose(), guards);
+       return router;

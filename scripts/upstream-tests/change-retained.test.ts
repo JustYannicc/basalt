@@ -40,6 +40,18 @@ globals.document ??= {
 const { Atom, AtomRegistry, AsyncResult, Hydration } = await effectModule("./reactivity");
 const { Cause, Schema } = await effectModule(".");
 const { changeProtected, finishDocumentHydration } = await import(pathToFileURL(signalPath).href);
+const { applyAtoms } = await import(
+  new URL(
+    "../../.upstream/packages/dashboard-start/src/implementation/hydrate-atoms.ts",
+    import.meta.url,
+  ).href
+);
+const { leaveDocument, streamDocument } = await import(
+  new URL(
+    "../../.upstream/packages/dashboard-start/src/implementation/document-state.ts",
+    import.meta.url,
+  ).href
+);
 
 const ORGANIZATION = "org-a";
 const STREAM = `/api/organizations/${ORGANIZATION}/changes`;
@@ -723,7 +735,7 @@ test("while the document hydrates, a read whose refresh was accepted keeps showi
   again.stop();
 });
 
-test("a document that never finishes hydrating stops counting as hydrating after ten seconds", async (t) => {
+test("the document's reads keep the server's value until the router leaves the document, however long that takes", async (t) => {
   const { flush, mount } = setup(t);
   const registry = AtomRegistry.make();
   const read = hydratedRead(registry, "server body");
@@ -731,12 +743,146 @@ test("a document that never finishes hydrating stops counting as hydrating after
   await flush();
   first.stop();
   await flush();
-  // Its load never comes; past the ceiling, a remounted read waits for confirmation again.
-  t.mock.timers.tick(10_001);
+  // A page left open: no time limit ends the document, so a read its later boundary evaluates
+  // still renders what the server rendered.
+  t.mock.timers.tick(60_000);
   await flush();
-  const again = mount(registry, read.atom);
-  assert.deepEqual(bodies(again.values), [], "nothing shows before the feed confirms it");
-  again.stop();
+  const late = mount(registry, read.atom);
+  assert.equal(bodies(late.values)[0], "server body");
+  late.stop();
+  await flush();
+  // The router's first load of a route: a read evaluated from now on waits for confirmation.
+  leaveDocument(registry);
+  const next = mount(registry, read.atom);
+  await flush();
+  assert.deepEqual(bodies(next.values), [], "nothing shows before the feed confirms it");
+  next.stop();
+});
+
+/** A protected read with a document key the server has not delivered yet. */
+function streamedRead() {
+  const key = "fixture-streamed-read";
+  const src = source();
+  const read = src.atom.pipe(
+    Atom.serializable({ key, schema: AsyncResult.Schema({ success: Schema.String }) }),
+  );
+  const deliver = (registry: RegistryType.AtomRegistry, body: string) =>
+    Hydration.hydrate(registry, [
+      {
+        "~effect/reactivity/Hydration/DehydratedAtom": true,
+        key: `hosted:accepted:${key}`,
+        value: {
+          body: { _tag: "Success", value: body, waiting: false, timestamp: 1_000_000 },
+          receipt: {
+            revisions: [
+              { topic: "accounts", resource: ORGANIZATION, revision: "1" },
+              { topic: "session", resource: ORGANIZATION, revision: "1" },
+            ],
+            identity: "viewer-a",
+          },
+        },
+        dehydratedAt: 1_000_000,
+      },
+    ]);
+  return { atom: changeProtected(ORGANIZATION, ["accounts"])(read), loads: src.loads, deliver };
+}
+
+test("a read whose document value is still streaming waits for it and never reads on its own", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = streamedRead();
+  const ended = streamDocument(registry);
+  const view = mount(registry, read.atom);
+  await flush();
+  assert.equal(view.current()._tag, "Initial");
+  assert.equal(server.state.streamOpens, 0, "no change stream before its value could arrive");
+  assert.equal(read.loads.length, 0, "no body read of its own");
+  // The value arrives later in the document's stream, which then ends.
+  read.deliver(registry, "server body");
+  ended();
+  await flush();
+  assert.equal(view.current().value, "server body", "it shows the server's value");
+  assert.equal(read.loads.length, 0, "and never read the body itself");
+  view.stop();
+});
+
+test("a read evaluated before its value arrives takes it as it lands, while the document still streams", async (t) => {
+  const { flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = streamedRead();
+  streamDocument(registry);
+  const view = mount(registry, read.atom);
+  await flush();
+  assert.equal(view.current()._tag, "Initial");
+  // The value lands through the browser's own path for streamed values, and the stream goes on.
+  applyAtoms(
+    registry,
+    [
+      {
+        "~effect/reactivity/Hydration/DehydratedAtom": true,
+        key: "hosted:accepted:fixture-streamed-read",
+        value: {
+          body: { _tag: "Success", value: "server body", waiting: false, timestamp: 1_000_000 },
+          receipt: {
+            revisions: [
+              { topic: "accounts", resource: ORGANIZATION, revision: "1" },
+              { topic: "session", resource: ORGANIZATION, revision: "1" },
+            ],
+            identity: "viewer-a",
+          },
+        },
+        dehydratedAt: 1_000_000,
+      },
+    ],
+    1_000_000,
+  );
+  await flush();
+  assert.equal(view.current().value, "server body", "a boundary hydrating now renders it");
+  // With the server's value it follows the feed like any document read, and never read the body.
+  assert.equal(read.loads.length, 0);
+  view.stop();
+});
+
+test("a person's write acknowledged while a read waits for its value still makes that read read again", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = streamedRead();
+  const ended = streamDocument(registry);
+  const view = mount(registry, read.atom);
+  await flush();
+  // A save confirmed in the first moments asks the read to read again, as `acknowledge` does.
+  registry.set(read.atom, (current: unknown) => current);
+  await flush();
+  read.deliver(registry, "server body");
+  ended();
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(read.loads.length, 1, "the read asked for reads again once it could");
+  read.loads[0]!.resolve("saved body");
+  await flush();
+  assert.equal(view.current().value, "saved body");
+  view.stop();
+});
+
+test("a stream that ends without a read's value releases it to read on its own", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  const read = streamedRead();
+  const ended = streamDocument(registry);
+  const view = mount(registry, read.atom);
+  await flush();
+  assert.equal(server.state.streamOpens, 0);
+  ended();
+  await flush();
+  assert.equal(server.state.streamOpens, 1, "the read watches the feed of its own");
+  server.handshake();
+  await flush();
+  assert.equal(read.loads.length, 1, "and reads its body");
+  read.loads[0]!.resolve("own body");
+  await flush();
+  assert.equal(view.current().value, "own body");
+  view.stop();
 });
 
 test("a read the server rendered behind moving heads shows the server's value, then reads again once, quietly", async (t) => {
