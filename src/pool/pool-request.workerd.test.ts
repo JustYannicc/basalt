@@ -144,14 +144,47 @@ test("real workerd records one wide event per pool request with the time spent a
   assert.equal(first.homeFaults, "rpop:timeout");
 
   // A request that waited for a busy Durable Object shows that wait as queue time, and the
-  // request held by its key lookup shows that as Worker time: neither leaks into the other.
+  // request held by its key lookup shows that as Worker time: neither leaks into the other. Each
+  // is an order of marks on workerd's own clock, not a comparison of two waits' lengths.
+  const marks = (await (await mf.dispatchFetch("http://pool.example/__marks")).json()) as {
+    lookups: [number, number][];
+    holds: [number, number][];
+    arrivals: number[];
+  };
+  // One lookup (the first call), one hold (before the second) and three calls on the object.
+  assert.equal(marks.lookups.length, 1);
+  assert.equal(marks.holds.length, 1);
+  assert.equal(marks.arrivals.length, 3);
+  const hop = (traceId: unknown, name: string) => {
+    const body = sent.find((entry) => entry.body.includes(String(traceId)))?.body;
+    assert.ok(body, `trace ${traceId}`);
+    const span = (
+      JSON.parse(body).resourceSpans[0].scopeSpans[0].spans as {
+        name: string;
+        startTimeUnixNano: string;
+        endTimeUnixNano: string;
+      }[]
+    ).find((candidate) => candidate.name === name);
+    assert.ok(span, `${name} span`);
+    return [span.startTimeUnixNano, span.endTimeUnixNano].map((nano) =>
+      Number(BigInt(nano) / 1_000_000n),
+    ) as [number, number];
+  };
+  const [lookupStart, lookupEnd] = marks.lookups[0]!;
+  const [firstReceived, firstCalled] = hop(first.traceId, "pool.worker");
   assert.ok(
-    Number(second.queueMs) >= Number(first.queueMs) + 200,
-    `queueMs ${second.queueMs} after ${first.queueMs}`,
+    firstReceived <= lookupStart && lookupEnd <= firstCalled,
+    `lookup ${lookupStart}-${lookupEnd} outside the Worker hop ${firstReceived}-${firstCalled}`,
   );
+  // The second call's queue ends exactly where the object's handler began, and on the object's
+  // own clock that was no earlier than the end of its busy hold.
+  const [holdStart, holdEnd] = marks.holds[0]!;
+  const secondArrival = marks.arrivals[1]!;
+  assert.equal(hop(second.traceId, "pool.queue")[1], secondArrival);
+  assert.ok(holdEnd <= secondArrival, `handler ${secondArrival} before the hold ended ${holdEnd}`);
   assert.ok(
-    Number(first.workerMs) >= Number(second.workerMs) + 20,
-    `workerMs ${first.workerMs} after ${second.workerMs}`,
+    hop(first.traceId, "pool POST /v1/chat/completions")[1] <= holdStart,
+    "the first request ended before the object was held",
   );
   assert.ok(Number(second.firstByteMs) >= 35, `firstByteMs ${second.firstByteMs}`);
 

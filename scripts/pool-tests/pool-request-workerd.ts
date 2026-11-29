@@ -47,16 +47,29 @@ export class Root extends DurableObject {
   }
   start() {}
   fetch(request) {
+    // The handler's start on the object's own clock: the product stamps its arrival in this turn.
+    (this.arrivals ??= []).push(Date.now());
     if (new URL(request.url).searchParams.has('crash')) throw Error('synthetic-controller-failure');
     return this.inner.fetch(request);
   }
   alarm() { return this.inner.alarm(); }
-  // Returns once the object is busy, so the next request is certain to wait for it.
-  occupy(milliseconds) { this.ctx.blockConcurrencyWhile(() => scheduler.wait(milliseconds)); }
+  // Returns once the object is busy, so the next request is certain to wait for it. The hold's
+  // start and end, on workerd's clock, let the test check the order of what happened.
+  occupy(milliseconds) {
+    this.ctx.blockConcurrencyWhile(async () => {
+      const start = Date.now();
+      await scheduler.wait(milliseconds);
+      (this.holds ??= []).push([start, Date.now()]);
+    });
+  }
+  held() { return { holds: this.holds ?? [], arrivals: this.arrivals ?? [] }; }
 }
+const lookups = [];
 export default { async fetch(request, env, ctx) {
   const url = new URL(request.url);
   if (url.pathname === '/__events') return Response.json(events);
+  if (url.pathname === '/__marks')
+    return Response.json({ lookups, ...(await env.Root.getByName('control-plane').held()) });
   if (url.pathname === '/__start') {
     await env.Root.getByName('control-plane').start();
     return new Response(null);
@@ -66,7 +79,11 @@ export default { async fetch(request, env, ctx) {
   const lookup = Number(url.searchParams.get('lookup') ?? 0);
   try {
     return await handlePoolWorkerRequest(request, environment(env), async () => {
-      if (lookup) await scheduler.wait(lookup);
+      if (lookup) {
+        const start = Date.now();
+        await scheduler.wait(lookup);
+        lookups.push([start, Date.now()]);
+      }
       return true;
     }, work => ctx.waitUntil(work));
   } catch {

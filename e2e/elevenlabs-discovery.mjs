@@ -6,14 +6,18 @@ import { join, resolve } from "node:path";
 import { Context, Effect, Layer, Redacted } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./recipes/journey-environment.mjs";
 import { prepareScenario } from "../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../.upstream/e2e/support/platform.ts";
 import { SessionClients } from "../.upstream/e2e/support/api.ts";
 import { lockedNpmRegistry } from "../.upstream/e2e/support/npm-registry.ts";
 import { provisionSelfHostActors } from "../scripts/connectors-tests/test-accounts.mjs";
-import { currentDocument, expectedTools, packageBytes } from "../scripts/upstream-tests/fixtures/elevenlabs.ts";
+import {
+  currentDocument,
+  expectedTools,
+  packageBytes,
+} from "../scripts/upstream-tests/fixtures/elevenlabs.ts";
 import { onServedFramework } from "../src/catalog/framework.ts";
 
 /**
@@ -24,7 +28,9 @@ import { onServedFramework } from "../src/catalog/framework.ts";
  */
 const root = resolve(import.meta.dirname, "..");
 const upstream = join(root, ".upstream");
-const directory = resolve(process.argv[2] ?? join(root, ".generated/elevenlabs-discovery", randomBytes(6).toString("hex")));
+const directory = resolve(
+  process.argv[2] ?? join(root, ".generated/elevenlabs-discovery", randomBytes(6).toString("hex")),
+);
 await mkdir(directory, { recursive: true, mode: 0o700 });
 process.chdir(upstream);
 
@@ -39,7 +45,9 @@ const fixture = createServer((request, response) => {
   };
   if (request.url === "/openapi.json") return json(200, document);
   if (request.url === "/v1/user")
-    return request.headers["xi-api-key"] === key ? json(200, { user_id: "fixture-user" }) : json(401, {});
+    return request.headers["xi-api-key"] === key
+      ? json(200, { user_id: "fixture-user" })
+      : json(401, {});
   json(404, {});
 });
 await new Promise((ready) => fixture.listen(0, "127.0.0.1", ready));
@@ -47,12 +55,18 @@ const origin = `http://127.0.0.1:${fixture.address().port}`;
 document = currentDocument(origin);
 
 const program = Effect.gen(function* () {
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   const registry = yield* lockedNpmRegistry;
   const prepared = yield* prepareScenario(base.target, "ElevenLabs discovery with dropped routes");
   const authSecret = randomBytes(32).toString("hex");
   const actors = yield* Effect.promise(() =>
-    provisionSelfHostActors({ executable: process.execPath, upstream, target: prepared, authSecret, directory }),
+    provisionSelfHostActors({
+      executable: process.execPath,
+      upstream,
+      target: prepared,
+      authSecret,
+      directory,
+    }),
   );
   const server = yield* startManagedServer(prepared, "product", {
     BETTER_AUTH_SECRET: authSecret,
@@ -65,7 +79,9 @@ const program = Effect.gen(function* () {
     controlOrigin: server.controlOrigin,
     metadata: { ...prepared.metadata, origin: server.origin },
   });
-  const services = yield* Layer.build(SessionClients.layer.pipe(Layer.provideMerge(Layer.succeed(Target, target))));
+  const services = yield* Layer.build(
+    SessionClients.layer.pipe(Layer.provideMerge(Layer.succeed(Target, target))),
+  );
   const api = Context.get(services, SessionClients);
   const session = yield* api.session(Redacted.make(actors.owner.cookies));
   const request = (method, path, data) =>
@@ -76,14 +92,19 @@ const program = Effect.gen(function* () {
   const prefix = `/api/organizations/${actors.organization.id}`;
   // The package as the catalog serves it; only the provider's origin changes, so its own patches
   // meet the fixture definition.
-  const files = JSON.parse(onServedFramework(packageBytes.toString())).files
-    .map((file) => ({
-      ...file,
-      content: file.content
-        .replaceAll("https://api.elevenlabs.io", origin)
-        .replaceAll('hosts: ["api.elevenlabs.io"]', `hosts: [${JSON.stringify(new URL(origin).host)}]`),
-    }));
-  const app = yield* request("POST", `${prefix}/apps/deploy`, { name: "ElevenLabs discovery proof", files });
+  const files = JSON.parse(onServedFramework(packageBytes.toString())).files.map((file) => ({
+    ...file,
+    content: file.content
+      .replaceAll("https://api.elevenlabs.io", origin)
+      .replaceAll(
+        'hosts: ["api.elevenlabs.io"]',
+        `hosts: [${JSON.stringify(new URL(origin).host)}]`,
+      ),
+  }));
+  const app = yield* request("POST", `${prefix}/apps/deploy`, {
+    name: "ElevenLabs discovery proof",
+    files,
+  });
   const appPath = `${prefix}/apps/${app.id}`;
   const connection = yield* request("POST", `${appPath}/accounts/user/elevenlabs/connections`, {});
   const account = yield* request("POST", `${prefix}/connections/${connection.id}/submit`, {
@@ -103,9 +124,14 @@ const program = Effect.gen(function* () {
 
 try {
   const result = await Effect.runPromise(
-    program.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer))),
+    program.pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer)),
+    ),
   );
-  await writeFile(join(directory, "result.json"), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(join(directory, "result.json"), `${JSON.stringify(result, null, 2)}\n`, {
+    mode: 0o600,
+  });
   assert.equal(result.health, "healthy");
   assert.deepEqual(result.routerErrors, []);
   assert.equal(result.tools, expectedTools(document));

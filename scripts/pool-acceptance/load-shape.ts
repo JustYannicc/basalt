@@ -90,29 +90,69 @@ const refuse = (field: string, rule: string): never => {
   throw new AcceptanceFailure(`POOL_LOAD_SHAPE ${field} must be ${rule}`);
 };
 
-function integer(input: JsonObject, field: string, min: number, max: number, fallback?: number) {
-  const value = input[field] ?? fallback;
+/** A field's value, or `fallback` when it is absent. A null is a value: it is refused, never the default. */
+const given = (input: JsonObject, field: string, fallback?: unknown) =>
+  input[field] === undefined ? fallback : input[field];
+
+/**
+ * The fields each level of the shape takes. Any other key is refused, so a misspelt key or one from
+ * a newer sheet never runs as if it were absent.
+ */
+const fields = {
+  shape: [
+    "concurrency",
+    "thinkSeconds",
+    "durationMinutes",
+    "calls",
+    "ramp",
+    "maxAttempts",
+    "attemptTimeoutSeconds",
+    "onNonPass",
+    "mix",
+  ],
+  ramp: ["from", "step", "intervalSeconds"],
+  kind: ["shape", "prompt", "stream", "model", "name", "weight", "ttfbProfileMs"],
+} as const;
+
+function known(input: JsonObject, at: string, allowed: readonly string[]) {
+  for (const key of Object.keys(input))
+    if (!allowed.includes(key))
+      throw new AcceptanceFailure(
+        `POOL_LOAD_SHAPE ${at}${JSON.stringify(key.slice(0, 64))} is not a field of the shape; it takes ${allowed.join(", ")}`,
+      );
+}
+
+function integer(
+  input: JsonObject,
+  field: string,
+  min: number,
+  max: number,
+  fallback?: number,
+  at = "",
+) {
+  const value = given(input, field, fallback);
   if (!Number.isSafeInteger(value) || (value as number) < min || (value as number) > max)
-    return refuse(field, `a whole number from ${min} to ${max}`);
+    return refuse(`${at}${field}`, `a whole number from ${min} to ${max}`);
   return value as number;
 }
 
 function parseKind(input: unknown, index: number): LoadKind {
   const at = `mix[${index}]`;
   if (!isObject(input)) return refuse(at, "an object");
+  known(input, `${at}.`, fields.kind);
   const shape = input.shape;
   if (!shapes.includes(shape as Shape)) return refuse(`${at}.shape`, "chat, responses or messages");
-  const prompt = input.prompt ?? "short";
+  const prompt = given(input, "prompt", "short");
   if (prompt !== "short" && prompt !== "long") return refuse(`${at}.prompt`, "short or long");
-  const stream = input.stream ?? true;
+  const stream = given(input, "stream", true);
   if (typeof stream !== "boolean") return refuse(`${at}.stream`, "true or false");
   // The seam for unstreamed calls: data turns them on once the emulated shapes judge them.
   if (!stream && !judgesUnstreamed)
     return refuse(`${at}.stream`, "true until the emulated shapes judge a non-streamed answer");
-  const model = input.model ?? defaultModels[shape as Shape];
+  const model = given(input, "model", defaultModels[shape as Shape]);
   if (typeof model !== "string" || !modelName.test(model))
     return refuse(`${at}.model`, "a model name the pool accepts");
-  const name = input.name ?? `${shape}-${prompt}${stream ? "" : "-unstreamed"}`;
+  const name = given(input, "name", `${shape}-${prompt}${stream ? "" : "-unstreamed"}`);
   if (typeof name !== "string" || !kindName.test(name))
     return refuse(`${at}.name`, "lowercase letters, digits and dashes");
   return {
@@ -121,14 +161,14 @@ function parseKind(input: unknown, index: number): LoadKind {
     prompt,
     stream,
     model,
-    weight: integer(input, "weight", 1, 1_000),
-    ttfbProfileMs: integer(input, "ttfbProfileMs", 0, 60_000, profileMs[prompt]),
+    weight: integer(input, "weight", 1, 1_000, undefined, `${at}.`),
+    ttfbProfileMs: integer(input, "ttfbProfileMs", 0, 60_000, profileMs[prompt], `${at}.`),
   };
 }
 
 /** Only the exact words: anything else is refused, so a misspelt count never runs as a stop. */
 function onNonPass(input: JsonObject): LoadShape["onNonPass"] {
-  const value = input.onNonPass === undefined ? "stop" : input.onNonPass;
+  const value = given(input, "onNonPass", "stop");
   if (value !== "stop" && value !== "count") return refuse("onNonPass", "stop or count");
   return value;
 }
@@ -143,18 +183,20 @@ export function parseLoadShape(text: string | undefined): LoadShape {
     return refuse("", "JSON");
   }
   if (!isObject(input)) return refuse("", "a JSON object");
+  known(input, "", fields.shape);
   const concurrency = integer(input, "concurrency", 1, 500, defaultShape.concurrency);
   const minutes = integer(input, "durationMinutes", 1, 120, defaultShape.durationMs / 60_000);
   let ramp: LoadRamp | undefined;
   if (input.ramp !== undefined) {
     if (!isObject(input.ramp)) return refuse("ramp", "an object");
+    known(input.ramp, "ramp.", fields.ramp);
     ramp = {
-      from: integer(input.ramp, "from", 1, concurrency),
-      step: integer(input.ramp, "step", 1, concurrency),
-      intervalMs: integer(input.ramp, "intervalSeconds", 1, 3_600) * 1_000,
+      from: integer(input.ramp, "from", 1, concurrency, undefined, "ramp."),
+      step: integer(input.ramp, "step", 1, concurrency, undefined, "ramp."),
+      intervalMs: integer(input.ramp, "intervalSeconds", 1, 3_600, undefined, "ramp.") * 1_000,
     };
   }
-  const mix = input.mix ?? defaultMix;
+  const mix = given(input, "mix", defaultMix);
   if (!Array.isArray(mix) || mix.length < 1 || mix.length > 20)
     return refuse("mix", "a list of 1 to 20 kinds");
   const kinds = input.mix === undefined ? defaultMix : mix.map(parseKind);

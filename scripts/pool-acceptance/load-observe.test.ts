@@ -316,6 +316,13 @@ test("onNonPass takes only stop or count, exactly; stop is the default and print
   assert.equal(parseLoadShape("{}").onNonPass, "stop");
   assert.equal(parseLoadShape('{"onNonPass":"stop"}').onNonPass, "stop");
   assert.equal(parseLoadShape('{"onNonPass":"count"}').onNonPass, "count");
+  // A misspelt key is no field of the shape, by the shape's own refusal of unknown keys.
+  for (const key of ["onNonpass", "on_non_pass", "onNonPassMode"])
+    assert.throws(
+      () => parseLoadShape(JSON.stringify({ [key]: "count" })),
+      new RegExp(`POOL_LOAD_SHAPE "${key}" is not a field of the shape`, "u"),
+      key,
+    );
 });
 
 test("counted, a run where every call passes still never passes, and observed with no restart is red", async () => {
