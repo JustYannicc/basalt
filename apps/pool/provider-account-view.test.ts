@@ -116,8 +116,11 @@ const membership = (
     bindingRevision: "one",
   })),
 });
+// A readable account keeps its routing state and message; a withheld one only its membership.
 const routing = (accounts: readonly Account[]) =>
   accounts.map(({ id, provider, state, message }) => ({ id, provider, state, message }));
+const members = (accounts: readonly Account[]) =>
+  accounts.map(({ id, provider }) => ({ id, provider }));
 
 test("native identity annotations preserve every pool member and routing state", () => {
   const before = view();
@@ -236,7 +239,8 @@ test("denied inspection and stale source replies cannot leak the pool's copied i
     assert.equal(account.bankedResets, null);
     assert.equal(account.observedAt, null);
     assert.equal(account.label.includes("old-private"), false);
-    assert.deepEqual(routing(after.accounts), routing(before.accounts));
+    assert.deepEqual(members(after.accounts), members(before.accounts));
+    assert.deepEqual([account.state, account.message], ["withheld", null]);
     assert.deepEqual(after.subscriptionAccountIds, before.subscriptionAccountIds);
   }
 });
@@ -457,3 +461,42 @@ for (const [name, row] of Object.entries(rows))
       row.outcome === "shown" ? [false, undefined] : [true, row.outcome === "marked" || undefined],
     );
   });
+
+// Home reports a cooldown and a refused sign-in alike. A viewer who may not read the account is
+// shown neither, nor its message or routing, and is never told a made-up state in their place.
+test("a withheld account's state is not shown: no cooldown, status message or routing", async () => {
+  const cooling = {
+    ...view().accounts[0]!,
+    state: "unavailable" as const,
+    message: "credential_quota",
+    credentialFailure: "unauthorized" as const,
+    usageRouting: {
+      use: "exhausted" as const,
+      eligible: false,
+      reason: "quota_exhausted" as const,
+      policy: "never" as const,
+    },
+  };
+  const denied = context(
+    async () => decodeSelectedAccountView({ state: "denied", account: { id: native } }),
+    async () => {
+      throw new Error("must not call");
+    },
+  );
+  const shown = async (extra: Partial<Account>) =>
+    (await providerAccountView(denied, { ...view(), accounts: [{ ...cooling, ...extra }] }))
+      .accounts[0]!;
+  for (const extra of [
+    {},
+    { state: "active" as const },
+    { state: "disabled" as const },
+    { state: "error" as const },
+  ]) {
+    const account = await shown(extra);
+    assert.deepEqual(
+      [account.state, account.message, account.usageRouting, account.credentialFailure],
+      ["withheld", null, undefined, undefined],
+    );
+    assert.equal(JSON.stringify(account).includes("quota"), false);
+  }
+});

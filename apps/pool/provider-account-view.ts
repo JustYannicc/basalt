@@ -153,11 +153,21 @@ function reportedFailure(error: unknown): boolean {
   );
 }
 
-/** Keep membership and credential/routing state while withholding identity and allowance data. */
+/** Keep membership while withholding identity, allowance and state. */
 function withheldAccount(account: Account): Account {
-  const { collection: _collection, usageCredits: _credits, ...member } = account;
+  const {
+    collection: _collection,
+    usageCredits: _credits,
+    usageRouting: _routing,
+    credentialFailure: _failure,
+    ...member
+  } = account;
   return {
     ...member,
+    // Home reports a cooldown and a refused sign-in alike, as unavailable; its message and the
+    // routing say which and why. None of it is this viewer's to see, so none is made up either.
+    state: "withheld",
+    message: null,
     label: account.nativeView?.state === "available" ? account.nativeView.account.label : "Account",
     plan: null,
     windows: [],
