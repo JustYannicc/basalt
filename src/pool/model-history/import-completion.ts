@@ -34,8 +34,7 @@ export const certificateKeys = [
 export const sameCertificate = (
   row: Record<string, unknown> | null,
   terms: CompletionTerms,
-): row is Record<string, unknown> =>
-  row !== null && certificateKeys.every((key) => row[key] === terms[key]);
+): boolean => row !== null && certificateKeys.every((key) => row[key] === terms[key]);
 
 export async function savedCompletion(db: HistoryDatabase, scope: CompletionScope) {
   return (
