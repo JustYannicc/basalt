@@ -303,7 +303,10 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
         const hit = [...new Set((change?.files ?? []).map(packageModule))]
           .filter((module) => uploaded.has(module))
           .sort();
-        if (hit.length) reaching.push(`${patch.file} (${patch.name}: ${listed(hit)})`);
+        if (hit.length)
+          reaching.push(
+            `${patch.file} (${patch.name}: ${listed(hit)}${change?.unknown ? "; which other modules it changes is not known" : ""})`,
+          );
         // A patch changed outside any carry, or a carry line no file section places: say so.
         else if (!change || change.unknown)
           possible.push(`${patch.file} (which ${patch.name} modules it changes is not known)`);

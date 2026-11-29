@@ -138,9 +138,11 @@ const nestedChanges = (carry: string, target: string) => {
   const changes = new Map<string, string>();
   // format-patch's signature (`-- ` then the git version) is no changed line of any file.
   const body = carry.replace(/\n-- \n[^\n]*\n*$/u, "\n");
+  let located = false;
   for (const section of body.split(/^(?=diff --git )/mu)) {
     const header = /^diff --git a\/(\S+) b\/(\S+)$/mu.exec(section);
     if (!header || (header[1] !== target && header[2] !== target)) continue;
+    located = true;
     for (const hunk of section.split(/^@@[^\n]*\n/mu).slice(1)) {
       let file = "";
       for (const line of hunk.split("\n")) {
@@ -151,6 +153,9 @@ const nestedChanges = (carry: string, target: string) => {
       }
     }
   }
+  // A carry without git headers still names this target (carryTargets' fallback), but no section
+  // here holds its lines: what it changes inside the dependency patch is not known.
+  if (!located) changes.set("", body);
   return changes;
 };
 

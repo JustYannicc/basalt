@@ -234,6 +234,9 @@ test("a carry that rewrites a dependency patch names the package files its chang
     files: ["src/Plan.ts"],
     unknown: false,
   });
+  // A carry without git headers names its target, but not which files inside it change.
+  const plain = `--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n+diff --git a/lib/Plan.js b/lib/Plan.js\n`;
+  assert.deepEqual(nestedTargets(undefined, plain, target!), { files: [], unknown: true });
   // A hunk that shows no nested header leaves its changed line's file unknown.
   const headless = `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n context\n+ added line\n`;
   assert.deepEqual(nestedTargets(undefined, headless, target!), { files: [], unknown: true });
@@ -527,12 +530,40 @@ test("the changed files are git's, with each changed carry's files and the per-r
   );
   assert.equal(result?.deployed, from);
   assert.equal(result?.upstreamPin, false);
+  // A carry that rewrites no dependency patch records none.
+  assert.equal(result?.dependencyPatches.size, 0);
   // The count line breaks the total down by where each file came from.
   assert.deepEqual(result?.counts, {
     byCommit: 2,
     fromCarries: 2,
     stamps: perReleaseFiles.length,
   });
+});
+
+test("the changed files record which package files a changed carry rewrites in a dependency patch", (context) => {
+  const repo = mkdtempSync(join(tmpdir(), "row-reasons-dependency-git-"));
+  context.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      encoding: "utf8",
+    }).trim();
+  const dependency = "patches/pkg@1.0.0.patch";
+  // A carry patching the dependency patch: its added section patches lib/changed.js.
+  const carry = (file: string) =>
+    `diff --git a/${dependency} b/${dependency}\n--- a/${dependency}\n+++ b/${dependency}\n@@ -1 +1,4 @@\n context\n+diff --git a/${file} b/${file}\n+--- a/${file}\n++++ b/${file}\n`;
+  git("init", "-q");
+  mkdirSync(join(repo, "patches"));
+  writeFileSync(join(repo, "patches/0001-carry.patch"), carry("lib/kept.js"));
+  git("add", ".");
+  git("commit", "-qm", "one");
+  const from = git("rev-parse", "HEAD");
+  writeFileSync(join(repo, "patches/0001-carry.patch"), carry("lib/changed.js"));
+  git("commit", "-qam", "two");
+  const result = changedFiles(repo, from, git("rev-parse", "HEAD"));
+  assert.deepEqual(
+    [...(result?.dependencyPatches ?? [])],
+    [[`.upstream/${dependency}`, { files: ["lib/changed.js", "lib/kept.js"], unknown: false }]],
+  );
 });
 
 test("a changed carry names only the files whose section really differs", () => {
