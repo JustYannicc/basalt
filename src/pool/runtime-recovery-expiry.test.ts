@@ -3,12 +3,14 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { automaticBudgetKey, automaticRecoveryAuthority } from "./automatic-authority.ts";
+import { consumeAutomaticAttempt } from "./automatic-recovery.ts";
 import { legacyRestartReplyMs, RuntimeRecovery, type RecoveryReceipt } from "./runtime-recovery.ts";
 import type { AutomaticApproval } from "./recovery-approval.ts";
 
 const minute = 60_000;
 const day = 24 * 60 * minute;
 const expiredLine = "POOL_RECOVERY_RECEIPT_EXPIRED";
+const attemptExpiredLine = "POOL_RECOVERY_ATTEMPT_EXPIRED";
 
 function fixture(t: TestContext) {
   const start = Date.UTC(2026, 10, 29, 2, 0, 0);
@@ -16,12 +18,20 @@ function fixture(t: TestContext) {
   let boot = crypto.randomUUID();
   let stops = 0;
   let afterStop: (() => Promise<void>) | undefined;
+  // While set, a receipt write never returns: the object resets between the attempt and it.
+  let cutAtReceipt: (() => void) | undefined;
   const lines: unknown[][] = [];
   t.mock.method(console, "warn", (...args: unknown[]) => void lines.push(args));
   const records = new Map<string, unknown>();
   const storage = {
     get: async <T>(key: string) => structuredClone(records.get(key)) as T | undefined,
-    put: async (key: string, value: unknown) => void records.set(key, structuredClone(value)),
+    put: async (key: string, value: unknown) => {
+      if (cutAtReceipt && key !== automaticBudgetKey) {
+        cutAtReceipt();
+        return new Promise<void>(() => {});
+      }
+      records.set(key, structuredClone(value));
+    },
   };
   const runtime = {
     instanceId: "a".repeat(64),
@@ -86,11 +96,20 @@ function fixture(t: TestContext) {
     await Promise.race([stopped, run]);
     return { run, release };
   };
+  /** Runs an approval until its started receipt's write, where a reset cuts it off. */
+  const cut = async (owner: Owner, value: AutomaticApproval) => {
+    const reached = new Promise<void>((resolve) => (cutAtReceipt = resolve));
+    const run = owner.recovery.run(value);
+    await Promise.race([reached, run]);
+    cutAtReceipt = undefined;
+  };
   return {
     start,
     construct,
     approval,
     held,
+    cut,
+    seed: (key: string, value: unknown) => void records.set(key, structuredClone(value)),
     attempt: (owner: Owner, value: AutomaticApproval) =>
       owner.recovery.run(value).then(
         (receipt) => receipt.status,
@@ -111,6 +130,7 @@ function fixture(t: TestContext) {
           | undefined
       )?.attempts.find((attempt) => attempt.operationId === id)?.status,
     expiries: () => lines.filter((line) => line[0] === expiredLine),
+    attemptExpiries: () => lines.filter((line) => line[0] === attemptExpiredLine),
   };
 }
 
@@ -215,3 +235,58 @@ for (const reader of ["inspect", "a repeated run"] as const)
     assert.deepEqual(f.expiries(), [[expiredLine, { operationId: first.operationId }]]);
     assert.equal(f.stops(), 1);
   });
+
+test("a stopped-path receipt left started past the bound reads as stored, not expired", async (t) => {
+  const f = fixture(t);
+  const operationId = crypto.randomUUID();
+  // The stopped path's own receipt, tagged by its action, on the same keys and budget.
+  const stopped = {
+    action: "start-stopped",
+    operationId,
+    target: { instanceId: "a".repeat(64) },
+    generation: 2,
+    status: "started",
+    startedAt: f.start,
+  };
+  f.seed(
+    automaticBudgetKey,
+    consumeAutomaticAttempt(undefined, { operationId, instanceId: "a".repeat(64) }, f.start),
+  );
+  f.seed(`runtime-recovery-v1:${operationId}`, stopped);
+  f.set(f.start + 30 * minute);
+  const owner = f.construct();
+  assert.deepEqual((await owner.recovery.inspect(operationId)).receipt, stopped);
+  assert.equal(await f.attempt(owner, f.approval()), "automatic-recovery-uncertain");
+  assert.deepEqual(f.stored(operationId), stopped);
+  assert.equal(f.attemptStatus(operationId), "started");
+  assert.equal(f.expiries().length, 0);
+  assert.equal(f.attemptExpiries().length, 0);
+  assert.equal(f.stops(), 0);
+});
+
+test("attempts a reset cut off before their receipt expire without one and count against the cooldown and the daily limit", async (t) => {
+  const f = fixture(t);
+  const first = f.approval();
+  await f.cut(f.construct(), first);
+  assert.equal(f.stored(first.operationId), undefined);
+  f.advance(legacyRestartReplyMs);
+  assert.equal(await f.attempt(f.construct(), f.approval()), "automatic-recovery-uncertain");
+  f.advance(1);
+  // Its own outcome, told apart from a receipt that aged, and it still holds the half hour.
+  assert.equal(await f.attempt(f.construct(), f.approval()), "automatic-recovery-cooldown");
+  assert.equal(f.attemptStatus(first.operationId), "expired-without-receipt");
+  assert.deepEqual(f.attemptExpiries(), [[attemptExpiredLine, { operationId: first.operationId }]]);
+  for (let round = 1; round < 3; round++) {
+    f.set(f.start + round * 30 * minute);
+    await f.cut(f.construct(), f.approval());
+  }
+  f.set(f.start + 90 * minute);
+  assert.equal(await f.attempt(f.construct(), f.approval()), "automatic-recovery-daily-limit");
+  assert.equal(f.attemptExpiries().length, 3);
+  assert.equal(f.expiries().length, 0);
+  assert.equal(f.stops(), 0);
+  f.set(f.start + day);
+  assert.equal(await f.attempt(f.construct(), f.approval()), "ready");
+  assert.equal(f.stops(), 1);
+  assert.equal(f.attemptExpiries().length, 3);
+});
