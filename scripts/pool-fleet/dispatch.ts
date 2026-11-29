@@ -15,8 +15,10 @@ import {
   UsageRollup,
   CaptureHours,
   type ControllerAccess,
+  type ReadSessions,
 } from "./controller.ts";
-import { crashReadyCell } from "./crash-cell.ts";
+import { crashReadyCell, testPoolPattern } from "./crash-cell.ts";
+import { testDeviceSecret } from "../release/acceptance-test-device-secret.ts";
 import { readEnd, type RuntimeEnd } from "../../src/pool/runtime-slots/container-end.ts";
 import {
   readFailure,
@@ -72,8 +74,15 @@ export interface DispatchInput {
 export interface FleetAcceptance {
   client: PoolAcceptanceClient;
   credential: ModelAuth;
+  /**
+   * The test device's own pool, from its masked secret, present exactly when `access` is: the only
+   * pool a crash may cut. No input, env value, log line or output ever carries it.
+   */
+  pool?: string;
   model?: string;
-  /** Present only for a dedicated acceptance pool; absent, the lane never sends an owner token. */
+  /** Which device signs: the release's own, or the test pool's. */
+  device: "release" | "test";
+  /** Present only for the test pool of the acceptance identity; absent, no owner token is sent. */
   access?: PoolAccess;
 }
 export interface DispatchDependencies {
@@ -235,6 +244,39 @@ const needAcceptance = ({ acceptance }: DispatchDependencies) =>
   acceptance instanceof FleetLaneRefused ? Effect.fail(acceptance) : Effect.succeed(acceptance);
 
 /**
+ * A crash cuts calls, so it runs only on the test device of the acceptance identity, in that
+ * device's own pool. Nothing turns it on for the release's device, whose pool may hold people's work.
+ */
+const crashPool = (acceptance: FleetAcceptance) => {
+  if (acceptance.device !== "test")
+    return Effect.fail(
+      refuse(
+        "crash-needs-test-device",
+        "crash-cell runs only on the test pool's device; the release's device is never crashed.",
+        "Dispatch with device test once the test device is registered in its test pool.",
+      ),
+    );
+  if (acceptance.pool === undefined)
+    return Effect.fail(
+      refuse(
+        "test-device-not-acceptance",
+        `The test device (${testDeviceSecret}) is not the acceptance identity's, so its pool is not a test pool.`,
+        `Register the test device for the acceptance identity and update the ${testDeviceSecret} secret.`,
+      ),
+    );
+  // Its value is never echoed: it comes from a masked secret.
+  if (!testPoolPattern.test(acceptance.pool))
+    return Effect.fail(
+      refuse(
+        "test-pool-invalid",
+        `The test device's pool (${testDeviceSecret}) is not a real pool's id (app_ followed by 1 to 124 letters, digits, - or _); the crash may cut only that pool's calls.`,
+        `Register the test device in an app pool and update the ${testDeviceSecret} secret.`,
+      ),
+    );
+  return Effect.succeed(acceptance.pool);
+};
+
+/**
  * The GO is the gate. A model socket can outlive the isolate that took its lease, so the cell's own
  * read of its open connections is said plainly whenever it doesn't show the cell idle.
  */
@@ -245,7 +287,7 @@ const connectionWarning = (connections: number | null | undefined) =>
       ? `${connections} connections are open on this cell; the override may cut them`
       : "the connection read failed; nothing proves this cell is idle";
 
-const program = (input: DispatchInput, deps: DispatchDependencies) =>
+const program = (input: DispatchInput, deps: DispatchDependencies, retried: ReadSessions[]) =>
   Effect.gen(function* () {
     if (!modes.includes(input.mode as Mode))
       return yield* Effect.fail(
@@ -294,8 +336,17 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
           "Leave it empty for the default.",
         ),
       );
+    // Before anything is read, signed or sent.
+    if (mode === "crash-cell") yield* needAcceptance(deps).pipe(Effect.flatMap(crashPool));
     const worker = yield* poolWorkerName(deps.cloudflare);
-    const access = deps.controller(worker);
+    const access: ControllerAccess = {
+      ...deps.controller(worker),
+      // A read the pool never answered goes again on a fresh session; the run says each one.
+      sessions: (read) => {
+        retried.push(read);
+        deps.log(`read_sessions action=${read.action} sessions=${read.sessions} ok=${read.ok}`);
+      },
+    };
     const evidence: Record<string, unknown> = { controllerCode: access.code };
     // inspect and retire-check send nothing, so their probe waits out the controller's code handover
     // too, but only for what's left of it since the PoolWorker's latest deployment: the lane holds
@@ -391,9 +442,7 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
       const acceptance =
         deps.acceptance instanceof FleetLaneRefused
           ? `refused (${deps.acceptance.reason})`
-          : deps.acceptance.access
-            ? "full"
-            : "device-only (no dedicated acceptance pool)";
+          : `${deps.acceptance.device} device, ${deps.acceptance.access ? "full" : "device-only (no owner token)"}`;
       deps.log(`acceptance=${acceptance}`);
       return { ...evidence, acceptance, ...(yield* keepingWait(read())) };
     }
@@ -438,6 +487,7 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
     // accept waits for a ready cell first and keeps requiring one.
     if (mode === "accept") return { ...evidence, acceptance: yield* accept(true) };
     if (mode === "crash-cell") {
+      const pool = yield* crashPool(acceptance);
       const traffic = new OwnTraffic(
         acceptance.client,
         acceptance.credential,
@@ -461,6 +511,8 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
         controller: access,
         go: input.go,
         operator: "pool-fleet",
+        // The controller lets the kill cut only this pool's calls.
+        pool,
         // Every fifth request is a streamed turn, so inference is proven, not only routing.
         // Past the turn budget, or once the user's cap answers, it reads the catalog instead:
         // the cap is the user's, so its turn is no failed request.
@@ -593,11 +645,20 @@ const program = (input: DispatchInput, deps: DispatchDependencies) =>
 
 export async function runPoolFleet(input: DispatchInput, deps: DispatchDependencies) {
   const startedAt = new Date(deps.now()).toISOString();
-  const outcome = await Effect.runPromise(Effect.result(program(input, deps)));
+  const retried: ReadSessions[] = [];
+  const outcome = await Effect.runPromise(Effect.result(program(input, deps, retried)));
   const secrets = [deps.cloudflare.accountId];
+  const readSessions = retried.length ? { readSessions: retried } : {};
   if (Result.isSuccess(outcome))
     return redact(
-      { mode: input.mode, go: input.go, startedAt, ok: true, result: outcome.success },
+      {
+        mode: input.mode,
+        go: input.go,
+        startedAt,
+        ok: true,
+        ...readSessions,
+        result: outcome.success,
+      },
       secrets,
     );
   const failure = outcome.failure;
@@ -609,7 +670,10 @@ export async function runPoolFleet(input: DispatchInput, deps: DispatchDependenc
     ("rollback" in failure || "evidence" in failure)
       ? failure
       : { cause: describeError(failure), couldNotTest: isCapReached(failure) };
-  return redact({ mode: input.mode, go: input.go, startedAt, ok: false, ...detail }, secrets);
+  return redact(
+    { mode: input.mode, go: input.go, startedAt, ok: false, ...readSessions, ...detail },
+    secrets,
+  );
 }
 
 const couldNotTest = (result: Awaited<ReturnType<typeof runPoolFleet>>) =>
@@ -631,6 +695,12 @@ export function stepSummary(result: Awaited<ReturnType<typeof runPoolFleet>>) {
       ? (result.result as { bookmark?: { at?: unknown } } | undefined)?.bookmark
       : undefined;
   if (bookmark) lines.push(`- Controller storage bookmark taken at ${String(bookmark.at)}`);
+  if ("readSessions" in result && result.readSessions?.length)
+    lines.push(
+      `- Reads sent again because the pool never answered: ${result.readSessions
+        .map((read) => `${read.action} on ${read.sessions} sessions${read.ok ? "" : ", failed"}`)
+        .join("; ")}`,
+    );
   if (!result.ok && "cause" in result) lines.push(`- Cause: ${String(result.cause)}`);
   if (!result.ok && "rollback" in result)
     lines.push(`- Rollback: \`${JSON.stringify(result.rollback)}\``);

@@ -161,3 +161,16 @@ test("the stage pool's own registration makes a models-only device the release t
     `Bearer ${f.server.keys[0]!.api_key}`,
   );
 });
+
+test("a runner whose clock is a little ahead of the stage pool's still registers", async () => {
+  // The intent keeps a margin short of the pool's setup lifetime; zero margin refuses it.
+  for (const aheadMs of [1, 1_000, 4_000]) {
+    const f = fixture();
+    const device = await registerRehearsalAcceptanceDevice(
+      input,
+      async (url, init) => f.nativeControl(new Request(url, init)),
+      () => f.now() + aheadMs,
+    );
+    assert.equal((await f.registry())[device.computer]?.state, "active", String(aheadMs));
+  }
+});

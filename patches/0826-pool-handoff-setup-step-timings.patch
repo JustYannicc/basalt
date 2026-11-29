@@ -1,0 +1,230 @@
+diff --git a/e2e/support/legacy-pool-handoff-setup.ts b/e2e/support/legacy-pool-handoff-setup.ts
+--- a/e2e/support/legacy-pool-handoff-setup.ts
++++ b/e2e/support/legacy-pool-handoff-setup.ts
+@@ -5,6 +5,7 @@ import { SessionClients, body } from "./api.ts";
+ import { cloudLocks } from "./cloud-locks.ts";
+ import { scenarioLifetime } from "./lifecycle.ts";
+ import { RuntimeLive, Target } from "./platform.ts";
++import { stepTimings } from "./step-timings.ts";
+ 
+ const Resource = Schema.Struct({ id: Schema.String });
+ const App = Schema.Struct({ id: Schema.String, name: Schema.String });
+@@ -17,23 +18,36 @@ const prepare = (diagnostic: string, nativeSources: boolean) =>
+   Effect.gen(function* () {
+     const api = yield* SessionClients,
+       actors = yield* Actors,
+-      database = yield* cloudLocks,
+       fs = yield* FileSystem.FileSystem,
+       path = yield* Path.Path;
++    const timed = yield* stepTimings(diagnostic.replace(/\.json$/u, "-steps.json"));
++    const database = yield* timed("cloud locks", cloudLocks);
+     const prefix = `/api/organizations/${actors.organization.id}`;
+-    const viewer = yield* body(
+-      Schema.Struct({ userId: Schema.String }),
+-      yield* api.request(actors.owner, "GET", "/api/viewer"),
++    const viewer = yield* timed(
++      "viewer",
++      Effect.gen(function* () {
++        return yield* body(
++          Schema.Struct({ userId: Schema.String }),
++          yield* api.request(actors.owner, "GET", "/api/viewer"),
++        );
++      }),
++    );
++    // The lock fixture starts and connects to the database on its first statement.
++    yield* timed(
++      "cloud locks first statement",
++      database.run({
++        sql: `update "user" set "emailVerified" = true where id=$1`,
++        params: [viewer.userId],
++      }),
++    );
++    const created = yield* timed(
++      "pool create",
++      api.request(actors.owner, "POST", `${prefix}/pools`, {
++        name: "Retained pool",
++        requestId: crypto.randomUUID(),
++        newInstance: true,
++      }),
+     );
+-    yield* database.run({
+-      sql: `update "user" set "emailVerified" = true where id=$1`,
+-      params: [viewer.userId],
+-    });
+-    const created = yield* api.request(actors.owner, "POST", `${prefix}/pools`, {
+-      name: "Retained pool",
+-      requestId: crypto.randomUUID(),
+-      newInstance: true,
+-    });
+     if (created.status !== 200)
+       yield* fs.writeFileString(
+         diagnostic,
+@@ -60,59 +74,74 @@ const prepare = (diagnostic: string, nativeSources: boolean) =>
+       const source = yield* fs
+         .readFileString(path.resolve(`../src/catalog/provider-apps/${requirement}.json`))
+         .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(Source))));
+-      const provider = yield* body(
+-        Resource,
+-        nativeSources
+-          ? yield* api.request(actors.owner, "POST", `${prefix}/apps/install`, {
+-              entry: `provider-${requirement}`,
+-              name: `Synthetic ${requirement}`,
+-            })
+-          : yield* api.request(actors.owner, "POST", `${prefix}/apps/deploy`, {
+-              name: `Retained ${requirement}`,
+-              files: source.files,
+-            }),
++      const provider = yield* timed(
++        `deploy ${requirement}`,
++        Effect.gen(function* () {
++          return yield* body(
++            Resource,
++            nativeSources
++              ? yield* api.request(actors.owner, "POST", `${prefix}/apps/install`, {
++                  entry: `provider-${requirement}`,
++                  name: `Synthetic ${requirement}`,
++                })
++              : yield* api.request(actors.owner, "POST", `${prefix}/apps/deploy`, {
++                  name: `Retained ${requirement}`,
++                  files: source.files,
++                }),
++          );
++        }),
+       );
+       for (let index = 0; index < count; index++) {
+-        const connection = yield* body(
+-          Resource,
+-          yield* api.request(
+-            actors.owner,
+-            "POST",
+-            `${prefix}/apps/${provider.id}/accounts/app/${requirement}/connections`,
+-            { destination: { kind: "personal" } },
+-          ),
+-        );
+-        const interactive = `${prefix}/connections/${connection.id}/interactive`;
+-        expect(
+-          (yield* api.request(actors.owner, "POST", `${interactive}/start`, { method })).status,
+-        ).toBe(200);
+-        const connected = yield* body(
+-          Schema.Struct({ state: Schema.Literal("connected"), account: Resource }),
+-          yield* api.request(actors.owner, "GET", `${interactive}/status`),
++        const connected = yield* timed(
++          `connect ${requirement} ${index + 1}`,
++          Effect.gen(function* () {
++            const connection = yield* body(
++              Resource,
++              yield* api.request(
++                actors.owner,
++                "POST",
++                `${prefix}/apps/${provider.id}/accounts/app/${requirement}/connections`,
++                { destination: { kind: "personal" } },
++              ),
++            );
++            const interactive = `${prefix}/connections/${connection.id}/interactive`;
++            expect(
++              (yield* api.request(actors.owner, "POST", `${interactive}/start`, { method })).status,
++            ).toBe(200);
++            return yield* body(
++              Schema.Struct({ state: Schema.Literal("connected"), account: Resource }),
++              yield* api.request(actors.owner, "GET", `${interactive}/status`),
++            );
++          }),
+         );
+         accounts.push({ id: connected.account.id, requirement });
+-        if (nativeSources)
+-          expect(
+-            (yield* api.request(
+-              actors.owner,
+-              "PUT",
+-              `${prefix}/apps/${provider.id}/accounts/app/${requirement}/${connected.account.id}`,
+-            )).status,
+-          ).toBe(200);
+-        expect(
+-          (yield* api.request(
+-            actors.owner,
+-            "PUT",
+-            `${appPath}/accounts/app/${requirement}/${connected.account.id}`,
+-          )).status,
+-        ).toBe(200);
++        yield* timed(
++          `link ${requirement} ${index + 1}`,
++          Effect.gen(function* () {
++            if (nativeSources)
++              expect(
++                (yield* api.request(
++                  actors.owner,
++                  "PUT",
++                  `${prefix}/apps/${provider.id}/accounts/app/${requirement}/${connected.account.id}`,
++                )).status,
++              ).toBe(200);
++            expect(
++              (yield* api.request(
++                actors.owner,
++                "PUT",
++                `${appPath}/accounts/app/${requirement}/${connected.account.id}`,
++              )).status,
++            ).toBe(200);
++          }),
++        );
+       }
+     }
+     const links = () =>
+       api
+         .request(actors.owner, "GET", `${appPath}/accounts/app`)
+         .pipe(Effect.flatMap((response) => body(Links, response)));
+-    const beforeLinks = yield* links();
++    const beforeLinks = yield* timed("links read", links());
+     expect(beforeLinks.filter((link) => link.requirement === "pool")).toHaveLength(1);
+     expect(beforeLinks).toHaveLength(nativeSources ? 6 : 5);
+     const control = beforeLinks.find((link) => link.requirement === "pool")!.account.id;
+@@ -121,7 +150,7 @@ const prepare = (diagnostic: string, nativeSources: boolean) =>
+         sql: `select id, owner, provider, method, credential_generation, md5(encrypted_credentials::text) as credentials_hash from executor_accounts where id=$1`,
+         params: [control],
+       });
+-    const beforeControl = yield* controlState();
++    const beforeControl = yield* timed("control read", controlState());
+     expect(beforeControl).toHaveLength(1);
+ 
+     return { pool, accounts, beforeLinks, control, beforeControl, database };
+diff --git a/e2e/support/step-timings.ts b/e2e/support/step-timings.ts
+new file mode 100644
+--- /dev/null
++++ b/e2e/support/step-timings.ts
+@@ -0,0 +1,37 @@
++import { Clock, Effect, Exit, FileSystem } from "effect";
++
++export interface StepTiming {
++  readonly step: string;
++  readonly startedMs: number;
++  durationMs?: number;
++  outcome?: "ok" | "failed";
++}
++
++/**
++ * Times a setup's steps into `file`, writing every step's start and end as they happen. A setup
++ * cut off by its hook deadline then still names the step it was in, with no duration, and how
++ * long each earlier one took. A failed write never fails the setup.
++ */
++export const stepTimings = (file: string) =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const origin = yield* Clock.currentTimeMillis;
++    const steps: StepTiming[] = [];
++    // Suspended, so each write carries the steps as they are at that moment. Uninterruptible: a
++    // deadline landing between the file's open and its write would leave it empty.
++    const save = Effect.suspend(() =>
++      fs.writeFileString(file, JSON.stringify(steps), { mode: 0o600 }),
++    ).pipe(Effect.ignore, Effect.uninterruptible);
++    return <A, E, R>(step: string, work: Effect.Effect<A, E, R>) =>
++      Effect.gen(function* () {
++        const at = yield* Clock.currentTimeMillis;
++        const entry: StepTiming = { step, startedMs: at - origin };
++        steps.push(entry);
++        yield* save;
++        const exit = yield* Effect.exit(work);
++        entry.durationMs = (yield* Clock.currentTimeMillis) - at;
++        entry.outcome = Exit.isSuccess(exit) ? "ok" : "failed";
++        yield* save;
++        return yield* exit;
++      });
++  });

@@ -479,6 +479,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
       signInRoutes: {
         beginSignIn: (session, route) => this.routes.beginSignIn(session, route),
         settleSignIn: (session, references) => this.routes.settleSignIn(session, references),
+        settleRuleless: (references) => this.routes.settleRuleless(references),
         servingImage: async () =>
           servingImage(env.POOL_IMAGE_HASH, await ctx.storage.get(slotSelectionKey)),
       },

@@ -39,9 +39,13 @@ function container() {
 export class Root extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    // A slow start, as a loaded runner gives one: a call arriving meanwhile waits for it.
+    const start = Number(env.FIXTURE_START_MS ?? 0);
+    if (start) ctx.blockConcurrencyWhile(() => scheduler.wait(start));
     Object.defineProperty(ctx, 'container', { value: container() });
     this.inner = new PoolContainer(ctx, environment(env));
   }
+  start() {}
   fetch(request) {
     if (new URL(request.url).searchParams.has('crash')) throw Error('synthetic-controller-failure');
     return this.inner.fetch(request);
@@ -53,6 +57,10 @@ export class Root extends DurableObject {
 export default { async fetch(request, env, ctx) {
   const url = new URL(request.url);
   if (url.pathname === '/__events') return Response.json(events);
+  if (url.pathname === '/__start') {
+    await env.Root.getByName('control-plane').start();
+    return new Response(null);
+  }
   const occupied = url.searchParams.get('occupied');
   if (occupied) await env.Root.getByName('control-plane').occupy(Number(occupied));
   const lookup = Number(url.searchParams.get('lookup') ?? 0);
