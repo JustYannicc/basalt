@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-hydration-error-names-where",
+  "file": "0834-hydration-error-names-where.patch",
+  "content_sha256": "dfd199dd654a32aded896c2fb4a30c849563675fe29ab83978ac7abc3783786b",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}
