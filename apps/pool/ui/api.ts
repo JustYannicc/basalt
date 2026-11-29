@@ -12,6 +12,7 @@ import type {
   view,
 } from "../index.ts";
 import { readWhileActive } from "./active-read.ts";
+import { usageRefusal } from "./read-answer.ts";
 import { productName } from "../deployment.ts";
 import type { PoolView, UsageSummary } from "../contract.ts";
 
@@ -76,16 +77,10 @@ export const pool = {
           body: JSON.stringify({ version: context.version ?? context.deployment, input }),
         });
         if (!response.ok)
-          return {
-            ok: false,
-            error: response.status === 403 ? "unauthorized" : "backend_unavailable",
-            message:
-              response.status === 403
-                ? "Pool usage is available to managers only."
-                : response.status === 409
-                  ? "This pool app was just updated. Reload to read its usage."
-                  : "Usage could not be read. Try again.",
-          };
+          return usageRefusal(response.status, {
+            forbidden: "Pool usage is available to managers only.",
+            failed: "Usage could not be read. Try again.",
+          });
         return { ok: true, value: await response.json() };
       });
     } catch (error) {
@@ -109,14 +104,10 @@ export const pool = {
         body: JSON.stringify({ version: context.version ?? context.deployment, input }),
       });
       if (!response.ok)
-        return {
-          ok: false,
-          error: response.status === 403 ? "unauthorized" : "backend_unavailable",
-          message:
-            response.status === 403
-              ? "Your usage isn't available for this pool."
-              : "Your usage could not be read. Reload and try again.",
-        };
+        return usageRefusal(response.status, {
+          forbidden: "Your usage isn't available for this pool.",
+          failed: "Your usage could not be read. Reload and try again.",
+        });
       return { ok: true, value: await response.json() };
     } catch {
       return {
