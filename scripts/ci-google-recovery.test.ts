@@ -65,18 +65,20 @@ test("Google recovery and diagnostics retain every original command, environment
       cwd: ".upstream",
     },
   ]);
-  const plans = Object.values(readDeclarations().files).flatMap((file) =>
-    Object.entries(file.scenarios),
-  );
-  const selected = (group: string) =>
-    plans
+  // Read once and shared with patternForGroup: each read parses every e2e declaration.
+  const declarations = readDeclarations();
+  const plans = Object.values(declarations.files).flatMap((file) => Object.entries(file.scenarios));
+  const selected = (group: string) => {
+    const pattern = new RegExp(patternForGroup(group, undefined, undefined, declarations));
+    return plans
       .filter(([, plan]) => {
         const target = plan.targets.cloud;
         assert.ok(target !== null && typeof target === "object" && "status" in target);
-        return target.status === "scheduled" && new RegExp(patternForGroup(group)).test(plan.title);
+        return target.status === "scheduled" && pattern.test(plan.title);
       })
       .map(([key]) => key)
       .sort();
+  };
   assert.deepEqual(
     selected("google-account-recovery:google-recovery-through-signed-cloud-operations"),
     [
