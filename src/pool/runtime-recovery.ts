@@ -188,10 +188,11 @@ export class RuntimeRecovery {
             }));
           if (drift.length) throw new RecoveryRefused(409, drift);
         }
+        // Before the automatic attempt is consumed, so a refusal here leaves nothing behind.
+        if (approval.expiresAt <= this.now()) throw new RecoveryRefused(401);
         if (approval.action === "restart-automatic") {
           await this.automatic!.consume(approval);
         }
-        if (approval.expiresAt <= this.now()) throw new RecoveryRefused(401);
         await this.storage.put(key, started);
         consumed = true;
       };
