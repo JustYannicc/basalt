@@ -373,3 +373,19 @@ test("a row with named properties prints as before, even when the provider named
     "Mock (Cloudflare.Container update: instanceType)",
   ]);
 });
+
+test("(d) a teardown never targets the shared mTLS trust root, whatever its row records", () => {
+  const plan = {
+    resources: {
+      DatabaseCertificateAuthority: {
+        action: "orphaned",
+        state: {
+          resourceType: "Cloudflare.MtlsCertificate.MtlsCertificate",
+          attr: { id: "cert-1", name: "basalt-test-pr-7-ca" },
+        },
+      },
+    },
+    deletions: {},
+  };
+  assert.deepEqual(destroyTargets(plan as never), []);
+});
