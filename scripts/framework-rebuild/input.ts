@@ -21,6 +21,18 @@ export const toolchains = {
 export const generationName = (key: string) =>
   createHash("sha256").update(`dependency-generation:${key}`).digest("hex").slice(0, 32);
 
+/**
+ * The environment the rebuild runs a historical commit's commands in: the runner's, without the
+ * release-download flag. Unset, each commit's own preparation picks the install its production
+ * deploy made, since release workflows never set it: older sources install every lifecycle, and
+ * sources from the default change on omit the release-only runtimes.
+ */
+export const rebuildEnvironment = (env: NodeJS.ProcessEnv) => {
+  const environment = { ...env };
+  delete environment.BASALT_CI_OMIT_RELEASE_DOWNLOADS;
+  return environment;
+};
+
 export const sha256 = (bytes: string | Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 

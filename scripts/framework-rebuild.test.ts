@@ -19,6 +19,7 @@ import {
   generationName,
   pinPreparation,
   pinnedPreparation,
+  rebuildEnvironment,
   rebuildInput,
   sha256,
   verifyGeneration,
@@ -464,4 +465,31 @@ test("the workflow's staged controller loads from a copy of its folder alone", (
   } finally {
     rmSync(staged, { recursive: true, force: true });
   }
+});
+
+test("the rebuild runs each commit's preparation in the install mode its production deploy used", () => {
+  // Whatever the runner sets, the commands see no release-download flag.
+  for (const flag of ["true", "false", "1"])
+    assert.equal(
+      "BASALT_CI_OMIT_RELEASE_DOWNLOADS" in
+        rebuildEnvironment({ BASALT_CI_OMIT_RELEASE_DOWNLOADS: flag }),
+      false,
+      flag,
+    );
+  const environment = rebuildEnvironment({ BASALT_CI_OMIT_RELEASE_DOWNLOADS: "true" });
+  // Sources before the default changed omitted only when the flag was exactly "true", and release
+  // workflows never set it: unset, an older source installs every lifecycle, as production did.
+  assert.equal(environment.BASALT_CI_OMIT_RELEASE_DOWNLOADS === "true", false);
+  // From the default change on, preparation's own rule omits with the flag unset, as production does.
+  const lifecycles = new URL("./ci/dependency-lifecycles.ts", import.meta.url).href;
+  const newer = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { omitsReleaseDownloads } from ${JSON.stringify(lifecycles)}; process.stdout.write(String(omitsReleaseDownloads()));`,
+    ],
+    { env: environment, encoding: "utf8" },
+  );
+  assert.equal(newer.stdout, "true", newer.stderr);
 });
