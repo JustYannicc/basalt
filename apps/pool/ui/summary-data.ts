@@ -224,11 +224,14 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
         const marker = {};
         setReading(marker);
         setFailed(undefined);
+        // A sample is read at the pool's own instant, so no page clock is compared with the sample's
+        // stamp. The page's first instant is refused after 5 minutes, and any instant before the
+        // new sample leaves it out. Usage keeps its own bounds.
         const entry = {
           api,
           key,
           bounds: previous.bounds,
-          now: Date.parse(previous.bounds.to),
+          now: Date.now(),
           controller: new AbortController(),
           publish: (value: NonNullable<SummaryState["capacity"]>, version: string) => {
             if (id !== pending.id) return;
@@ -246,7 +249,11 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
                               value: withRequests(value.value, snapshot.value.summary.value),
                             }
                           : value,
-                      coherent: snapshot.value.coherent && version === previous.version,
+                      coherent:
+                        snapshot.value.coherent &&
+                        version === previous.version &&
+                        value.ok &&
+                        value.value.to === Date.parse(previous.bounds.to),
                     },
                   }
                 : snapshot,
@@ -262,7 +269,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
         capacityNeedsRead.current = true;
         try {
           await capacity.read(
-            () => api.capacity(entry.bounds.days, entry.now, entry.controller.signal),
+            () => api.capacity(entry.bounds.days, undefined, entry.controller.signal),
             (value, _version, accepted) => {
               capacityNeedsRead.current = false;
               entry.publish(value, versionOf(accepted));

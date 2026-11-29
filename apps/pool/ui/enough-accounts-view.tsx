@@ -5,7 +5,13 @@ import type { PoolView } from "../contract.ts";
 import type { Result } from "../index.ts";
 import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import type { PoolApi } from "./api.ts";
-import { enoughRows, uncountedText, weeklyText, type EnoughRow } from "./enough-accounts.ts";
+import {
+  enoughRows,
+  readAgeText,
+  uncountedText,
+  weeklyText,
+  type EnoughRow,
+} from "./enough-accounts.ts";
 import { whenText, type LabVerdict } from "./enough-verdict.ts";
 import { healthText } from "./lab-health.ts";
 import { LabMark } from "./lab.tsx";
@@ -48,15 +54,21 @@ function Meter({ share, label }: { share: number; label: string }) {
   );
 }
 
-function Weekly({ row, name }: { row: EnoughRow; name: string }) {
+function Weekly({ row, name, now }: { row: EnoughRow; name: string; now: number }) {
   const weekly = row.weekly;
   const why = uncountedText(row);
   if (weekly === null)
     return (
       <span className="text-xs text-muted-foreground">
-        {row.notServing === row.accounts ? why : "No current weekly reading"}
+        {row.notServing === row.accounts ? why : "No weekly reading"}
       </span>
     );
+  const notes = [
+    weekly.resetAt !== null &&
+      `${weekly.resets > 1 ? "first reset" : "resets"} ${whenText(weekly.resetAt)}`,
+    why,
+    readAgeText(weekly.readAt, now),
+  ].filter((note): note is string => typeof note === "string");
   const text = weeklyText(row);
   return (
     <div className="min-w-0">
@@ -68,23 +80,19 @@ function Weekly({ row, name }: { row: EnoughRow; name: string }) {
         <span className="ml-auto font-semibold tabular-nums">{formatShare(weekly.share)}</span>
       </div>
       <Meter share={weekly.share} label={`${name} weekly left`} />
-      <div className="text-xs text-muted-foreground">
-        {weekly.resetAt !== null &&
-          `${weekly.resets > 1 ? "first reset" : "resets"} ${whenText(weekly.resetAt)}`}
-        {weekly.resetAt !== null && why !== null ? " · " : ""}
-        {why}
-      </div>
+      <div className="text-xs text-muted-foreground">{notes.join(" · ")}</div>
     </div>
   );
 }
 
-function FiveHour({ row, name }: { row: EnoughRow; name: string }) {
+function FiveHour({ row, name, now }: { row: EnoughRow; name: string; now: number }) {
   if (row.fiveHour === null)
     return (
       <span className="text-xs text-muted-foreground">
-        {row.fiveHourExpected ? "No current 5-hour reading" : "no 5-hour window"}
+        {row.fiveHourExpected ? "No 5-hour reading" : "no 5-hour window"}
       </span>
     );
+  const age = readAgeText(row.fiveHour.readAt, now);
   return (
     <div className="min-w-0">
       <div className="flex items-baseline gap-1.5">
@@ -97,6 +105,7 @@ function FiveHour({ row, name }: { row: EnoughRow; name: string }) {
         </span>
       </div>
       <Meter share={row.fiveHour.share} label={`${name} 5-hour left`} />
+      {age !== null && <div className="text-xs text-muted-foreground">{age}</div>}
     </div>
   );
 }
@@ -226,8 +235,8 @@ export function EnoughAccounts({
                   <div className="max-[720px]:col-span-2">
                     <Accounts row={row} api={api} />
                   </div>
-                  <Weekly row={row} name={name} />
-                  <FiveHour row={row} name={name} />
+                  <Weekly row={row} name={name} now={now} />
+                  <FiveHour row={row} name={name} now={now} />
                   <div className="max-[720px]:col-span-2">
                     <Verdict verdict={row.verdict} />
                   </div>

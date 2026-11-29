@@ -5,15 +5,19 @@ import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import { accountWindows, resetSummary, resetSummaryText } from "./account-limits.ts";
 import { capacityInputs, inspection } from "./account-view.ts";
 import { planName } from "./capacity-model.ts";
-import { hasCurrentLimitReading, supportedLimitWindows } from "./capacity-support.ts";
+import { heldReading, supportedLimitWindows } from "./capacity-support.ts";
 import { labVerdict, type LabVerdict } from "./enough-verdict.ts";
 import { isServing, labHealth, type LabHealth } from "./lab-health.ts";
 import { labName } from "./lab-name.ts";
 import { labAccounts } from "./overview-accounts.ts";
+import { readingOverdueMs } from "../reading-cadence.ts";
+import { duration } from "./usage.ts";
 
 // One row per lab for "Do we have enough accounts?". Units are accounts' worth: each account's
-// window counts as one, so plan multiples never surface. Every figure is a current reading or a
-// forecast the pool already has; where neither says anything, the row says so in plain words.
+// window counts as one, so plan multiples never surface. Every figure is a reading held until its
+// window resets, or a forecast the pool already has; where neither says anything, the row says so
+// in plain words. A reading's age is shown, never used: the collector re-reads idle accounts only
+// once their reading is due, so any age cut-off would flip the verdict in every cycle.
 
 const weekSeconds = 604_800;
 const fiveHourSeconds = 18_000;
@@ -24,6 +28,8 @@ export interface LabWindow {
   /** Accounts the sum covers. */
   readonly of: number;
   readonly share: number;
+  /** When the oldest counted reading was taken, so a late one can say its age. */
+  readonly readAt: number | null;
 }
 
 export interface EnoughRow {
@@ -34,7 +40,7 @@ export interface EnoughRow {
   readonly resets: string | null;
   /** Accounts in the lab that can't serve now, so none of their windows count. */
   readonly notServing: number;
-  /** Serving accounts with no current weekly reading. */
+  /** Serving accounts with no weekly reading since their window last reset. */
   readonly unread: number;
   readonly weekly:
     | (LabWindow & { readonly resetAt: string | null; readonly resets: number })
@@ -47,18 +53,16 @@ export interface EnoughRow {
   readonly verdict: LabVerdict | null;
 }
 
-/** The account's own windows of one length with a current, known share; a stale one never counts. */
-function windowsOf(account: Account, seconds: number, now: number) {
-  const own = accountWindows(account);
-  if (!hasCurrentLimitReading(own, seconds, now)) return [];
-  return own.windows.filter(
-    (window) => window.windowSeconds === seconds && window.remainingRatio !== null,
+/** The account's own windows of one length whose last reading still holds. */
+const windowsOf = (account: Account, seconds: number, now: number) =>
+  accountWindows(account).windows.filter(
+    (window) => window.windowSeconds === seconds && heldReading(window, now),
   );
-}
 
 function windowSum(accounts: readonly Account[], seconds: number, now: number) {
   let left = 0;
   let of = 0;
+  let readAt: number | null = null;
   const resets: string[] = [];
   for (const account of accounts) {
     const windows = windowsOf(account, seconds, now);
@@ -67,11 +71,13 @@ function windowSum(accounts: readonly Account[], seconds: number, now: number) {
     const window = windows[0]!;
     left += Math.max(0, Math.min(1, window.remainingRatio!));
     of += 1;
+    const observed = Date.parse(window.observedAt ?? "");
+    if (Number.isFinite(observed)) readAt = Math.min(readAt ?? observed, observed);
     if (window.resetAt !== null && Number.isFinite(Date.parse(window.resetAt)))
       resets.push(window.resetAt);
   }
   resets.sort((a, b) => Date.parse(a) - Date.parse(b));
-  return of === 0 ? null : { left, of, share: left / of, resets };
+  return of === 0 ? null : { left, of, share: left / of, readAt, resets };
 }
 
 /** Labs with accounts in the pool, most accounts first. Counts come from the pool view alone. */
@@ -102,6 +108,7 @@ export function enoughRows(
               left: week.left,
               of: week.of,
               share: week.share,
+              readAt: week.readAt,
               resetAt: week.resets[0] ?? null,
               resets: week.resets.length,
             };
@@ -123,7 +130,10 @@ export function enoughRows(
         notServing: members.length - active.length,
         unread,
         weekly,
-        fiveHour: short === null ? null : { left: short.left, of: short.of, share: short.share },
+        fiveHour:
+          short === null
+            ? null
+            : { left: short.left, of: short.of, share: short.share, readAt: short.readAt },
         serving: active.length,
         fiveHourExpected:
           readable.some((account) =>
@@ -171,8 +181,12 @@ export function uncountedText(row: Pick<EnoughRow, "accounts" | "notServing" | "
           ? "It isn't serving"
           : `None of ${row.accounts} is serving`
         : `${row.notServing} of ${row.accounts} ${row.notServing === 1 ? "isn't" : "aren't"} serving`),
-    row.unread > 0 &&
-      `${row.unread} ${row.unread === 1 ? "has" : "have"} no current weekly reading`,
+    row.unread > 0 && `${row.unread} ${row.unread === 1 ? "has" : "have"} no weekly reading`,
   ].filter((part): part is string => typeof part === "string");
   return parts.length === 0 ? null : parts.join(" · ");
+}
+
+/** "read 3h ago" once the collector is late on a reading; nothing while it is on time. */
+export function readAgeText(at: number | null, now: number) {
+  return at !== null && now - at >= readingOverdueMs ? `read ${duration(now - at)} ago` : null;
 }

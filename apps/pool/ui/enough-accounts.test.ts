@@ -6,14 +6,16 @@ import type { CapacityForecast, PoolCapacityHistory } from "../capacity-contract
 import type { Account, PoolView } from "../contract.ts";
 import type { UsageForecast } from "../usage-forecast-contract.ts";
 import type { PoolUsageSummaryResult, UsageSummaryGroup } from "../usage-overview-contract.ts";
-import { enoughRows, uncountedText, weeklyText } from "./enough-accounts.ts";
+import { quotaCollectInterval, readingOverdueMs } from "../reading-cadence.ts";
+import { enoughRows, readAgeText, uncountedText, weeklyText } from "./enough-accounts.ts";
 import { labVerdict, limitRefusals, waitingFor, waitReasons } from "./enough-verdict.ts";
 import { healthText, isServing, labHealth } from "./lab-health.ts";
 import { accountsInPoolText, labAccounts } from "./overview-accounts.ts";
 import { defaultRange } from "./summary-model.ts";
 
 const now = Date.parse("2026-11-26T10:00:00Z");
-const hour = 3_600_000;
+const minute = 60_000;
+const hour = 60 * minute;
 
 type Member = Account & { nativeView?: SelectedAccountView };
 const seat = (id: string, provider: string, weekly: number | null, extra: Partial<Member> = {}) =>
@@ -215,7 +217,7 @@ test("weekly left is accounts' worth, and accounts that can't count say why", ()
     amount: "0.60 of 1",
     label: "serving account's weekly left",
   });
-  assert.equal(uncountedText(partial), "1 of 3 isn't serving · 1 has no current weekly reading");
+  assert.equal(uncountedText(partial), "1 of 3 isn't serving · 1 has no weekly reading");
   // Missing readings alone never call the counted accounts "serving" ones.
   const [unread] = enoughRows(
     view([seat("one", "claude", 0.6), seat("three", "claude", null)]),
@@ -473,7 +475,7 @@ test("too little use states the forecast's own 30-day rule, and refusals come fr
   );
 });
 
-test("a missing 5-hour share says no reading when the plan has that limit, and stale shares never count", () => {
+test("a missing 5-hour share says no reading when the plan has that limit, and old shares count until their reset", () => {
   const weeklyOnly = (id: string) => ({
     ...seat(id, "claude", 0.5),
     windows: seat(id, "claude", 0.5).windows.filter((window) => window.windowSeconds === 604_800),
@@ -497,10 +499,82 @@ test("a missing 5-hour share says no reading when the plan has that limit, and s
       observedAt: new Date(now - 2 * hour).toISOString(),
     })),
   });
+  // Two hours old, both windows still before their reset: each keeps its last-read value.
   const [old] = enoughRows(view([stale]), capacity([]), undefined, now);
-  assert.equal(old?.weekly, null);
-  assert.equal(old?.fiveHour, null);
+  assert.deepEqual([old?.weekly?.left, old?.fiveHour?.share], [0.5, 0.8]);
+  assert.equal(readAgeText(old?.weekly?.readAt ?? null, now), "read 2h ago");
+  // Past the 5-hour window's reset the share is unread, while the weekly one still counts.
+  const [reset] = enoughRows(view([stale]), capacity([]), undefined, now + 2 * hour);
+  assert.deepEqual([reset?.weekly?.left, reset?.fiveHour], [0.5, null]);
   // A 5-hour share over fewer accounts than serve says how many it covers.
   const [part] = enoughRows(view([seat("d", "claude", 0.5), listed]), capacity([]), undefined, now);
   assert.deepEqual([part?.fiveHour?.of, part?.serving], [1, 2]);
+});
+
+// Seats read `ageMs` ago, with Home's own freshness for that age.
+const read = (id: string, weekly: number, ageMs: number, resetAt?: number) =>
+  seat(id, "claude", weekly, {
+    observedAt: new Date(now - ageMs).toISOString(),
+    freshness: ageMs >= quotaCollectInterval ? "stale" : "fresh",
+    windows: seat(id, "claude", weekly).windows.map((window) => ({
+      ...window,
+      observedAt: new Date(now - ageMs).toISOString(),
+      ...(resetAt !== undefined && window.windowSeconds === 604_800
+        ? { resetAt: new Date(resetAt).toISOString() }
+        : {}),
+    })),
+  });
+const learning = capacity([forecast({ history: weeks(1) })]);
+const verdictOf = (accounts: readonly Member[], at = now) => {
+  const [row] = enoughRows(view(accounts), learning, undefined, at);
+  return [row?.verdict?.chip, row?.verdict?.title, row?.unread];
+};
+
+// The collector re-reads an idle account only once its reading is due, so an idle reading is
+// past any age cut-off for minutes in every cycle. Two loads a minute apart give one verdict.
+test("a reading counts at its last-read value until its own reset, so aging never moves the verdict", () => {
+  // Production: both seats used up and a learning forecast; one reading passes 30 minutes.
+  const usedUp = ["Tight", "Weekly limit used up.", 0];
+  assert.deepEqual(verdictOf([read("a", 0, 29 * minute), read("b", 0, 5 * minute)]), usedUp);
+  assert.deepEqual(verdictOf([read("a", 0, 31 * minute), read("b", 0, 5 * minute)]), usedUp);
+  assert.deepEqual(verdictOf([read("a", 0, 3 * hour), read("b", 0, 3 * hour)]), usedUp);
+  // An account with weekly left that ages never turns the others' zero into "used up".
+  const left = verdictOf([read("a", 0, 5 * minute), read("b", 0.4, 29 * minute)]);
+  assert.notEqual(left[0], "Tight");
+  assert.deepEqual(verdictOf([read("a", 0, 5 * minute), read("b", 0.4, 31 * minute)]), left);
+});
+
+test("a reading whose own reset passed is unread until read again, which is a real change", () => {
+  const before = [read("a", 0, 3 * hour, now + minute), read("b", 0, 5 * minute)];
+  assert.deepEqual(verdictOf(before), ["Tight", "Weekly limit used up.", 0]);
+  // A minute later the week has reset for "a": not used up, and not yet read again.
+  const [after] = enoughRows(view(before), learning, undefined, now + 2 * minute);
+  assert.deepEqual([after?.verdict?.chip, after?.unread], ["Learning", 1]);
+  assert.equal(uncountedText(after!), "1 has no weekly reading");
+  // Without a reset time a reading is held at most its window's own length.
+  const unknown = (ageMs: number) =>
+    read("c", 0.5, ageMs).windows.map((window) => ({ ...window, resetAt: null }));
+  const held = (ageMs: number) =>
+    enoughRows(
+      view([{ ...read("c", 0.5, ageMs), windows: unknown(ageMs) }]),
+      learning,
+      undefined,
+      now,
+    )[0];
+  assert.equal(held(6 * 24 * hour)?.weekly?.left, 0.5);
+  assert.equal(held(7 * 24 * hour)?.weekly, null);
+});
+
+test("a reading's age shows only once the collector is late, from the collector's own cadence", () => {
+  assert.equal(readAgeText(null, now), null);
+  assert.equal(readAgeText(now - readingOverdueMs + 1, now), null);
+  assert.equal(readAgeText(now - readingOverdueMs, now), `read ${readingOverdueMs / minute}m ago`);
+  // The row's age is its oldest counted reading's.
+  const [row] = enoughRows(
+    view([read("a", 0.2, 3 * hour), read("b", 0.4, 5 * minute)]),
+    learning,
+    undefined,
+    now,
+  );
+  assert.equal(readAgeText(row?.weekly?.readAt ?? null, now), "read 3h ago");
 });

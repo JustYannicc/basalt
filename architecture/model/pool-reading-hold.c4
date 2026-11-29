@@ -1,0 +1,7 @@
+model {
+  extend basalt.pool {
+    metadata {
+      constraint "The App tab counts each limit reading at its last-read value until its own window resets, and as unread from then until it is read again, so a lab's verdict changes only when a number does, never because a reading aged. It shows a reading's age only once the collector is late on it. The collector's thirty-minute re-read age and five-minute sampler tick are defined once in the pool app, and the collector, the sampler and the App tab import them, so the screen's idea of late cannot drift from when readings are renewed."
+    }
+  }
+}
