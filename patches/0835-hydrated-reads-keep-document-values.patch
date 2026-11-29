@@ -67,11 +67,10 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
  import { acceptedRead } from "./accepted-read.ts";
  import { AsyncResult, Atom } from "effect/reactivity";
  import {
-@@ -21,58 +25,43 @@ type Registry = Atom.AtomContext["registry"];
- /** Feeds are shared only within one registry, so another registry never sees its heads. */
+@@ -22,57 +26,29 @@ type Registry = Atom.AtomContext["registry"];
  const feeds = new WeakMap<Registry, Map<string, ChangeFeed>>();
  const retainedReads = new WeakMap<Registry, Map<string, Map<object, () => void>>>();
--
+ 
 -/** After the page's root has hydrated and it has loaded, Safari's stand-in for an idle moment. */
 -const hydrationFallbackMs = 250;
 -/** The longest a document may count as hydrating, whatever its load does. */
@@ -81,8 +80,14 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
 - * document has finished hydrating. Until it has, every evaluation of such a read shows the
 - * server's value, however often the page evaluates it; then all of them give up the server's
 - * flag together and follow the change feed like any other held value.
-+ * Per registry, the reads asked to read again while they waited for a streaming value, such as by
-+ * a person's own write acknowledging its result: each asks once it starts, so no request is lost.
++ * Per registry, the reads still holding the server's value from the document, and whether the
++ * browser is still on that document. Until it leaves, every evaluation of such a read shows the
++ * server's value, however often the page evaluates it: React hydrates each server-rendered Suspense
++ * boundary in a later pass of its own, so a page's reads can first run well after its shell is
++ * interactive. On the router's first load that leaves the document, all of them give up the
++ * server's flag together and follow the change feed like any other held value. The document's page keeps those values current while
++ * it is shown, through the reads it has on screen; a read first shown later on that page shows the
++ * last accepted value at once, and the feed confirms or replaces it on its first answer.
   */
 -const documents = new WeakMap<
 -  Registry,
@@ -98,26 +103,7 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
 -    then();
 -  });
 -  observer.observe(root, { attributes: true, attributeFilter: ["data-hydrated"] });
-+const requestedWhileWaiting = new WeakMap<Registry, WeakSet<object>>();
-+const waitingRequests = (registry: Registry) => {
-+  let requested = requestedWhileWaiting.get(registry);
-+  if (requested === undefined) {
-+    requested = new WeakSet();
-+    requestedWhileWaiting.set(registry, requested);
-+  }
-+  return requested;
- };
-+
-+/**
-+ * Per registry, the reads still holding the server's value from the document, and whether the
-+ * browser is still on that document. Until it leaves, every evaluation of such a read shows the
-+ * server's value, however often the page evaluates it: React hydrates each server-rendered Suspense
-+ * boundary in a later pass of its own, so a page's reads can first run well after its shell is
-+ * interactive. On the first route load all of them give up the server's flag together and follow
-+ * the change feed like any other held value. The document's page keeps those values current while
-+ * it is shown, through the reads it has on screen; a read first shown later on that page shows the
-+ * last accepted value at once, and the feed confirms or replaces it on its first answer.
-+ */
+-};
 +const documents = new WeakMap<Registry, { hydrated: boolean; reads: Map<object, () => void> }>();
  const documentOf = (registry: Registry) => {
    let state = documents.get(registry);
@@ -152,7 +138,7 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
   */
  export const finishDocumentHydration = (registry: Registry) => {
    const state = documents.get(registry);
-@@ -231,6 +220,21 @@ const changeRetained =
+@@ -231,6 +207,20 @@ const changeRetained =
          }
          entries.set(cache, () => registry.set(cache, undefined));
          const snapshot = get.once(cache);
@@ -168,41 +154,11 @@ diff --git a/apps/hosted/web/src/contracts/change-signal.ts b/apps/hosted/web/sr
 +          // Only while it waits does this read follow its cache: the value's arrival, applied
 +          // straight into that cache, evaluates it again, and it then shows the server's value.
 +          get(cache);
-+          get.subscribe(requests, () => void waitingRequests(registry).add(cache));
 +          return AsyncResult.initial(true);
 +        }
          const failed = snapshot !== undefined && "failure" in snapshot ? snapshot : undefined;
          let held = snapshot !== undefined && "receipt" in snapshot ? snapshot : undefined;
          if (held?.receipt.validUntil !== undefined && held.receipt.validUntil <= Date.now()) {
-@@ -390,6 +394,11 @@ const changeRetained =
-                 revoked,
-               });
-         get.subscribe(requests, () => (watch === undefined ? void fenced() : watch.request()));
-+        // The ask runs after this evaluation: asking now would publish into the read mid-build.
-+        if (watch !== undefined && requestedWhileWaiting.get(registry)?.delete(cache))
-+          queueMicrotask(() => {
-+            if (!ended) watch.request();
-+          });
-         get.addFinalizer(() => {
-           // The request ended while its read still waited for an answer.
-           if (watch === undefined && !ended && inFlight > 0)
-diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browser/change-feed.ts
---- a/packages/apps/src/browser/change-feed.ts
-+++ b/packages/apps/src/browser/change-feed.ts
-@@ -370,8 +370,11 @@ export function makeChangeFeed(input: {
-       if (watch.failed === "moving") {
-         if (!watch.reading) watch.reconfirmations = 0;
-         reconfirm(watch);
--      } else if (behind(watch)) mark(watch);
--      else watch.options.confirmed?.();
-+      } else if (watch.requested || behind(watch)) {
-+        // A read asked for before the stream was live, such as by a person's own write confirming
-+        // its result, reads now even when its heads are current: confirming it would drop that ask.
-+        mark(watch);
-+      } else watch.options.confirmed?.();
-     }
-   };
-   /** Stream hints and acknowledged writes both raise what an accepted read must cover. */
 diff --git a/packages/dashboard-start/package.json b/packages/dashboard-start/package.json
 --- a/packages/dashboard-start/package.json
 +++ b/packages/dashboard-start/package.json
@@ -220,7 +176,7 @@ diff --git a/packages/dashboard-start/src/implementation/document-state.ts b/pac
 new file mode 100644
 --- /dev/null
 +++ b/packages/dashboard-start/src/implementation/document-state.ts
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,88 @@
 +import { Atom, type AtomRegistry } from "effect/reactivity";
 +
 +/**
@@ -248,9 +204,10 @@ new file mode 100644
 +export const documentStillStreaming = () => streaming.size > 0;
 +
 +/**
-+ * Per registry, whether the browser has left the document it hydrated: the router's first load of a
-+ * route after hydration. Until then the page on screen is the one the server rendered, however late
-+ * React hydrates its Suspense boundaries, so its reads may still show what the server rendered.
++ * Per registry, whether the browser has left the document it hydrated: the router's first load
++ * that opens another location or the same one again. Until then the page on screen is the one the
++ * server rendered, however late React hydrates its Suspense boundaries, so its reads may still show
++ * what the server rendered.
 + */
 +const documents = new WeakMap<object, { left: boolean; waiting: Set<() => void> }>();
 +const stateOf = (registry: object) => {
@@ -269,27 +226,36 @@ new file mode 100644
 +  else state.waiting.add(then);
 +};
 +
++interface RouteLoad {
++  readonly fromLocation?: unknown;
++  readonly toLocation: { readonly href: string };
++}
++
 +/**
 + * Whether a route load leaves the document: every load does, but one the router starts while it
-+ * mounts, with no location resolved yet, finishes the document it hydrated (a match the server left
-+ * pending or for the browser to render) rather than opening another page.
++ * mounts, with no location resolved yet and to the very location the document was served at,
++ * finishes that document (a match the server left pending or for the browser to render). A link
++ * followed before that load settles has no location resolved either, but goes elsewhere.
 + */
-+const routeLoadLeavesDocument = (load: { readonly fromLocation?: unknown }) =>
-+  load.fromLocation !== undefined;
++const routeLoadLeavesDocument = (load: RouteLoad, documentHref: string) =>
++  load.fromLocation !== undefined || load.toLocation.href !== documentHref;
 +
-+/** Ends the document of `registry` on the router's first load that leaves it. */
++/**
++ * Ends the document of `registry` on the router's first load that leaves it. Called as the router
++ * is created, while its location is still the one the document was served at.
++ */
 +export const leaveOnRouteLoad = (
 +  router: {
-+    readonly subscribe: (
-+      event: "onBeforeLoad",
-+      listener: (load: { readonly fromLocation?: unknown }) => void,
-+    ) => unknown;
++    readonly latestLocation: { readonly href: string };
++    readonly subscribe: (event: "onBeforeLoad", listener: (load: RouteLoad) => void) => unknown;
 +  },
 +  registry: object,
-+) =>
-+  router.subscribe("onBeforeLoad", (load) => {
-+    if (routeLoadLeavesDocument(load)) leaveDocument(registry);
++) => {
++  const documentHref = router.latestLocation.href;
++  return router.subscribe("onBeforeLoad", (load) => {
++    if (routeLoadLeavesDocument(load, documentHref)) leaveDocument(registry);
 +  });
++};
 +
 +/** The router started loading another route, or the same one again: the document is left. */
 +export const leaveDocument = (registry: object) => {

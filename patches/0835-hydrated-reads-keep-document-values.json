@@ -1,7 +1,7 @@
 {
   "identity": "basalt-hydrated-reads-keep-document-values",
   "file": "0835-hydrated-reads-keep-document-values.patch",
-  "content_sha256": "ca16036fdb498ffa43ddcdb7dc4b9c7cb8d1ff6e45315b7dde510e2f2776e398",
+  "content_sha256": "733cf15e15ea8f5a0ac65904864b9495839a6cf3d4606585d847302bd609bd7a",
   "kind": "overlay",
   "upstream_pull_request": null,
   "database_sensitive": false,

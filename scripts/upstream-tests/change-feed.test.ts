@@ -295,37 +295,6 @@ test("a reconnect reads once for missed heads and never for unchanged ones", asy
   assert.equal(seen.applied.at(-1)?.accounts, "2");
 });
 
-test("a read asked for before the first handshake reads once the stream is live, even with current heads", async (t) => {
-  const { server, feed } = setup(t);
-  let reads = 0;
-  // A read the document already accepted at the heads the stream will report.
-  const accepted = feed.watch({
-    topics: ["accounts", "session"],
-    accepted: {
-      revisions: [
-        { topic: "accounts", resource: "pool-a", revision: "1" },
-        { topic: "session", resource: "pool-a", revision: "1" },
-      ],
-      identity: "viewer-a",
-    },
-    refresh: async () => {
-      reads++;
-      await accepted.read(async () => Object.fromEntries(server.heads));
-    },
-    revoked: () => {},
-  });
-  await flush();
-  // A person's own write confirms its result before the stream has handshaken.
-  accepted.request();
-  await flush();
-  assert.equal(reads, 0, "nothing reads before the handshake");
-  server.handshake();
-  await flush();
-  assert.equal(reads, 1, "the ask is answered, not confirmed away");
-  await flush();
-  assert.equal(reads, 1, "and only once");
-});
-
 test("revocation discards the in-flight body and ends the feed", async (t) => {
   const { server, feed, seen, hold } = setup(t);
   await flush();

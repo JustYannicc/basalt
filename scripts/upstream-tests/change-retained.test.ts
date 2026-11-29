@@ -843,26 +843,58 @@ test("a read evaluated before its value arrives takes it as it lands, while the 
   view.stop();
 });
 
-test("a person's write acknowledged while a read waits for its value still makes that read read again", async (t) => {
+test("a person's write committed while a read waits for its value makes that read read once it starts", async (t) => {
   const { server, flush, mount } = setup(t);
   const registry = AtomRegistry.make();
   const read = streamedRead();
   const ended = streamDocument(registry);
   const view = mount(registry, read.atom);
   await flush();
-  // A save confirmed in the first moments asks the read to read again, as `acknowledge` does.
+  // A save in the first moments commits its revision and asks the read to read again; the ask
+  // goes nowhere while the read waits, but the revision is what makes it read.
+  server.heads.set("accounts", "2");
   registry.set(read.atom, (current: unknown) => current);
   await flush();
+  assert.equal(read.loads.length, 0, "it waits for its value instead of reading on its own");
+  assert.equal(server.state.streamOpens, 0, "and opens no stream while it waits");
   read.deliver(registry, "server body");
   ended();
   await flush();
   server.handshake();
   await flush();
-  assert.equal(read.loads.length, 1, "the read asked for reads again once it could");
+  assert.equal(read.loads.length, 1, "the read is behind the saved revision, so it reads");
   read.loads[0]!.resolve("saved body");
   await flush();
   assert.equal(view.current().value, "saved body");
   view.stop();
+});
+
+test("a write committed while a read waits, with the feed already live, makes that read read once it starts", async (t) => {
+  const { server, flush, mount } = setup(t);
+  const registry = AtomRegistry.make();
+  // Another read on the page already holds the feed open.
+  const other = hydratedRead(registry, "other body");
+  const shown = mount(registry, other.atom);
+  const read = streamedRead();
+  const ended = streamDocument(registry);
+  const view = mount(registry, read.atom);
+  await flush();
+  server.handshake();
+  await flush();
+  server.commit("accounts", "2");
+  await flush();
+  for (const load of other.loads) load.resolve("other body");
+  await flush();
+  assert.equal(read.loads.length, 0, "it waits for its value instead of reading on its own");
+  read.deliver(registry, "server body");
+  ended();
+  await flush();
+  assert.equal(read.loads.length, 1, "the feed already knows the newer head, so the read reads");
+  read.loads[0]!.resolve("saved body");
+  await flush();
+  assert.equal(view.current().value, "saved body");
+  view.stop();
+  shown.stop();
 });
 
 test("a stream that ends without a read's value releases it to read on its own", async (t) => {

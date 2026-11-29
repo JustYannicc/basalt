@@ -207,28 +207,41 @@ test("a load stopped before its end counts as parsed, though DOMContentLoaded ne
   assert.equal(done, true);
 });
 
-test("the router's loads leave the document, except the one it starts while it mounts", () => {
-  const listeners: Array<(load: { readonly fromLocation?: unknown }) => void> = [];
+test("the router's loads leave the document, except the one it starts while it mounts to the document's own location", () => {
+  type Load = { readonly fromLocation?: unknown; readonly toLocation: { readonly href: string } };
+  const listeners: Array<(load: Load) => void> = [];
   const router = {
-    subscribe: (
-      event: "onBeforeLoad",
-      listener: (load: { readonly fromLocation?: unknown }) => void,
-    ) => {
+    latestLocation: { href: "/org/a/apps/app-1?view=accounts" },
+    subscribe: (event: "onBeforeLoad", listener: (load: Load) => void) => {
       assert.equal(event, "onBeforeLoad");
       listeners.push(listener);
       return () => {};
     },
   };
-  const registry = AtomRegistry.make();
-  let left = false;
-  leaveOnRouteLoad(router, registry);
-  whenLeft(registry, () => {
-    left = true;
-  });
+  const send = (load: Load) => {
+    for (const listener of listeners) listener(load);
+  };
+  const leavesAfter = (loads: Load[]) => {
+    listeners.length = 0;
+    const registry = AtomRegistry.make();
+    let left = false;
+    leaveOnRouteLoad(router, registry);
+    whenLeft(registry, () => {
+      left = true;
+    });
+    for (const load of loads) send(load);
+    return left;
+  };
+  const mountLoad = { toLocation: { href: "/org/a/apps/app-1?view=accounts" } };
   // Finishing a match the server left pending, with nothing resolved yet: the same document.
-  for (const listener of listeners) listener({});
-  assert.equal(left, false);
-  // A load from the page on screen: another page.
-  for (const listener of listeners) listener({ fromLocation: { href: "/org/a/apps" } });
-  assert.equal(left, true);
+  assert.equal(leavesAfter([mountLoad]), false);
+  // A link followed before that load settled: nothing resolved either, but another page.
+  assert.equal(leavesAfter([mountLoad, { toLocation: { href: "/org/a/apps" } }]), true);
+  // A load from the page on screen.
+  assert.equal(
+    leavesAfter([
+      { fromLocation: { href: "/org/a/apps/app-1" }, toLocation: { href: "/org/a/apps/app-1" } },
+    ]),
+    true,
+  );
 });

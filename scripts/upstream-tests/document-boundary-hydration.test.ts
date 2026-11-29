@@ -195,7 +195,7 @@ function navigable(registry: RegistryType.AtomRegistry, navigateOnMount: boolean
   const other = documentRead(registry, "other", "other body");
   let page = "app";
   const listeners = new Set<() => void>();
-  // What the router's first load does here: it leaves the document, then its matches change.
+  // What a route load to another page does here: it leaves the document, then its matches change.
   const navigate = () => {
     leaveDocument(registry);
     page = "next";

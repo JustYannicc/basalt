@@ -1,7 +1,7 @@
 model {
   extend basalt.build {
     metadata {
-      constraint "A dashboard read that hydrates from a server-rendered document renders the document's value however late React hydrates its boundary: the document's change-protected values stay until the router's first route load that leaves the document, and a read whose value is still streaming in waits for it instead of reading on its own, until the stream ends, breaks, the document stops parsing or the router leaves it. Hydration itself waits for nothing. A read asked to read again while it waits, or before the change feed's first handshake, still reads once it can. The self-host client's hydration report says whether the document was still streaming at a mismatch."
+      constraint "A dashboard read that hydrates from a server-rendered document renders the document's value however late React hydrates its boundary: the document's change-protected values stay until the router's first load that leaves the document, and a read whose value is still streaming in waits for it instead of reading on its own, until the stream ends, breaks, the document stops parsing or the router leaves it. Hydration itself waits for nothing. The self-host client's hydration report says whether the document was still streaming at a mismatch."
     }
   }
 }
