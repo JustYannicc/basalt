@@ -14,18 +14,56 @@ import { boatTimings, machineLabel, machineLabelValue } from "../boat.ts";
 export interface VirtualClock {
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
-  readonly advance: (ms: number) => void;
+  /** Moves the clock on by `ms` for the caller alone; other waits on the clock keep their own time. */
+  readonly wait: (ms: number) => Promise<void>;
 }
 
+/** A clock whose every wait runs at once, one after the other: for code that waits in sequence. */
 export function virtualClock(start = 0): VirtualClock {
   let t = start;
+  const wait = async (ms: number) => {
+    t += ms;
+  };
+  return { now: () => t, sleep: wait, wait };
+}
+
+/**
+ * A clock for code that waits side by side: each wait is a timer, and `run` lets the work go on
+ * until all of it waits, then fires the earliest timer, so parallel requests overlap as they would
+ * and the clock reads the longest path, not the sum.
+ */
+export function eventClock() {
+  let t = 0;
+  const timers: Array<{ readonly at: number; readonly fire: () => void }> = [];
+  const wait = (ms: number) =>
+    new Promise<void>((fire) => {
+      timers.push({ at: t + ms, fire });
+    });
+  const settle = async () => {
+    for (let round = 0; round < 50; round += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+  };
   return {
     now: () => t,
-    sleep: async (ms) => {
-      t += ms;
-    },
-    advance: (ms) => {
-      t += ms;
+    sleep: wait,
+    wait,
+    async run<A>(work: () => Promise<A>): Promise<A> {
+      const result: { done?: { value: A } | { error: unknown } } = {};
+      work().then(
+        (value) => (result.done = { value }),
+        (error: unknown) => (result.done = { error }),
+      );
+      for (;;) {
+        await settle();
+        if (result.done) break;
+        timers.sort((a, b) => a.at - b.at);
+        const next = timers.shift();
+        if (!next) throw new Error("the work waits on nothing the clock holds");
+        t = Math.max(t, next.at);
+        next.fire();
+      }
+      if ("error" in result.done) throw result.done.error;
+      return result.done.value;
     },
   };
 }
@@ -37,7 +75,10 @@ export interface SlowMachine {
   readonly listed: boolean;
 }
 
-export function slowBoat(clock: VirtualClock, machines: readonly SlowMachine[]) {
+export function slowBoat(
+  clock: Pick<VirtualClock, "now" | "wait">,
+  machines: readonly SlowMachine[],
+) {
   const held = new Map(machines.map((machine) => [machine.id, machine]));
   /** When the client's delete wait for each operation ends: it starts as the DELETE answers. */
   const waitEnds = new Map<string, number>();
@@ -63,7 +104,7 @@ export function slowBoat(clock: VirtualClock, machines: readonly SlowMachine[]) 
       // The poll in flight as the wait ends answers "pending" at that very moment: the client gives
       // up only past it, so it sleeps once more and polls again, in full, before the read-back.
       const toEnd = waitEnd - clock.now();
-      clock.advance(toEnd > slowest || toEnd < 0 ? slowest : toEnd);
+      await clock.wait(toEnd > slowest || toEnd < 0 ? slowest : toEnd);
       const done = clock.now() > waitEnd;
       return json(200, {
         ok: true,
@@ -74,10 +115,15 @@ export function slowBoat(clock: VirtualClock, machines: readonly SlowMachine[]) 
     if (command && method === "POST") {
       const body = JSON.parse(String(init?.body ?? "{}")) as { timeoutSeconds?: number };
       // The client waits for a command its own timeout plus Boat's 15 s.
-      clock.advance(((body.timeoutSeconds ?? 0) + 15) * 1000 - 1);
+      await clock.wait(((body.timeoutSeconds ?? 0) + 15) * 1000 - 1);
       return json(200, { ok: true, exitCode: 0, stdout: "", stderr: "", stdoutTruncated: false });
     }
-    clock.advance(slowest);
+    await clock.wait(slowest);
+    if (method === "GET" && /^\/sandboxes\/bx_[A-Za-z0-9]+\/network$/u.test(path))
+      return json(200, {
+        ok: true,
+        network: { mode: "open", inbound: "open", source: "sandbox", status: "none" },
+      });
     if (method === "GET" && path === "/sandboxes")
       return json(200, {
         ok: true,

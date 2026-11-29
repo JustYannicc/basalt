@@ -153,7 +153,7 @@ jobs:
           BOAT_API_TOKEN: ${{ secrets.BOAT_API_TOKEN }}
       - name: Deploy, then run the checks or read back the deployment
         if: needs.gate.outputs.mode != 'destroy'
-        timeout-minutes: 105
+        timeout-minutes: 106
         run: node scripts/route-scratch/run.ts
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

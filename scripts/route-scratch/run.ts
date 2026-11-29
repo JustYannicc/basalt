@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 import { defaultIdleMs, runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
-import { cutDeploy, exitRun, exitStage } from "./exit-run.ts";
+import { cutDeploy, exitRun, exitStage, pageCounter } from "./exit-run.ts";
 import { operate, publicFailure } from "./operate.ts";
 import { guard, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
@@ -77,6 +77,8 @@ if (import.meta.main) {
     if (exit) Object.assign(process.env, exit.stackEnv);
     if (exit && mode === "destroy") await exit.reachedByDestroy((line) => console.log(line));
     const stack = releaseStack(cloud);
+    // Stage 2's inventories count their pages against the account its run step was measured for.
+    const pages = exit && mode === "run" ? pageCounter(globalThis.fetch) : undefined;
     try {
       const passed = await operate(stage, mode, {
         account: scratchAccount(
@@ -84,6 +86,7 @@ if (import.meta.main) {
             accountId,
             token,
             ...(mode === "destroy" ? { deadline: Date.now() + teardownBudgetMs } : {}),
+            ...(pages ? { fetcher: pages.fetcher } : {}),
           },
           stage,
         ),
@@ -105,6 +108,7 @@ if (import.meta.main) {
       });
       if (!passed) process.exitCode = 1;
     } finally {
+      if (pages) console.log(pages.line());
       await exit?.prepared?.authority.remove();
     }
   } catch (error) {

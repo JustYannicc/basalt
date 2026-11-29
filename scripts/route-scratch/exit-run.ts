@@ -264,12 +264,59 @@ export const settleMs = 150_000;
 /** What the run step's sum allows the end of the run (`endOfRun`); measured in `worst-case.test.ts`. */
 export const teardownMs = 200_000;
 /**
- * The reads around the schedule that no check's deadline holds, each request capped at 30 s:
- * operate's inventory before the deploy (120 s: the registry's pull credential is minted first,
- * then the catalog and two tag lists), the one after it (90 s), the stage's origin, and Boat's
- * find, policy and last stop-time read: 330 s. The setup's own cap read is inside its row.
+ * What the run step's sum allows the reads around the schedule that no check's deadline holds:
+ * operate's inventories and the stage's origin, Boat's find, policy and last stop-time read.
+ * Measured in `worst-case.test.ts`, with the account it assumes.
  */
-export const accountReadsMs = 330_000;
+export const accountReadsMs = 450_000;
+
+/**
+ * The account `accountReadsMs` is measured against: each account-wide list (applications, Durable
+ * Object namespaces, Worker scripts, 100 a page) at most `listPages` pages, and each of this
+ * stage's image repositories' tag lists at most `tagPages` pages. The run prints what each took.
+ */
+export const inventoryAssumption = { listPages: 2, tagPages: 2 } as const;
+
+const listKinds = [
+  ["applications", /\/containers\/applications$/u],
+  ["namespaces", /\/workers\/durable_objects\/namespaces$/u],
+  ["scripts", /\/workers\/scripts$/u],
+] as const;
+
+/**
+ * A fetch that counts the pages the stage's inventories read: the most pages one account-wide list
+ * of each kind took, and the most one tag list took, so a run shows when the account has outgrown
+ * `inventoryAssumption`. Counts only reach the line: no URL, name or id.
+ */
+export function pageCounter(fetch: typeof globalThis.fetch) {
+  const most: Record<string, number> = { applications: 0, namespaces: 0, scripts: 0, tags: 0 };
+  // Per repository: two repositories' tag lists may be read side by side.
+  const tagPagesNow = new Map<string, number>();
+  const counted = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const page = Number(url.searchParams.get("page") ?? "");
+    for (const [kind, path] of listKinds)
+      if (path.test(url.pathname) && Number.isInteger(page))
+        most[kind] = Math.max(most[kind] ?? 0, page);
+    if (url.pathname.endsWith("/tags/list")) {
+      // A tag list's first page asks by size only; each later one carries the registry's cursor.
+      const later = url.searchParams.has("last") || url.searchParams.has("cursor");
+      const pages = later ? (tagPagesNow.get(url.pathname) ?? 0) + 1 : 1;
+      tagPagesNow.set(url.pathname, pages);
+      most.tags = Math.max(most.tags ?? 0, pages);
+    }
+    return fetch(input, init);
+  }) as typeof globalThis.fetch;
+  return {
+    fetcher: counted,
+    line: () =>
+      JSON.stringify({
+        fact: "the pages each inventory list took",
+        ...most,
+        assumed: inventoryAssumption,
+      }),
+  };
+}
 
 /**
  * The setup rows, then the route's, on one schedule. Only the verdict's rows are returned; steps 6

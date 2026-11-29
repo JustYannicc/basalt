@@ -30,7 +30,7 @@ export const applicationNames = (stage: Stage) =>
  */
 export const exitRunLimits = {
   lifetime: 120,
-  runStep: 105,
+  runStep: 106,
   deploy: 30,
   destroy: 18,
   sweep: 13,

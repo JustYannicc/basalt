@@ -13,7 +13,7 @@ import { maxLifetimeSeconds } from "./boat.ts";
 import { worstCaseMs } from "./checks.ts";
 import { exitSchedule } from "./exit-checks.ts";
 import { accountReadsMs, settleMs, setupSchedule, teardownMs } from "./exit-run.ts";
-import { exitRunLimits } from "./settings.ts";
+import { exitRunLimits, stepStartAllowanceMs } from "./settings.ts";
 import { simulatedStage } from "./test/simulated-stage.ts";
 
 const { parse } = createRequire(new URL("../architecture/package.json", import.meta.url))("yaml");
@@ -115,8 +115,9 @@ test("every limit is exitRunLimits: the run step holds its worst case, and Boat'
     worstCaseMs([...setup, ...exitSchedule(stage.deps, [])]) +
     settleMs +
     teardownMs +
-    accountReadsMs;
-  assert.ok(worst < exitRunLimits.runStep * 60_000, `${worst / 60_000} minutes`);
+    accountReadsMs +
+    stepStartAllowanceMs;
+  assert.ok(worst <= exitRunLimits.runStep * 60_000, `${worst / 60_000} minutes`);
 
   // The machine is created inside the run step and has to run only until that step ends; Boat
   // stops it at the cap whatever the job does. The destroy and the sweep delete it running or
