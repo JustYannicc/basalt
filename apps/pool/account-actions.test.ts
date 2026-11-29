@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decodeSelectedAccountView, SelectedAccountReadFailed } from "apps";
-import { refreshAsSeen, resetAttemptAsSeen, resetCreditsAsSeen } from "./account-actions.ts";
+import {
+  clearCooldownAsSeen,
+  refreshAsSeen,
+  resetAttemptAsSeen,
+  resetCreditsAsSeen,
+} from "./account-actions.ts";
 import type { Account, PoolView } from "./contract.ts";
 
 /** The pool's own copy of an account: every figure, as the Worker answers a refresh with it. */
@@ -45,6 +50,8 @@ const native = (id: string) =>
  */
 /** The pool's reset routes this context asked, so a refusal can be shown to ask nothing. */
 let asked: string[] = [];
+/** What the pool answers a cooldown clear with: whether there was one to clear, or a failure. */
+let cooldown: boolean | "fails" | "gone" = true;
 function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers") {
   asked = [];
   // The pool's copy is an older reading than the refresh's, so an answer shows which it came from.
@@ -87,6 +94,21 @@ function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers
       const path = new URL(input instanceof Request ? input.url : input).pathname;
       const refresh = /\/accounts\/([^/]+)\/refresh$/.exec(path);
       if (refresh && init?.method === "POST") return Response.json(raw(refresh[1]!));
+      if (/\/accounts\/[^/]+\/cooldown\/clear$/.test(path) && init?.method === "POST") {
+        asked.push(path);
+        if (cooldown === "fails")
+          return Response.json(
+            { error: "backend_unavailable", message: "The pool backend is unavailable." },
+            { status: 503 },
+          );
+        // Home's own "not found", which may mean there was nothing to clear.
+        if (cooldown === "gone")
+          return Response.json(
+            { error: "not_found", message: "The backend resource no longer exists." },
+            { status: 404 },
+          );
+        return Response.json({ cleared: cooldown });
+      }
       if (/\/accounts\/[^/]+\/resets$/.test(path)) {
         asked.push(path);
         return Response.json({ credits: [{ id: "credit-1", expiresAt: "2030-02-01T00:00:00Z" }] });
@@ -172,4 +194,38 @@ test("reading the resets of an account refused to the caller is refused before t
     assert.deepEqual(asked, []);
     assert.deepEqual(asked, []);
   }
+});
+
+// Clearing a cooldown stays the owner's to do; whether there was one is the account's to show.
+test("clearing the cooldown of an account the caller may not read answers the same either way", async () => {
+  const answers = async (id: string, pool?: "fails") => {
+    const seen: string[] = [];
+    for (const had of [true, false, "fails", "gone"] as const) {
+      cooldown = had;
+      seen.push(JSON.stringify(await clearCooldownAsSeen(member(pool), id)));
+      // The clear itself is sent either way.
+      assert.equal(asked.filter((path) => path.endsWith("/cooldown/clear")).length, 1);
+    }
+    return seen;
+  };
+  // Cleared, nothing to clear, or Home failing to answer: the same bytes.
+  const [cleared, nothing, failing, gone] = await answers("b");
+  assert.equal(cleared, nothing);
+  assert.equal(cleared, failing);
+  assert.equal(cleared, gone);
+  assert.equal(cleared, JSON.stringify({ ok: true, value: { requested: true } }));
+  // Without the pool view nobody can say they may read it either.
+  const [unseen, ...others] = await answers("a", "fails");
+  for (const other of others) assert.equal(other, unseen);
+  // An account they may read answers whether a cooldown was cleared, and a failure as one.
+  const readable = await answers("a");
+  assert.deepEqual(readable.slice(0, 2), [
+    JSON.stringify({ ok: true, value: { cleared: true } }),
+    JSON.stringify({ ok: true, value: { cleared: false } }),
+  ]);
+  assert.deepEqual([JSON.parse(readable[2]!).ok, JSON.parse(readable[3]!).ok], [false, false]);
+  // An account not in the pool at all is refused as such, as the pool view shows every member.
+  cooldown = true;
+  const outside = await clearCooldownAsSeen(member(), "z");
+  assert.deepEqual(outside.ok === false && outside.error, "not_found");
 });

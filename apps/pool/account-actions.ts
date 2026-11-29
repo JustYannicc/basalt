@@ -44,15 +44,35 @@ export const resumeAccount = mutation(
   async (ctx: Context, { id }) =>
     control<{ disabled: boolean }>(ctx, path(id, "resume"), { method: "POST" }),
 );
+const callerRefusals = new Set(["unauthorized", "not_owner", "invalid_query"]);
+
+/**
+ * Clearing a cooldown stays the owner's to do. Whether there was one to clear is the account's to
+ * show, so an owner who may not read it learns only that the clear was asked for, whatever the
+ * pool's answer said.
+ */
+export async function clearCooldownAsSeen(ctx: Context, id: string) {
+  const cleared = await control<{ cleared: boolean }>(ctx, path(id, "cooldown/clear"), {
+    method: "POST",
+  });
+  // A refusal about the caller or the input says nothing about the account's condition.
+  if (!cleared.ok && callerRefusals.has(cleared.error)) return cleared;
+  const seen = await accountAsSeen(ctx, id);
+  // Whether the account is in the pool comes from the pool view, which every member sees.
+  if (!seen.ok && seen.error === "not_found") return seen;
+  // Anything else, an answer or Home failing to give one, could vary with the cooldown.
+  return seen.ok && !withheldFromViewer(seen.value)
+    ? cleared
+    : { ok: true as const, value: { requested: true as const } };
+}
 export const clearCooldown = mutation(
   {
     description:
-      "Clear this account's routing cooldown after a quota refusal. Does not reset provider quota or resume a paused account. Only the pool owner can do this.",
+      "Clear this account's routing cooldown after a quota refusal. Does not reset provider quota or resume a paused account. Only the pool owner can do this. For an account you may read it answers whether a cooldown was cleared; otherwise only that the clear was requested.",
     approval: never(),
     input: accountInput,
   },
-  async (ctx: Context, { id }) =>
-    control<{ cleared: boolean }>(ctx, path(id, "cooldown/clear"), { method: "POST" }),
+  async (ctx: Context, { id }) => clearCooldownAsSeen(ctx, id),
 );
 /**
  * Reading an account's resets follows the account's own read rule, as the pool view does: pool
