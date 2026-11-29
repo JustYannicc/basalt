@@ -27,6 +27,10 @@ function machine(failAt?: Step) {
   };
   const fake = {
     ready: async () => fail("ready"),
+    agentPaths: async () => ({
+      listening: ["any" as const],
+      connections: [{ via: "wg0", source: "private" as const }],
+    }),
     async firewall(): Promise<FirewallView> {
       calls.push("firewall");
       return {

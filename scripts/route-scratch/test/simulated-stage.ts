@@ -125,6 +125,7 @@ export function simulatedStage(options: SimulatedOptions = {}) {
     new Set(requests.filter((entry) => entry.case === caseName).map((entry) => entry.address));
   const machine: ScratchMachine = {
     ready: async () => undefined,
+    agentPaths: async () => ({ listening: ["any" as const], connections: [] }),
     firewall: async () => ({
       chain: [
         "type filter hook input priority filter; policy drop;",

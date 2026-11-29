@@ -15,6 +15,7 @@ import { runExitChecks } from "./exit-checks.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
 import { MachineError } from "./machine/command.ts";
+import { agentFact } from "./machine/agent.ts";
 import { admitsOnly } from "./machine/firewall.ts";
 import { openPolicy } from "./probe.ts";
 import { echoPort, machineName, type Mode, type Stage } from "./settings.ts";
@@ -72,7 +73,7 @@ export const setupChecks = {
 /** What the setup needs of the machine. */
 export type SetUpMachine = Pick<
   ScratchMachine,
-  "ready" | "firewall" | "csr" | "install" | "preauthKey"
+  "ready" | "firewall" | "agentPaths" | "csr" | "install" | "preauthKey"
 > & {
   readonly echo: Pick<ScratchMachine["echo"], "mark" | "learn">;
   readonly exit: Pick<ScratchMachine["exit"], "start" | "reference" | "remove" | "gone">;
@@ -132,6 +133,16 @@ export async function setUpThenCheck({
       await machine.ready();
       await walled(false);
     });
+    // The agent's port stays as the provider ships it; where its connections come from is the
+    // evidence for narrowing it later. Read while the run's own commands are going through it.
+    const agent = async (when: string) =>
+      log(
+        JSON.stringify({
+          ...agentFact(await machine.agentPaths().catch(() => undefined)),
+          when,
+        }),
+      );
+    if (sealed) await agent("at setup");
     const ready =
       sealed &&
       (await step(setupChecks.control, async () => {
@@ -155,6 +166,7 @@ export async function setUpThenCheck({
       }))
     )
       Object.assign(results, await checks());
+    if (sealed) await agent("after the checks");
     return results;
   } finally {
     // A setup that stopped before the certificate was signed still leaves no CA key behind.

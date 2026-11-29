@@ -17,6 +17,7 @@ import {
   type MachineErrorCode,
 } from "./command.ts";
 import { echoControl, type EchoControl } from "./echo-control.ts";
+import { agentCommand, parseAgentPaths, type AgentPaths } from "./agent.ts";
 import { firewallCommand, parseFirewall, type FirewallView } from "./firewall.ts";
 import { exitNode, type ExitNode } from "./exit.ts";
 import { home, images, names, paths, validEchoPort } from "./setup.ts";
@@ -38,6 +39,8 @@ export interface ScratchMachine {
   ready(): Promise<void>;
   /** What the machine lets in from outside now: its input chain, Boat's tunnel port, Docker's published ports. */
   firewall(): Promise<FirewallView>;
+  /** Which interface and address class the provider agent's connections arrive on; undefined when unreadable. */
+  agentPaths(): Promise<AgentPaths | undefined>;
   /** The machine generates its TLS key; returns only a PEM CSR. */
   csr(): Promise<string>;
   /** Installs the runner-signed cert and CA, sets server_url to https://<address>, starts headscale, waits until `headscale users list` answers, creates user `scratch`. */
@@ -122,6 +125,7 @@ export function scratchMachine(
     );
 
   return {
+    agentPaths: async () => parseAgentPaths(await run("machine_agent_failed", agentCommand, 30)),
     firewall: async () => {
       const view = parseFirewall(await run("machine_firewall_failed", firewallCommand, 30));
       if (!view) throw new MachineError("machine_firewall_failed");
