@@ -8,6 +8,7 @@ import { BoatError, type BoatClient, type CommandResult } from "../boat.ts";
 export type MachineErrorCode =
   | "machine_props_refused"
   | "machine_not_ready"
+  | "machine_firewall_failed"
   | "machine_setup_failed"
   | "machine_csr_failed"
   | "machine_install_failed"

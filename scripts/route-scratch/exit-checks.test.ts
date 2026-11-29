@@ -13,6 +13,7 @@ async function runStage(options: SimulatedOptions = {}, deadline?: number) {
     machine: stage.machine,
     authority: { certificate: "ca", sign: async () => "leaf", remove: async () => undefined },
     address: Redacted.make("192.0.2.10"),
+    echoPort: 61443,
     log: stage.deps.log,
     checks: async () => {
       const run = await runExitChecks({

@@ -125,6 +125,16 @@ export function simulatedStage(options: SimulatedOptions = {}) {
     new Set(requests.filter((entry) => entry.case === caseName).map((entry) => entry.address));
   const machine: ScratchMachine = {
     ready: async () => undefined,
+    firewall: async () => ({
+      chain: [
+        "type filter hook input priority filter; policy drop;",
+        "tcp dport 8911 accept",
+        "tcp dport { 443, 61443 } accept",
+        "udp dport { 3478, 41641 } accept",
+      ],
+      boatTunnelPort: undefined,
+      published: exit.started ? ["41641/udp"] : [],
+    }),
     csr: async () =>
       "-----BEGIN CERTIFICATE REQUEST-----\nAA==\n-----END CERTIFICATE REQUEST-----\n",
     install: async () => undefined,

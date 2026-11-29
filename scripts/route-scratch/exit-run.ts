@@ -15,6 +15,7 @@ import { runExitChecks } from "./exit-checks.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
 import { MachineError } from "./machine/command.ts";
+import { admitsOnly } from "./machine/firewall.ts";
 import { echoPort, machineName, type Mode, type Stage } from "./settings.ts";
 import { stageClient } from "./stage-client.ts";
 
@@ -58,13 +59,20 @@ export interface ExitRunInput {
  * own public address.
  */
 export const setupChecks = {
+  firewall:
+    "setup: the machine's firewall lets in only the control server, STUN, the exit's WireGuard port and the echo",
   control: "setup: the control server starts with the run's certificate",
   join: "setup: the exit node joins with its one-use key",
+  published:
+    "setup: with the exit node running, its WireGuard port is the only port Docker publishes",
   reference: "setup: the exit node reaches the echo on its own",
 } as const;
 
 /** What the setup needs of the machine. */
-export type SetUpMachine = Pick<ScratchMachine, "ready" | "csr" | "install" | "preauthKey"> & {
+export type SetUpMachine = Pick<
+  ScratchMachine,
+  "ready" | "firewall" | "csr" | "install" | "preauthKey"
+> & {
   readonly echo: Pick<ScratchMachine["echo"], "mark" | "learn">;
   readonly exit: Pick<ScratchMachine["exit"], "start" | "reference" | "remove" | "gone">;
 };
@@ -84,13 +92,21 @@ export interface SetUpInput {
   readonly machine: SetUpMachine;
   readonly authority: Pick<ScratchAuthority, "sign" | "certificate" | "remove">;
   readonly address: Redacted.Redacted<string>;
+  readonly echoPort: number;
   readonly log: (line: string) => void;
   /** The route checks, run only once every setup check passed. */
   readonly checks: () => Promise<Record<string, boolean>>;
 }
 
 /** Every setup and route check's result. The exit node is removed from the machine whatever happened. */
-export async function setUpThenCheck({ machine, authority, address, log, checks }: SetUpInput) {
+export async function setUpThenCheck({
+  machine,
+  authority,
+  address,
+  echoPort,
+  log,
+  checks,
+}: SetUpInput) {
   const results: Record<string, boolean> = {};
   const step = async (name: string, work: () => Promise<unknown>) => {
     let reason: string | undefined;
@@ -105,19 +121,31 @@ export async function setUpThenCheck({ machine, authority, address, log, checks 
     return results[name];
   };
   try {
-    const ready = await step(setupChecks.control, async () => {
-      try {
-        await machine.ready();
-        const certificate = await authority.sign(await machine.csr(), Redacted.value(address));
-        await machine.install({ cert: certificate, ca: authority.certificate, address });
-      } finally {
-        // The machine holds its signed certificate now; the CA's key has nothing left to sign.
-        await authority.remove();
-      }
+    /** The machine's inbound policy is open, so its own firewall must hold before anything listens. */
+    const walled = async (exitRunning: boolean) => {
+      if (!admitsOnly(await machine.firewall(), { echoPort, exitRunning }))
+        throw new MachineError("machine_firewall_failed");
+    };
+    // Read back before the control server starts and before the gateway first reaches the machine.
+    const sealed = await step(setupChecks.firewall, async () => {
+      await machine.ready();
+      await walled(false);
     });
+    const ready =
+      sealed &&
+      (await step(setupChecks.control, async () => {
+        try {
+          const certificate = await authority.sign(await machine.csr(), Redacted.value(address));
+          await machine.install({ cert: certificate, ca: authority.certificate, address });
+        } finally {
+          // The machine holds its signed certificate now; the CA's key has nothing left to sign.
+          await authority.remove();
+        }
+      }));
     if (
       ready &&
       (await step(setupChecks.join, async () => machine.exit.start(await machine.preauthKey()))) &&
+      (await step(setupChecks.published, () => walled(true))) &&
       (await step(setupChecks.reference, async () => {
         // The echo files a request under the case active when it arrives, and drops it otherwise.
         await machine.echo.mark("exit-reference");
@@ -128,6 +156,8 @@ export async function setUpThenCheck({ machine, authority, address, log, checks 
       Object.assign(results, await checks());
     return results;
   } finally {
+    // A setup that stopped before the certificate was signed still leaves no CA key behind.
+    await authority.remove().catch(() => undefined);
     await machine.exit.remove().catch(() => undefined);
     const gone = await machine.exit.gone().catch(() => false);
     log(JSON.stringify({ exitNodeOnMachine: gone ? "gone" : "remains" }));
@@ -155,6 +185,7 @@ export async function exitRun({
     machine,
     authority: stage.authority,
     address,
+    echoPort,
     log,
     checks: async () =>
       (

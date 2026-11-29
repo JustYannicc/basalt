@@ -3,9 +3,23 @@ import { test } from "node:test";
 import { Redacted } from "effect";
 import { setupChecks, setUpThenCheck, type SetUpMachine } from "./exit-run.ts";
 import { MachineError } from "./machine/command.ts";
+import type { FirewallView } from "./machine/firewall.ts";
+
+/** The setup's own chain, as nft lists it; `extra` opens one more rule. */
+const chain = (extra?: string) => [
+  "type filter hook input priority filter; policy drop;",
+  'iif "lo" accept',
+  "ct state established,related accept",
+  "tcp dport 8911 accept",
+  "tcp dport { 443, 61443 } accept",
+  "udp dport { 3478, 41641 } accept",
+  ...(extra ? [extra] : []),
+];
+type Step = "install" | "start" | "reference" | "firewall" | "published";
 
 /** A machine whose setup can fail at one named step; it records what the run asked of it. */
-function machine(failAt?: "install" | "start" | "reference") {
+function machine(failAt?: Step) {
+  let exitRunning = false;
   const calls: string[] = [];
   const fail = (step: string) => {
     calls.push(step);
@@ -13,6 +27,17 @@ function machine(failAt?: "install" | "start" | "reference") {
   };
   const fake = {
     ready: async () => fail("ready"),
+    async firewall(): Promise<FirewallView> {
+      calls.push("firewall");
+      return {
+        chain: chain(failAt === "firewall" ? "tcp dport 22 accept" : undefined),
+        boatTunnelPort: undefined,
+        // A wrong port appears only once the exit runs, so the second read is the one to refuse it.
+        published: exitRunning
+          ? ["41641/udp", ...(failAt === "published" ? ["8080/tcp"] : [])]
+          : [],
+      };
+    },
     csr: async () => "csr",
     install: async () => fail("install"),
     preauthKey: async () => Redacted.make("hskey-auth-example"),
@@ -20,6 +45,7 @@ function machine(failAt?: "install" | "start" | "reference") {
     exit: {
       start: async () => {
         fail("start");
+        exitRunning = true;
         return { name: "scratch-exit" };
       },
       reference: async () => fail("reference"),
@@ -30,7 +56,7 @@ function machine(failAt?: "install" | "start" | "reference") {
   return { fake, calls };
 }
 
-function run(failAt?: "install" | "start" | "reference") {
+function run(failAt?: Step) {
   const { fake, calls } = machine(failAt);
   const lines: string[] = [];
   let removed = 0;
@@ -45,6 +71,7 @@ function run(failAt?: "install" | "start" | "reference") {
       },
     },
     address: Redacted.make("192.0.2.10"),
+    echoPort: 61443,
     log: (line) => lines.push(line),
     checks: async () => {
       checked += 1;
@@ -62,9 +89,20 @@ test("a setup that holds runs the route checks, and every result is reported tog
     "20 of 20 routed calls arrive from the exit node",
   ]);
   assert.ok(Object.values(results).every(Boolean));
-  assert.equal(ok.removed(), 1, "the CA's key is deleted once the certificate is signed");
-  // The echo drops a request no case is marked for, so the reference case is marked first.
-  assert.deepEqual(ok.calls, ["ready", "install", "start", "mark", "reference", "learn", "remove"]);
+  assert.ok(ok.removed() >= 1, "the CA's key is deleted once the certificate is signed");
+  // The firewall is read back before the control server starts and again once the exit runs; the
+  // echo drops a request no case is marked for, so the reference case is marked first.
+  assert.deepEqual(ok.calls, [
+    "ready",
+    "firewall",
+    "install",
+    "start",
+    "firewall",
+    "mark",
+    "reference",
+    "learn",
+    "remove",
+  ]);
 });
 
 test("a setup step that fails reads as setup failed, runs no route check, and still removes the exit", async () => {
@@ -78,13 +116,33 @@ test("a setup step that fails reads as setup failed, runs no route check, and st
     assert.equal(results[failed], false, failAt);
     assert.equal(broken.checked(), 0, `${failAt}: no route check ran`);
     assert.ok(!Object.keys(results).some((name) => !name.startsWith("setup: ")), failAt);
-    assert.equal(broken.removed(), 1, `${failAt}: the CA's key is gone`);
+    assert.ok(broken.removed() >= 1, `${failAt}: the CA's key is gone`);
     assert.ok(broken.calls.includes("remove"), `${failAt}: the exit is removed`);
     assert.ok(broken.lines.every((line) => !line.includes("192.0.2") && !line.includes("hskey")));
     // The first real run says why: the machine's error code, which holds no output or address.
     assert.ok(
       broken.lines.includes(
         JSON.stringify({ check: failed, passed: false, reason: "machine_exit_failed exit 1" }),
+      ),
+      failAt,
+    );
+  }
+});
+
+test("a machine whose firewall lets in anything else is refused before the control server starts", async () => {
+  for (const [failAt, failed, before] of [
+    ["firewall", setupChecks.firewall, "install"],
+    ["published", setupChecks.published, "mark"],
+  ] as const) {
+    const open = run(failAt);
+    const results = await open.done;
+    assert.equal(results[failed], false, failAt);
+    assert.equal(open.checked(), 0, `${failAt}: no route check ran`);
+    assert.ok(!open.calls.includes(before), `${failAt}: stopped before ${before}`);
+    assert.ok(open.removed() >= 1, `${failAt}: the CA's key is gone`);
+    assert.ok(
+      open.lines.includes(
+        JSON.stringify({ check: failed, passed: false, reason: "machine_firewall_failed" }),
       ),
       failAt,
     );

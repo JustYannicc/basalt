@@ -17,11 +17,13 @@ import {
   type MachineErrorCode,
 } from "./command.ts";
 import { echoControl, type EchoControl } from "./echo-control.ts";
+import { firewallCommand, parseFirewall, type FirewallView } from "./firewall.ts";
 import { exitNode, type ExitNode } from "./exit.ts";
 import { home, images, names, paths, validEchoPort } from "./setup.ts";
 
 export { MachineError, type MachineErrorCode } from "./command.ts";
 export type { EchoControl, EchoVerdict } from "./echo-control.ts";
+export type { FirewallView } from "./firewall.ts";
 export type { ExitNode } from "./exit.ts";
 
 export interface TailnetNode {
@@ -34,6 +36,8 @@ export interface TailnetNode {
 export interface ScratchMachine {
   /** Polls the setup marker over exec until ready (5 min max). */
   ready(): Promise<void>;
+  /** What the machine lets in from outside now: its input chain, Boat's tunnel port, Docker's published ports. */
+  firewall(): Promise<FirewallView>;
   /** The machine generates its TLS key; returns only a PEM CSR. */
   csr(): Promise<string>;
   /** Installs the runner-signed cert and CA, sets server_url to https://<address>, starts headscale, waits until `headscale users list` answers, creates user `scratch`. */
@@ -118,6 +122,11 @@ export function scratchMachine(
     );
 
   return {
+    firewall: async () => {
+      const view = parseFirewall(await run("machine_firewall_failed", firewallCommand, 30));
+      if (!view) throw new MachineError("machine_firewall_failed");
+      return view;
+    },
     ready: async () => {
       const deadline = now() + readyTimeoutMs;
       const command = `if [ -e ${paths.ready} ]; then echo ready; elif [ -e ${paths.failed} ]; then echo failed; else echo waiting; fi`;

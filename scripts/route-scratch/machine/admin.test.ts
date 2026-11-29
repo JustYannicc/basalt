@@ -490,3 +490,36 @@ test("the exit's controls signal tailscaled by its recorded pid and steer it by 
   assert.match(reference!, /docker exec route-scratch-exit wget [^\n]*:18080\/ref\/ref-exit/u);
   assert.ok(commands.every((command) => !command.includes(address)));
 });
+
+test("the firewall is read back in one command, and an answer the run can't read is refused", async () => {
+  const listed = [
+    "--- chain",
+    "table inet route_scratch {",
+    "\tchain input {",
+    "\t\ttype filter hook input priority filter; policy drop;",
+    "\t\ttcp dport 8911 accept",
+    "\t}",
+    "}",
+    "--- tunnel",
+    "51820",
+    "--- published",
+    "0.0.0.0:41641->41641/udp",
+    "",
+  ].join("\n");
+  const { machine, commands } = fakeBoat((command) =>
+    command.includes("nft list chain") ? { stdout: listed } : healthy(command),
+  );
+  assert.deepEqual(await machine.firewall(), {
+    chain: ["type filter hook input priority filter; policy drop;", "tcp dport 8911 accept"],
+    boatTunnelPort: 51820,
+    published: ["41641/udp"],
+  });
+  assert.match(commands.at(-1)!, /sudo nft list chain inet route_scratch input/u);
+  assert.match(commands.at(-1)!, /docker ps --format '\{\{\.Ports\}\}'/u);
+  const garbled = fakeBoat((command) =>
+    command.includes("nft list chain")
+      ? { stdout: "Error: No such file or directory" }
+      : healthy(command),
+  );
+  await assert.rejects(garbled.machine.firewall(), /^MachineError: machine_firewall_failed$/u);
+});
