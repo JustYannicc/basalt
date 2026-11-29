@@ -67,7 +67,7 @@ function Choice<T extends string | number>({
 }) {
   return (
     <div
-      className={`flex min-w-0 max-w-full items-center gap-2 ${fill ? "max-[720px]:grid max-[720px]:grid-cols-[3.25rem_minmax(0,1fr)]" : ""}`}
+      className={`flex min-w-0 max-w-full items-center gap-2 ${fill ? "max-[720px]:grid max-[720px]:grid-cols-[2.75rem_minmax(0,1fr)]" : ""}`}
     >
       <span className="text-xs text-muted-foreground">{label}</span>
       <Tabs

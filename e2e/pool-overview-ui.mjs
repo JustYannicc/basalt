@@ -1064,6 +1064,26 @@ const program = Effect.gen(function* () {
         "a fresh 390 load has no horizontal scroll with a fallback font",
         yield* page(() => fallbackOverflowAt(screen)),
       );
+      // In the default font the range list fits its own row with room for the 15px classic
+      // scrollbar desktop Chrome draws; only a wider font may scroll it. Its stretched segments
+      // fill the box, so the natural width is read with the list at max-content.
+      const range = yield* page(() =>
+        screen.getByRole("tablist", { name: "Range", exact: true }).evaluate((list) => {
+          const box = list.clientWidth;
+          const width = list.style.width;
+          list.style.width = "max-content";
+          const natural = Math.ceil(list.getBoundingClientRect().width);
+          list.style.width = width;
+          return natural - (box - 15);
+        }),
+      );
+      checked(
+        range <= 0
+          ? "the range list fits its row at 390 beside a classic scrollbar"
+          : `the range list fits its row at 390 beside a classic scrollbar: ${range}px over`,
+        range <= 0,
+        true,
+      );
       yield* page(() => owner.setViewportSize({ width: 1280, height: 900 }));
     }),
   );
