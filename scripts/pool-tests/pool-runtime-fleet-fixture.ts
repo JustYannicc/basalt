@@ -80,12 +80,14 @@ export async function poolRuntimeFleetFixture(configured: ControllerCode) {
     POOL_CONTAINER_APPLICATION_ID: legacy.applicationId,
   };
   let bound = applications;
-  // One Worker version: its own code and its own bound applications, over the one storage.
-  const worker = (code: ControllerCode) =>
+  // One Worker version: its own code and its own bound applications, over the one storage. With
+  // `schedule`, its alarm deadlines are handed there instead of being dropped.
+  const worker = (code: ControllerCode, schedule?: (at: number) => Promise<void>) =>
     new PoolRuntimeFleet({
       ctx: ctx as never,
       env,
       code,
+      ...(schedule ? { schedule } : {}),
       handoff: new RuntimeHandoff(ctx as never, env, code, { wrap: (response) => response }),
       namespaces: () =>
         bound.map(({ color, applicationId, imageInput }) => ({
