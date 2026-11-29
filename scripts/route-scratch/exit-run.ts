@@ -267,7 +267,7 @@ export async function setUpThenCheck(
     // A check past its deadline may still be inside a machine command; the exit goes after it.
     const waited = new AbortController();
     const settled = await Promise.race([
-      Promise.allSettled([...running]).then(() => true),
+      Promise.allSettled(running).then(() => true),
       pause(settleMs, undefined, { signal: waited.signal }).then(
         () => false,
         () => false,
