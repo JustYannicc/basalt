@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -488,6 +488,7 @@ test("a counting run that is stopped names no call as its stop", async () => {
     stop.abort("SIGTERM");
   };
   const pool = await stage([streamed({ content: "NO" }), stopThenHang]);
+  const directory = await mkdtemp(join(tmpdir(), "pool-load-"));
   try {
     const lines: string[] = [];
     await runLoadFromEnvironment(
@@ -501,7 +502,7 @@ test("a counting run that is stopped names no call as its stop", async () => {
           onNonPass: "count",
           mix: [{ shape: "chat", weight: 1 }],
         }),
-        POOL_LOAD_OUTPUT_DIRECTORY: await mkdtemp(join(tmpdir(), "pool-load-")),
+        POOL_LOAD_OUTPUT_DIRECTORY: directory,
       },
       pool.client,
       (line) => lines.push(line),
@@ -512,6 +513,7 @@ test("a counting run that is stopped names no call as its stop", async () => {
     assert.ok(!lines.some((line) => line.startsWith("load stopped_by")));
   } finally {
     pool.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
@@ -545,4 +547,53 @@ test("observed, a stop that came during a cut call sends no resend", async () =>
   } finally {
     pool.close();
   }
+});
+
+test("observed, a cut the driver timed as late is a failure even when a witness calls it mock_cut", () => {
+  const resent = { boot: kept, ok: true };
+  const witnessed = {
+    ...call(2, gone, 100, 1_000, "cut", resent),
+    classes: ["failed", "mock_cut"] as const,
+  };
+  const calls = [
+    call(1, kept, 0, 500),
+    witnessed as unknown as JudgedCall,
+    call(9, fresh, 3_000, 3_500),
+  ];
+  assert.equal(observedRestart(calls).word, "restart_served", "on time, the same cut is a restart");
+  assert.equal(observedRestart(calls, new Set([2])).word, "failure_off_gone_runtime");
+});
+
+test("observed, a run in which no call started after the cut has not shown requests going on", () => {
+  const resent = { boot: kept, ok: true };
+  assert.equal(
+    word([call(1, kept, 0, 500), call(2, gone, 100, 1_000, "cut", resent)]),
+    "no_calls_after",
+  );
+});
+
+test("observed, a Messages stream that came late and then closed with the pool's restart message is no restart", async () => {
+  const clock = testClock();
+  const lateThenRestarted: Answer = (response, path) => {
+    response.writeHead(200, streamHeaders(gone));
+    clock.advance(40_000);
+    return poolRestarted(gone)(
+      Object.assign(response, { writeHead: () => response }) as unknown as ServerResponse,
+      path,
+    );
+  };
+  const { run } = await load(
+    [
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, lateThenRestarted),
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, streamed({ withBoot: fresh })),
+    ],
+    shapeOf("messages"),
+    clock,
+    undefined,
+    true,
+  );
+  assert.notEqual(run.verdict.observe?.word, "restart_served");
+  assert.equal(run.verdict.passed, false);
 });

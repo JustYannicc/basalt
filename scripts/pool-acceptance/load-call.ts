@@ -167,7 +167,11 @@ export async function sendAttempt(
     verdict = { pass: false, reason: "verdict threw" };
   }
   const poolRestart =
-    context.observe === true && !verdict.pass && text.includes(poolRestartMessage);
+    // Only the two protocols the pool closes with that message (chat streams are cut instead).
+    context.observe === true &&
+    kind.shape !== "chat" &&
+    !verdict.pass &&
+    text.includes(poolRestartMessage);
   return ended({
     ...answer,
     ...timings,

@@ -16,6 +16,7 @@ export type ObserveWord =
   | "cut_outside_window"
   | "failure_off_gone_runtime"
   | "resend_not_served"
+  | "no_calls_after"
   | "no_new_runtime";
 
 export interface ObservedRestart {
@@ -71,6 +72,8 @@ const sendsOf = (calls: readonly (JudgedCall & { readonly resend?: Resend })[]) 
  */
 export function observedRestart(
   calls: readonly (JudgedCall & { readonly resend?: Resend })[],
+  /** Calls the driver itself timed as late, whatever a witness then made of them. */
+  late: ReadonlySet<number> = new Set(),
 ): ObservedRestart {
   const attempts = sendsOf(calls);
   const cutAt = new Map<string, number>();
@@ -113,7 +116,8 @@ export function observedRestart(
   const inWindow = (call: JudgedCall) => call.attempts[0]!.endedAt - firstCutAt <= cutWindowMs;
   // A cut call that was also late, or that a witness disputes, is a failure of its own.
   const otherFailures = calls.filter(
-    (call) => !call.pass && !(onGone(call) && inWindow(call) && onlyCut(call)),
+    (call) =>
+      !call.pass && !(onGone(call) && inWindow(call) && onlyCut(call) && !late.has(call.call)),
   ).length;
   const held = attempts.filter(
     (attempt) =>
@@ -148,9 +152,11 @@ export function observedRestart(
         ? "failure_off_gone_runtime"
         : resendServed < cuts.length
           ? "resend_not_served"
-          : facts.newRuntimeAfterMs === undefined
-            ? "no_new_runtime"
-            : "restart_served";
+          : facts.startedAfter === 0
+            ? "no_calls_after"
+            : facts.newRuntimeAfterMs === undefined
+              ? "no_new_runtime"
+              : "restart_served";
   return { word, ...facts };
 }
 

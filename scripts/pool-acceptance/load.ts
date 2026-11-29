@@ -260,7 +260,15 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
         sends: sends?.length ?? 0,
         driverMissing: marked ? driverMissing(run, calls, marked) : 0,
       },
-      input.observe ? observedRestart(calls) : undefined,
+      input.observe
+        ? observedRestart(
+            calls,
+            // The driver's own late, which a witness's mock_cut would otherwise hide.
+            new Set(
+              judged.filter((call) => call.classes.includes("delayed")).map((call) => call.call),
+            ),
+          )
+        : undefined,
       counting && calls.length ? countedRun(calls) : undefined,
     ),
   };

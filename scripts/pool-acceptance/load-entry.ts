@@ -18,7 +18,7 @@ import {
   type EndedCall,
   type LoadRun,
 } from "./load.ts";
-import { killTime, parseLoadShape } from "./load-shape.ts";
+import { killTime, parseLoadShape, type LoadShape } from "./load-shape.ts";
 import { countedRun, observedRestart } from "./load-observe.ts";
 import { mockWitness } from "./load-witness.ts";
 import { RuntimeOrdinals } from "./load-runtimes.ts";
@@ -104,6 +104,9 @@ function witnessSource(env: NodeJS.ProcessEnv, fetcher?: typeof fetch) {
 }
 
 const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+/** The shape as a run records it: a run that stops, as runs always did, records no new key. */
+const recordedShape = ({ onNonPass, ...shape }: LoadShape) =>
+  onNonPass === "stop" ? shape : { ...shape, onNonPass };
 
 /**
  * The load mode: refuses on a missing GO, a bad shape, kill or witness input, or a device outside
@@ -205,7 +208,14 @@ export async function runLoadFromEnvironment(
         error,
         undefined,
         undefined,
-        observe ? observedRestart(ended) : undefined,
+        observe
+          ? observedRestart(
+              ended,
+              new Set(
+                ended.filter((call) => call.classes.includes("delayed")).map((call) => call.call),
+              ),
+            )
+          : undefined,
         counting && ended.length ? countedRun(ended) : undefined,
       ),
     };
@@ -224,7 +234,7 @@ export async function runLoadFromEnvironment(
   writeLines(join(directory, "witness.jsonl"), run.sends ?? []);
   writeFileSync(
     join(directory, "run.json"),
-    `${JSON.stringify({ shape, killAt: run.killAt, verdict: run.verdict }, null, 2)}\n`,
+    `${JSON.stringify({ shape: recordedShape(shape), killAt: run.killAt, verdict: run.verdict }, null, 2)}\n`,
   );
   writeFileSync(join(directory, "summary.txt"), `${lines.join("\n")}\n`);
   for (const text of lines) log(text);
