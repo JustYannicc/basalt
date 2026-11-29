@@ -58,14 +58,14 @@ export function Freshness({
         ? "Saved view, updating…"
         : `Showing ${savedText}`;
   const title = [
-    reading === null ? null : `Usage read ${exactTime(new Date(reading).toISOString())}`,
+    reading === null ? null : `Updated ${exactTime(new Date(reading).toISOString())}`,
     saved === null ? null : `Saved view from ${exactTime(new Date(saved).toISOString())}`,
   ]
     .filter(Boolean)
     .join(" · ");
   return (
     <p className="text-xs text-muted-foreground tabular-nums" title={title || undefined}>
-      {reading !== null && <>Usage read {ago(reading, now)}</>}
+      {reading !== null && <>Updated {ago(reading, now)}</>}
       {reading !== null && status && " · "}
       {status && (
         <span

@@ -1,0 +1,502 @@
+diff --git a/internal/home/basalt_dispatch_timing_branch_test.go b/internal/home/basalt_dispatch_timing_branch_test.go
+new file mode 100644
+index 0000000..1020338
+--- /dev/null
++++ b/internal/home/basalt_dispatch_timing_branch_test.go
+@@ -0,0 +1,23 @@
++package home
++
++import (
++	"context"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/dispatchtiming"
++)
++
++// Every call through the node's HTTP server carries a dispatch-timing collector, so its dispatch
++// takes the timing branch. A late answer, past the operation timeout and the caller's deadline, is
++// read on that branch as on the plain one.
++func TestBasaltDispatchReplyLateAnswerIsReadOnTheTimingBranch(t *testing.T) {
++	client, _ := slowRPopTestClient(t, 6*homeRedisTestOperationTimeout, nil)
++	collected, _ := dispatchtiming.WithCollector(context.Background())
++	ctx, cancel := context.WithTimeout(collected, 3*homeRedisTestOperationTimeout)
++	defer cancel()
++
++	raw, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1)
++	if errDispatch != nil || string(raw) != "{}" {
++		t.Fatalf("a late answer on the timing branch = %q, %v (ambiguous=%v)", raw, errDispatch, IsAmbiguousDispatchError(errDispatch))
++	}
++}
+diff --git a/internal/home/client.go b/internal/home/client.go
+index b7519b0..82e1163 100644
+--- a/internal/home/client.go
++++ b/internal/home/client.go
+@@ -198,6 +198,9 @@ type Client struct {
+ 	lifecycle   config.CredentialConcurrencyConfig
+ 	limiter     atomic.Pointer[config.CredentialConcurrencyConfig]
+ 	managed     bool
++	// lifetimeEnded marks a managed lifetime whose subscription has failed: its owner closes it
++	// once the dispatches it already sent have settled, so a switch to another Home only retargets.
++	lifetimeEnded bool
+ 	// releaseReady belongs to this acknowledged membership and is never copied to a replacement.
+ 	releaseReady bool
+ 
+@@ -925,7 +928,11 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
+ 	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
+ 		c.recoveryState.CompareAndSwap(uint32(recoveryStateTakeoverEligible), uint32(recoveryStateSwitchingTakeover))
+ 	}
+-	c.closeClientsLocked()
++	// Closing here would cut the connection of every dispatch still awaiting its answer, making each
++	// ambiguous; an ended managed lifetime is closed by its owner once they settle.
++	if !c.managed || !c.lifetimeEnded {
++		c.closeClientsLocked()
++	}
+ 	return true
+ }
+ 
+@@ -2188,6 +2195,9 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
+ 			if len(args) > 1 {
+ 				c.markMembershipTakeoverEligible()
+ 			}
++			c.mu.Lock()
++			c.lifetimeEnded = true
++			c.mu.Unlock()
+ 			if isTimeoutError(err) {
+ 				c.markSubscriptionTimeout()
+ 			} else {
+diff --git a/sdk/cliproxy/basalt_subscription_lapse_settle_test.go b/sdk/cliproxy/basalt_subscription_lapse_settle_test.go
+new file mode 100644
+index 0000000..8929a32
+--- /dev/null
++++ b/sdk/cliproxy/basalt_subscription_lapse_settle_test.go
+@@ -0,0 +1,410 @@
++package cliproxy
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
++)
++
++// lapsingHome holds the answer to the first auth dispatch until the test releases it. Its first
++// subscription either ends on request (drop), as a closed connection does, or is never kept alive,
++// so the node's heartbeat deadline passes. nodes gives its answer to CLUSTER NODES from its own address.
++type lapsingHome struct {
++	listener    net.Listener
++	heartbeat   string
++	nodes       func(self string) string
++	dropFirst   bool
++	drop        chan struct{}
++	reply       chan struct{}
++	stop        chan struct{}
++	issued      chan struct{}
++	subscribed  chan []string
++	subscribes  atomic.Int32
++	rpops       atomic.Int32
++	mu          sync.Mutex
++	connections map[net.Conn]struct{}
++	workers     sync.WaitGroup
++}
++
++func newLapsingHome(t *testing.T, heartbeat string, nodes func(self string) string, dropFirst bool) *lapsingHome {
++	t.Helper()
++	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
++	if errListen != nil {
++		t.Fatal(errListen)
++	}
++	server := &lapsingHome{
++		listener: listener, heartbeat: heartbeat, nodes: nodes, dropFirst: dropFirst, drop: make(chan struct{}), reply: make(chan struct{}), stop: make(chan struct{}),
++		issued: make(chan struct{}), subscribed: make(chan []string, 4), connections: make(map[net.Conn]struct{}),
++	}
++	accepted := make(chan struct{})
++	go func() {
++		defer close(accepted)
++		for {
++			conn, errAccept := listener.Accept()
++			if errAccept != nil {
++				return
++			}
++			server.mu.Lock()
++			server.connections[conn] = struct{}{}
++			server.mu.Unlock()
++			server.workers.Add(1)
++			go server.serve(conn)
++		}
++	}()
++	t.Cleanup(func() {
++		close(server.stop)
++		_ = listener.Close()
++		<-accepted
++		server.mu.Lock()
++		for conn := range server.connections {
++			_ = conn.Close()
++		}
++		server.mu.Unlock()
++		server.workers.Wait()
++	})
++	return server
++}
++
++func (s *lapsingHome) serve(conn net.Conn) {
++	defer s.workers.Done()
++	defer func() {
++		_ = conn.Close()
++		s.mu.Lock()
++		delete(s.connections, conn)
++		s.mu.Unlock()
++	}()
++	reader := bufio.NewReader(conn)
++	for {
++		args, errRead := readRegistryTestRedisCommand(reader)
++		if errRead != nil {
++			return
++		}
++		var reply string
++		switch strings.ToUpper(args[0]) {
++		case "HELLO":
++			reply = "%6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
++		case "GET":
++			payload := "credential-concurrency:\n  lifecycle-config-revision: 1\n  cpa-heartbeat-timeout: " + s.heartbeat + "\n  cpa-cancel-bound: 5s\n"
++			if args[1] != "config" {
++				payload = "[]"
++			}
++			reply = fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
++		case "CLUSTER":
++			payload := s.nodes(s.listener.Addr().String())
++			if args[1] == "BALANCE" {
++				payload = `{"ok":true}`
++			}
++			reply = fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
++		case "RPUSH", "LPUSH":
++			reply = ":1\r\n"
++		case "SUBSCRIBE":
++			first := s.subscribes.Add(1) == 1
++			s.subscribed <- append([]string(nil), args...)
++			if _, errWrite := io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"); errWrite != nil {
++				return
++			}
++			if first && s.dropFirst {
++				// The subscription ends with the dispatch still unanswered.
++				select {
++				case <-s.drop:
++				case <-s.stop:
++				}
++				return
++			}
++			<-s.stop
++			return
++		case "RPOP":
++			if s.rpops.Add(1) == 1 {
++				close(s.issued)
++				select {
++				case <-s.reply:
++				case <-s.stop:
++					return
++				}
++			}
++			reply = "$2\r\n{}\r\n"
++		default:
++			reply = "+OK\r\n"
++		}
++		if _, errWrite := io.WriteString(conn, reply); errWrite != nil {
++			return
++		}
++	}
++}
++
++// A subscription that ends on its own, such as one whose heartbeat came late, used to close the
++// node's connections first: the dispatch in flight became ambiguous and every execution on the node
++// was drained. Its issued dispatches now settle first, so the lifetime is taken over and the
++// execution already running keeps going.
++func TestBasaltSubscriptionLapseSettlesIssuedDispatchesBeforeClosing(t *testing.T) {
++	server := newLapsingHome(t, "10s", noClusterNodes, true)
++	forwarder := &rebalanceAdmissionForwarder{bound: make(chan *home.Client, 4), detached: make(chan *home.Client, 4)}
++	previousStart := startHomeLogForwarder
++	startHomeLogForwarder = func(int) homeLogForwarder { return forwarder }
++	t.Cleanup(func() { startHomeLogForwarder = previousStart })
++	service := newRegistryTestService(t, server.listener)
++	ctx, cancel := context.WithCancel(context.Background())
++	service.runCancel = cancel
++	service.startHomeSubscriber(ctx)
++	t.Cleanup(func() {
++		cancel()
++		awaitRebalanceEvent(t, service.homeSupervisor.done)
++		home.ClearCurrent()
++	})
++	client := awaitRebalanceEvent(t, forwarder.bound)
++	t.Cleanup(client.Close)
++	awaitRebalanceEvent(t, server.subscribed)
++	service.homeMu.Lock()
++	registry := service.homeRegistry
++	service.homeMu.Unlock()
++	if registry == nil || !client.HeartbeatOK() {
++		t.Fatal("the first lifetime was not published healthy")
++	}
++	activePending, errBegin := registry.BeginDispatch()
++	if errBegin != nil {
++		t.Fatal(errBegin)
++	}
++	active, errInstall := registry.Install(activePending, executionregistry.ScopeSpec{RequestID: "already-running"})
++	if errInstall != nil {
++		t.Fatal(errInstall)
++	}
++	t.Cleanup(func() { active.End("test cleanup") })
++	drained := make(chan struct{})
++	var drainOnce sync.Once
++	if errBind := active.Bind(func() error {
++		drainOnce.Do(func() { close(drained) })
++		go active.End("unsafe replacement")
++		return nil
++	}); errBind != nil {
++		t.Fatal(errBind)
++	}
++	pending, errBegin := registry.BeginDispatch()
++	if errBegin != nil {
++		t.Fatal(errBegin)
++	}
++	response := make(chan error, 1)
++	go func() {
++		defer pending.End()
++		raw, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1)
++		if home.IsAmbiguousDispatchError(errDispatch) {
++			client.AbortAmbiguousDispatch()
++		}
++		if errDispatch == nil && string(raw) != "{}" {
++			errDispatch = errors.New("the issued answer was lost")
++		}
++		response <- errDispatch
++	}()
++	awaitRebalanceEvent(t, server.issued)
++	close(server.drop)
++	// The lapse fences new dispatches before anything is closed.
++	fenceDeadline := time.NewTimer(5 * time.Second)
++	defer fenceDeadline.Stop()
++	for {
++		_, errFence := client.RPopAuth(ctx, "", "", nil, 1)
++		if errors.Is(errFence, home.ErrDispatchFenced) {
++			break
++		}
++		select {
++		case <-fenceDeadline.C:
++			t.Fatal("the lapse did not fence new dispatches")
++		default:
++			runtime.Gosched()
++		}
++	}
++	select {
++	case errResponse := <-response:
++		t.Fatalf("the issued dispatch ended before Home answered it: %v", errResponse)
++	case <-drained:
++		t.Fatal("the lapse drained a running execution before the issued dispatch settled")
++	case <-time.After(time.Second):
++	}
++	close(server.reply)
++	select {
++	case errResponse := <-response:
++		if errResponse != nil {
++			t.Fatalf("the issued dispatch answered after the lapse = %v", errResponse)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the issued dispatch did not settle")
++	}
++	subscription := awaitTakeoverSubscription(t, server.subscribed)
++	next := awaitRebalanceEvent(t, forwarder.bound)
++	service.homeMu.Lock()
++	nextRegistry := service.homeRegistry
++	service.homeMu.Unlock()
++	if next == client || registry != nextRegistry {
++		t.Fatalf("the lapse was not taken over: subscription=%#v", subscription)
++	}
++	select {
++	case <-drained:
++		t.Fatal("the takeover drained a running execution")
++	default:
++	}
++	if ctx.Err() != nil {
++		t.Fatal("the service run stopped")
++	}
++}
++
++// awaitTakeoverSubscription skips the subscriptions go-redis replays on its own after a closed
++// connection (their arguments are the old channel names) and returns the node's takeover.
++func awaitTakeoverSubscription(t *testing.T, subscribed <-chan []string) []string {
++	t.Helper()
++	deadline := time.After(10 * time.Second)
++	for {
++		select {
++		case subscription := <-subscribed:
++			if len(subscription) >= 5 && subscription[3] == "takeover" {
++				return subscription
++			}
++		case <-deadline:
++			t.Fatal("the node never subscribed with takeover")
++			return nil
++		}
++	}
++}
++
++// A heartbeat that comes too late on a node that discovers its cluster switches it to another
++// Home. The switch used to close the connection of the dispatch still awaiting its answer, so the
++// lapse drained every execution anyway; the answer is now read first and the lifetime is taken over
++// on the next Home.
++func TestBasaltHeartbeatLapseSwitchSettlesIssuedDispatchesFirst(t *testing.T) {
++	target := newLapsingHome(t, "10s", noClusterNodes, false)
++	// The source lists itself first, so the node stays on it at start and switches only when its
++	// heartbeat lapses.
++	source := newLapsingHome(t, "2s", func(self string) string {
++		return clusterNodes(self, target.listener.Addr().String())
++	}, false)
++	forwarder := &rebalanceAdmissionForwarder{bound: make(chan *home.Client, 4), detached: make(chan *home.Client, 4)}
++	previousStart := startHomeLogForwarder
++	startHomeLogForwarder = func(int) homeLogForwarder { return forwarder }
++	t.Cleanup(func() { startHomeLogForwarder = previousStart })
++	service := newRegistryTestService(t, source.listener)
++	service.cfg.Home.DisableClusterDiscovery = false
++	ctx, cancel := context.WithCancel(context.Background())
++	service.runCancel = cancel
++	service.startHomeSubscriber(ctx)
++	t.Cleanup(func() {
++		cancel()
++		awaitRebalanceEvent(t, service.homeSupervisor.done)
++		home.ClearCurrent()
++	})
++	client := awaitRebalanceEvent(t, forwarder.bound)
++	t.Cleanup(client.Close)
++	service.homeMu.Lock()
++	registry := service.homeRegistry
++	service.homeMu.Unlock()
++	if registry == nil || !client.HeartbeatOK() {
++		t.Fatal("the first lifetime was not published healthy")
++	}
++	activePending, errBegin := registry.BeginDispatch()
++	if errBegin != nil {
++		t.Fatal(errBegin)
++	}
++	active, errInstall := registry.Install(activePending, executionregistry.ScopeSpec{RequestID: "already-running"})
++	if errInstall != nil {
++		t.Fatal(errInstall)
++	}
++	t.Cleanup(func() { active.End("test cleanup") })
++	drained := make(chan struct{})
++	var drainOnce sync.Once
++	if errBind := active.Bind(func() error {
++		drainOnce.Do(func() { close(drained) })
++		go active.End("unsafe replacement")
++		return nil
++	}); errBind != nil {
++		t.Fatal(errBind)
++	}
++	pending, errBegin := registry.BeginDispatch()
++	if errBegin != nil {
++		t.Fatal(errBegin)
++	}
++	response := make(chan error, 1)
++	go func() {
++		defer pending.End()
++		raw, errDispatch := client.RPopAuth(ctx, "test-model", "", nil, 1)
++		if home.IsAmbiguousDispatchError(errDispatch) {
++			client.AbortAmbiguousDispatch()
++		}
++		if errDispatch == nil && string(raw) != "{}" {
++			errDispatch = errors.New("the issued answer was lost")
++		}
++		response <- errDispatch
++	}()
++	awaitRebalanceEvent(t, source.issued)
++	// The source never keeps the subscription alive, so its heartbeat deadline passes and the
++	// lapse fences new dispatches.
++	fenceDeadline := time.NewTimer(5 * time.Second)
++	defer fenceDeadline.Stop()
++	for {
++		_, errFence := client.RPopAuth(ctx, "", "", nil, 1)
++		if errors.Is(errFence, home.ErrDispatchFenced) {
++			break
++		}
++		select {
++		case <-fenceDeadline.C:
++			t.Fatal("the heartbeat lapse did not fence new dispatches")
++		default:
++			runtime.Gosched()
++		}
++	}
++	select {
++	case errResponse := <-response:
++		t.Fatalf("the switch ended the issued dispatch before Home answered it: %v", errResponse)
++	case <-drained:
++		t.Fatal("the lapse drained a running execution before the issued dispatch settled")
++	case <-time.After(time.Second):
++	}
++	close(source.reply)
++	select {
++	case errResponse := <-response:
++		if errResponse != nil {
++			t.Fatalf("the issued dispatch answered after the lapse = %v", errResponse)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the issued dispatch did not settle")
++	}
++	awaitTakeoverSubscription(t, target.subscribed)
++	next := awaitRebalanceEvent(t, forwarder.bound)
++	service.homeMu.Lock()
++	nextRegistry := service.homeRegistry
++	service.homeMu.Unlock()
++	if next == client || registry != nextRegistry {
++		t.Fatal("the lapse was not taken over on the next Home")
++	}
++	select {
++	case <-drained:
++		t.Fatal("the takeover drained a running execution")
++	default:
++	}
++	if ctx.Err() != nil {
++		t.Fatal("the service run stopped")
++	}
++}
++
++func noClusterNodes(string) string { return `{"ok":true,"nodes":[]}` }
++
++// clusterNodes answers CLUSTER NODES with the given listener addresses, the first the least loaded.
++// It runs on the stub's goroutine, so an address it cannot split is left out rather than failed.
++func clusterNodes(addresses ...string) string {
++	nodes := make([]string, 0, len(addresses))
++	for index, address := range addresses {
++		host, port, errSplit := net.SplitHostPort(address)
++		if errSplit != nil {
++			continue
++		}
++		nodes = append(nodes, fmt.Sprintf(`{"ip":%q,"port":%s,"client_count":%d}`, host, port, index))
++	}
++	return `{"ok":true,"nodes":[` + strings.Join(nodes, ",") + `]}`
++}
+diff --git a/sdk/cliproxy/service_home.go b/sdk/cliproxy/service_home.go
+index 04fd620..3bc251d 100644
+--- a/sdk/cliproxy/service_home.go
++++ b/sdk/cliproxy/service_home.go
+@@ -578,6 +578,15 @@ func (s *Service) runHomeSubscriber(homeCtx context.Context, parentCtx context.C
+ 			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), max(settleBound, home.DispatchSettleBound()))
+ 			errPending = registry.WaitPending(settleCtx)
+ 			cancelSettle()
++		} else if errRun != nil && homeCtx.Err() == nil {
++			// A subscription that ended on its own, such as a late heartbeat, leaves issued
++			// dispatches whose answers are still coming. Closing first makes each ambiguous and
++			// drains every execution, so they settle first and the lifetime can be taken over; one
++			// still pending at the bound is closed below as before (carry 0828).
++			client.FenceDispatch()
++			settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(parentCtx), max(settleBound, home.DispatchSettleBound()))
++			_ = registry.WaitPending(settleCtx)
++			cancelSettle()
+ 		}
+ 		lifetimeCancel()
+ 		<-workerDone
