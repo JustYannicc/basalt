@@ -40,7 +40,10 @@ export const forcedStopGraceMs = 75_000;
 export const exitConfirmationMs = 2_000;
 /** The container's startup allowance (`poolLifecycle.startupTimeoutMs`; a test keeps them equal). */
 export const runtimeStartupMs = 180_000;
-/** A legacy root's health read gives up after this: the recovery's boot read and the lifecycle's. */
+/**
+ * The signal on a legacy root's health read: the recovery's boot read, a warm's read and the
+ * lifecycle's readiness reads. Inside it the read's lease window cuts it shorter still.
+ */
 export const runtimeStatusReadMs = 2_000;
 /**
  * A restart's own start answers readiness within this of its admission, or its startup deadline has

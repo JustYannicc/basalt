@@ -8,7 +8,6 @@ import {
   recoveryReplyMarginMs,
   RuntimeRecovery,
 } from "./runtime-recovery.ts";
-import { runtimeStatusReadMs } from "./runtime-slots/forced-restart-timing.ts";
 
 // The production adapter only needs the container API; Node has no Workers global types.
 const runtimeModule = "./runtime.worker.ts";
@@ -39,18 +38,22 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 /** The fake clock moves in steps this long; a read answering within a step of its limit wins it. */
 const stepMs = 100;
 const settled = () => new Promise((resolve) => setImmediate(resolve));
+const answer = (boot: string) =>
+  Response.json({ boot_id: boot, started_at: "2026-11-29T00:00:00Z" });
 
 /**
- * A legacy root on the fake clock whose every wait runs to its limit: its container ignores
- * SIGTERM, each health read answers one clock step before its lease window closes,
- * and a new Home answers only at its last readiness read before the startup deadline.
+ * A legacy root on the fake clock whose every wait runs to its limit:
+ * - its container ignores SIGTERM;
+ * - each health read answers one clock step before its lease window closes;
+ * - after the restart, Home refuses until a last readiness read that starts one step before the
+ *   startup deadline, and with `neverReady` that read never answers at all.
  */
-async function slowestRoot() {
+async function slowestRoot(neverReady: boolean) {
   const values = new Map<string, unknown>();
   let running = false;
   let boot = 0;
-  let startedAt = 0;
-  let readyAfterMs = 0;
+  let restarted = false;
+  let firstRead: number | undefined;
   let exit = () => {};
   let exited = Promise.resolve();
   const bootId = () => `0000000${boot}-1111-4111-8111-111111111111`;
@@ -61,7 +64,7 @@ async function slowestRoot() {
     start() {
       running = true;
       boot++;
-      startedAt = Date.now();
+      firstRead = undefined;
       exited = new Promise<void>((resolve) => (exit = resolve));
     },
     async destroy() {
@@ -73,9 +76,22 @@ async function slowestRoot() {
     async setInactivityTimeout() {},
     getTcpPort: () => ({
       async fetch() {
-        if (Date.now() < startedAt + readyAfterMs) return new Response(null, { status: 503 });
-        await wait(policyHealthLeaseMs - stepMs);
-        return Response.json({ boot_id: bootId(), started_at: "2026-11-29T00:00:00Z" });
+        if (!restarted || boot === 1) {
+          await wait(policyHealthLeaseMs - stepMs);
+          return answer(bootId());
+        }
+        const now = Date.now();
+        firstRead ??= now;
+        const lastRead = firstRead + poolLifecycle.startupTimeoutMs - stepMs;
+        if (now >= lastRead) {
+          if (neverReady) return new Promise<Response>(() => {});
+          await wait(policyHealthLeaseMs - stepMs);
+          return answer(bootId());
+        }
+        // A refusal slow enough that, after the retry wait, the next read lands at the last one.
+        const delay = lastRead - poolLifecycle.readinessRetryMs - now;
+        if (delay >= 0 && delay < policyHealthLeaseMs - stepMs) await wait(delay);
+        return new Response(null, { status: 503 });
       },
     }),
   };
@@ -101,9 +117,9 @@ async function slowestRoot() {
     {
       ...identity,
       running: () => running,
-      // The current boot's read, at its bound.
+      // The current boot's read, one clock step before its lease window closes.
       status: async () => {
-        await wait(runtimeStatusReadMs);
+        await wait(policyHealthLeaseMs - stepMs);
         return { boot_id: bootId(), started_at: "2026-11-29T00:00:00Z" };
       },
       restart: (beforeStop) => lifecycle.restart(beforeStop),
@@ -124,8 +140,8 @@ async function slowestRoot() {
     lifecycle,
     recovery,
     bootId,
-    slowStarts: () => {
-      readyAfterMs = poolLifecycle.startupTimeoutMs - 1_000;
+    slowFromNow: () => {
+      restarted = true;
     },
   };
 }
@@ -143,31 +159,34 @@ async function timed<T>(context: TestContext, work: () => Promise<T>) {
 }
 
 for (const action of ["restart-automatic", "restart-reviewed"] as const)
-  test(`a ${action} whose every wait runs to its limit replies inside the workflow's budget`, async (context) => {
-    context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
-    const root = await slowestRoot();
-    await timed(context, () => root.lifecycle.warm());
-    root.slowStarts();
-    const at = Date.now();
-    const { value, elapsedMs } = await timed(context, () =>
-      root.recovery.run({
-        version: 1,
-        action,
-        operationId: "12345678-1234-4234-8234-123456789abc",
-        ...identity,
-        bootId: root.bootId(),
-        at,
-        expiresAt: at + 60_000,
-        ...(action === "restart-automatic"
-          ? { pool: "0123456789abcdef", selection: "d".repeat(64), samples: [] }
-          : {}),
-      } as never),
-    );
-    assert.equal(value.status, "ready");
-    // The named waits alone hold the whole path; the margin stays free for storage, the bridge and
-    // the stop's destroy. A wait the budget doesn't count fails here.
-    assert.ok(
-      elapsedMs <= legacyRestartReplyMs - recoveryReplyMarginMs,
-      `replied after ${elapsedMs} ms, waits counted ${legacyRestartReplyMs - recoveryReplyMarginMs} ms`,
-    );
-  });
+  for (const neverReady of [false, true])
+    test(`a ${action} whose every wait runs to its limit ${neverReady ? "fails" : "replies"} inside the workflow's budget`, async (context) => {
+      context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+      const root = await slowestRoot(neverReady);
+      await timed(context, () => root.lifecycle.warm());
+      root.slowFromNow();
+      const at = Date.now();
+      const { value, elapsedMs } = await timed(context, () => {
+        // A model request's warm is in flight when the restart arrives; the restart waits it out.
+        void root.lifecycle.warm().catch(() => {});
+        return root.recovery.run({
+          version: 1,
+          action,
+          operationId: "12345678-1234-4234-8234-123456789abc",
+          ...identity,
+          bootId: root.bootId(),
+          at,
+          expiresAt: at + 60_000,
+          ...(action === "restart-automatic"
+            ? { pool: "0123456789abcdef", selection: "d".repeat(64), samples: [] }
+            : {}),
+        } as never);
+      });
+      assert.equal(value.status, neverReady ? "failed" : "ready");
+      // The named waits alone hold the whole path; the margin stays free for storage, the bridge
+      // and the stop's destroy. A wait the budget doesn't count fails here.
+      assert.ok(
+        elapsedMs <= legacyRestartReplyMs - recoveryReplyMarginMs,
+        `replied after ${elapsedMs} ms, waits counted ${legacyRestartReplyMs - recoveryReplyMarginMs} ms`,
+      );
+    });
