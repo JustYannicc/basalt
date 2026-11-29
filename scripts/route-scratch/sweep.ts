@@ -27,7 +27,7 @@ const codeOf = (error: unknown) =>
   error instanceof BoatError ? error.message : "unexpected_error";
 
 /**
- * The label sweep, then every recorded id: a machine Boat still holds in any state, a stopped one
+ * Every recorded id, then the label sweep: a machine Boat still holds in any state, a stopped one
  * included, is deleted by id. Each part is tried whatever failed before it, and a failure prints
  * its code. "none" only when nothing failed, the label list is empty and every id reads not found.
  */
@@ -54,15 +54,17 @@ export async function sweepAndReadBack(
       return otherwise;
     }
   };
-  let deleted = await attempt(() => boat.sweep(deleteBy === undefined ? {} : { deleteBy }), 0);
+  // This job's own machines first, by id, then whatever else the label list holds.
+  let deleted = 0;
   for (const id of ids)
     deleted += await attempt(async () => {
-      if (!room(boatTimings.requestMs + deleteRoomMs)) throw new BoatError("boat_sweep_incomplete");
+      if (!room(boatTimings.requestMs)) throw new BoatError("boat_sweep_incomplete");
       if ((await boat.ownMachine(id)) === undefined) return 0;
       if (!room(deleteRoomMs)) throw new BoatError("boat_sweep_incomplete");
       await boat.remove(id);
       return 1;
     }, 0);
+  deleted += await attempt(() => boat.sweep(deleteBy === undefined ? {} : { deleteBy }), 0);
   log(JSON.stringify({ boatSweep: "deleted", lookedFor, machines: deleted }));
   let left = (await attempt(() => boat.remaining(), 1)) !== 0;
   for (const id of ids)

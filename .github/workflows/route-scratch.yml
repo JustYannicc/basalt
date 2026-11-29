@@ -107,7 +107,7 @@ jobs:
 
   # The exit-node run (s1380): the token reaches only the sweeps, the probe, the run and the
   # destroy. Boat stops the machine at its lifetime cap whatever the job does; the cap and the
-  # limits here are exitRunLimits, and workflow-exit.test.ts holds their arithmetic.
+  # limits here are exitRunLimits; worst-case.test.ts measures each step against its limit.
   stage-2:
     needs: gate
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-2'

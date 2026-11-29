@@ -73,15 +73,32 @@ export interface SlowMachine {
   readonly name: string;
   readonly state: "running" | "archived";
   readonly listed: boolean;
+  /**
+   * How its deletion goes. "stuck" (the default): pending until the client's wait ends, answered at
+   * its last moment, completed on the poll after it, and the machine still held. A number: done that
+   * long after the DELETE answered, every poll in full, and the machine gone. "flicker": as late as
+   * "stuck", then gone for one read, the delete's own read-back, and held again after it.
+   */
+  readonly deletes?: "stuck" | "flicker" | number;
+  /** In the label list only the first time it is read, as a machine that stopped would be. */
+  readonly listedOnce?: boolean;
 }
+
+/** As many machines as one label-list page holds; more make the list say there is another page. */
+const pageLimit = 200;
 
 export function slowBoat(
   clock: Pick<VirtualClock, "now" | "wait">,
   machines: readonly SlowMachine[],
 ) {
   const held = new Map(machines.map((machine) => [machine.id, machine]));
-  /** When the client's delete wait for each operation ends: it starts as the DELETE answers. */
-  const waitEnds = new Map<string, number>();
+  const listedBefore = new Set<string>();
+  const goneForOneRead = new Set<string>();
+  /** Each deletion's machine and how it ends: the client's wait starts as the DELETE answers. */
+  const operations = new Map<
+    string,
+    { readonly machine: SlowMachine; readonly answeredAt: number; readonly waitEnd: number }
+  >();
   const deleted: string[] = [];
   const { requestMs, deleteMs } = boatTimings;
   const slowest = requestMs - 1;
@@ -100,12 +117,25 @@ export function slowBoat(
     const path = url.pathname.replace(/^\/api\/v1/u, "");
     const operation = /^\/deletion-operations\/(bdop_[A-Za-z0-9]+)$/u.exec(path);
     if (operation && method === "GET") {
-      const waitEnd = waitEnds.get(operation[1]!) ?? Number.POSITIVE_INFINITY;
+      const running = operations.get(operation[1]!);
+      if (!running) return json(404, { code: "not_found" });
+      const { machine, answeredAt, waitEnd } = running;
+      const mode = machine.deletes ?? "stuck";
+      if (typeof mode === "number") {
+        await clock.wait(slowest);
+        const done = clock.now() >= answeredAt + mode;
+        if (done) held.delete(machine.id);
+        return json(200, {
+          ok: true,
+          operation: { id: operation[1], status: done ? "completed" : "pending" },
+        });
+      }
       // The poll in flight as the wait ends answers "pending" at that very moment: the client gives
       // up only past it, so it sleeps once more and polls again, in full, before the read-back.
       const toEnd = waitEnd - clock.now();
       await clock.wait(toEnd > slowest || toEnd < 0 ? slowest : toEnd);
       const done = clock.now() > waitEnd;
+      if (done && mode === "flicker") goneForOneRead.add(machine.id);
       return json(200, {
         ok: true,
         operation: { id: operation[1], status: done ? "completed" : "pending" },
@@ -124,26 +154,37 @@ export function slowBoat(
         ok: true,
         network: { mode: "open", inbound: "open", source: "sandbox", status: "none" },
       });
-    if (method === "GET" && path === "/sandboxes")
+    if (method === "GET" && path === "/sandboxes") {
+      const listed = [...held.values()].filter(
+        (machine) => machine.listed && !(machine.listedOnce && listedBefore.has(machine.id)),
+      );
+      for (const machine of listed) listedBefore.add(machine.id);
       return json(200, {
         ok: true,
-        sandboxes: [...held.values()].filter((machine) => machine.listed).map(sandbox),
-        pageInfo: { hasMore: false, nextCursor: null },
+        sandboxes: listed.slice(0, pageLimit).map(sandbox),
+        pageInfo: {
+          hasMore: listed.length > pageLimit,
+          nextCursor: listed.length > pageLimit ? "page-2" : null,
+        },
       });
+    }
     const one = /^\/sandboxes\/(bx_[A-Za-z0-9]+)$/u.exec(path);
     if (one && method === "GET") {
       const machine = held.get(one[1]!);
+      if (machine && goneForOneRead.delete(machine.id)) return json(404, { code: "not_found" });
       return machine
         ? json(200, { ok: true, sandbox: sandbox(machine) })
         : json(404, { code: "not_found" });
     }
     if (one && method === "DELETE") {
-      deleted.push(one[1]!);
-      const id = `bdop_${one[1]!.replace(/_/gu, "")}${deleted.length}`;
-      waitEnds.set(id, clock.now() + deleteMs);
+      const machine = held.get(one[1]!);
+      if (!machine) return json(404, { code: "not_found" });
+      deleted.push(machine.id);
+      const id = `bdop_${machine.id.replace(/_/gu, "")}${deleted.length}`;
+      operations.set(id, { machine, answeredAt: clock.now(), waitEnd: clock.now() + deleteMs });
       return json(202, { ok: true, operation: { id, status: "pending" } });
     }
     return json(400, { code: "invalid_request" });
   }) as typeof globalThis.fetch;
-  return { fetch, deleted };
+  return { fetch, deleted, held };
 }

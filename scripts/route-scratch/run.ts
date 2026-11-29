@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 import { defaultIdleMs, runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
-import { cutDeploy, exitRun, exitStage, pageCounter } from "./exit-run.ts";
+import { cutDeploy, exitDestroy, exitRun, exitStage, pageCounter } from "./exit-run.ts";
 import { operate, publicFailure } from "./operate.ts";
 import { guard, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
@@ -75,37 +75,43 @@ if (import.meta.main) {
     const exit = await exitStage(stage, mode, process.env);
     // The release entry's child inherits this environment, so the stack reads its inputs there.
     if (exit) Object.assign(process.env, exit.stackEnv);
-    if (exit && mode === "destroy") await exit.reachedByDestroy((line) => console.log(line));
     const stack = releaseStack(cloud);
     // Stage 2's inventories count their pages against the account its run step was measured for.
     const pages = exit && mode === "run" ? pageCounter(globalThis.fetch) : undefined;
+    // Made when the operation starts, so a destroy's deadline counts from then.
+    const account = () =>
+      scratchAccount(
+        {
+          accountId,
+          token,
+          ...(mode === "destroy" ? { deadline: Date.now() + teardownBudgetMs } : {}),
+          ...(pages ? { fetcher: pages.fetcher } : {}),
+        },
+        stage,
+      );
     try {
-      const passed = await operate(stage, mode, {
-        account: scratchAccount(
-          {
-            accountId,
-            token,
-            ...(mode === "destroy" ? { deadline: Date.now() + teardownBudgetMs } : {}),
-            ...(pages ? { fetcher: pages.fetcher } : {}),
-          },
-          stage,
-        ),
-        stack: operationStack(stack, exit !== undefined),
-        checks: (origin, key) =>
-          exit?.prepared
-            ? exitRun({
-                origin,
-                key,
-                boat: exit.boat,
-                name: exit.name,
-                stage: exit.prepared,
-                log: (line) => console.log(line),
-                idleMs,
-              })
-            : runChecks({ origin, key, idleMs }),
-        log: (line) => console.log(line),
-        ...(exit ? { outside: exit.outside } : {}),
-      });
+      const log = (line: string) => console.log(line);
+      const passed =
+        exit && mode === "destroy"
+          ? await exitDestroy({ exit, account, stack: operationStack(stack, true), log })
+          : await operate(stage, mode, {
+              account: account(),
+              stack: operationStack(stack, exit !== undefined),
+              checks: (origin, key) =>
+                exit?.prepared
+                  ? exitRun({
+                      origin,
+                      key,
+                      boat: exit.boat,
+                      name: exit.name,
+                      stage: exit.prepared,
+                      log: (line) => console.log(line),
+                      idleMs,
+                    })
+                  : runChecks({ origin, key, idleMs }),
+              log,
+              ...(exit ? { outside: exit.outside } : {}),
+            });
       if (!passed) process.exitCode = 1;
     } finally {
       if (pages) console.log(pages.line());

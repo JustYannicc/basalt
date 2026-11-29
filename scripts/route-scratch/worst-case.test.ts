@@ -2,7 +2,8 @@
  * Each step's worst case, measured: the step's own code and the real Boat client run on a virtual
  * clock against Boat at its slowest (`test/slow-boat.ts`), and the time that took, with the step's
  * start allowance, has to fit the limit the workflow gives that step. A wait the code gains moves
- * the number by itself; no total is written down anywhere else.
+ * the number by itself. The run step's test adds parts each measured here or held by a deadline the
+ * code enforces; no part of any step is a count by hand.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -16,6 +17,7 @@ import { scratchAccount, TeardownStopped, type ScratchAccount } from "./cloudfla
 import {
   accountReadsMs,
   endOfRun,
+  exitDestroy,
   exitStage,
   inventoryAssumption,
   pageCounter,
@@ -23,7 +25,7 @@ import {
 } from "./exit-run.ts";
 import { scratchMachine } from "./machine/admin.ts";
 import { recordMachine } from "./machine-ids.ts";
-import { operate } from "./operate.ts";
+import { operationStack } from "./run.ts";
 import { applicationNames, machineName, stepStartAllowanceMs } from "./settings.ts";
 import { REQUEST_TIMEOUT_MS } from "./stage-api.mjs";
 import { StackCut, teardownBudgetMs } from "./stack-child.ts";
@@ -47,12 +49,13 @@ const sweepStepName = "Sweep and read back that Boat holds no machine of this te
 
 const runName = machineName("77", "1");
 const probeName = `${runName}-probe`;
-const machine = (id: string, name: string, state: SlowMachine["state"], listed: boolean) => ({
-  id,
-  name,
-  state,
-  listed,
-});
+const machine = (
+  id: string,
+  name: string,
+  state: SlowMachine["state"],
+  listed: boolean,
+  how: Pick<SlowMachine, "deletes" | "listedOnce"> = {},
+): SlowMachine => ({ id, name, state, listed, ...how });
 
 async function withRunnerTemp<A>(work: (runnerTemp: string) => Promise<A>) {
   const runnerTemp = await mkdtemp(join(tmpdir(), "route-scratch-worst-"));
@@ -84,32 +87,34 @@ async function measureDestroy(machines: readonly SlowMachine[]) {
     assert.ok(exit);
     const lines: string[] = [];
     const log = (line: string) => lines.push(line);
-    const started = clock.now();
-    await exit.reachedByDestroy(log);
-    const deadline = clock.now() + teardownBudgetMs;
     const untilDeadline = (at: number) => clock.wait(Math.max(0, at - clock.now()));
-    const account: ScratchAccount = {
-      deadline,
-      inventory: async () => {
-        throw new Error("no inventory in a destroy");
-      },
-      origin: async () => {
-        throw new Error("no origin in a destroy");
-      },
-      destroy: async () => {
-        await untilDeadline(deadline);
-        throw new TeardownStopped(new Error("stopped at its deadline"), {});
-      },
+    // The account the run makes when the destroy starts: its teardown runs right up to its deadline.
+    const account = (): ScratchAccount => {
+      const deadline = clock.now() + teardownBudgetMs;
+      return {
+        deadline,
+        inventory: async () => {
+          throw new Error("no inventory in a destroy");
+        },
+        origin: async () => {
+          throw new Error("no origin in a destroy");
+        },
+        destroy: async () => {
+          await untilDeadline(deadline);
+          throw new TeardownStopped(new Error("stopped at its deadline"), {});
+        },
+      };
     };
-    await operate("test-route-scratch-2", "destroy", {
+    const started = clock.now();
+    // The destroy branch the run calls, with the stack the run hands it.
+    await exitDestroy({
+      exit,
       account,
-      stack: async (_action, _stage, _key, endAt) => {
+      stack: operationStack(async (_action, _stage, _key, endAt) => {
         if (endAt !== undefined) await untilDeadline(endAt);
         throw new StackCut();
-      },
-      checks: async () => ({}),
+      }, true),
       log,
-      outside: exit.outside,
     }).catch(() => undefined);
     return { ms: clock.now() - started, deleted: boat.deleted, lines };
   });
@@ -123,8 +128,16 @@ test("the destroy's measured worst case fits its step, whichever way this run's 
   for (const [label, held] of [
     ["stopped and missing from the list", machine("bx_run00001", runName, "archived", false)],
     ["running and listed", machine("bx_run00001", runName, "running", true)],
+    [
+      "listed, and read as gone once after its delete",
+      machine("bx_run00001", runName, "running", true, { deletes: "flicker" }),
+    ],
   ] as const) {
     const { ms, deleted } = await measureDestroy([probe("running", true), held]);
+    assert.ok(
+      deleted.filter((id) => id === "bx_run00001").length <= 1,
+      `${label}: one machine is deleted once`,
+    );
     t.diagnostic(`destroy, ${label}: ${ms / 1000} s measured, limit ${destroyLimit / 1000} s`);
     assert.ok(
       ms + stepStartAllowanceMs <= destroyLimit,
@@ -142,50 +155,108 @@ test("with only the probe's machine on record, the destroy names nothing and lea
   assert.ok(lines.includes(JSON.stringify({ outsideLeft: false })));
 });
 
-/** A sweep step as sweep.ts runs it, over more stuck machines than its limit can reach. */
+/** A sweep step as sweep.ts runs it. */
 async function measureSweep(machines: readonly SlowMachine[], recorded: readonly SlowMachine[]) {
   return withRunnerTemp(async (runnerTemp) => {
     for (const held of recorded) await recordMachine(runnerTemp, held.id, held.name);
     const clock = virtualClock();
     const boat = slowBoat(clock, machines);
+    const lines: string[] = [];
     const started = clock.now();
     const clean = await sweepStep(
       sweepBoat("boat_test", boat.fetch, clock),
       runnerTemp,
-      () => undefined,
+      (line) => lines.push(line),
       clock.now,
     );
-    return { ms: clock.now() - started, clean, deleted: boat.deleted };
+    return { ms: clock.now() - started, clean, deleted: boat.deleted, lines };
   });
 }
 
-const leftovers = Array.from({ length: 6 }, (_, index) =>
-  machine(`bx_left000${index}`, machineName(String(60 + index), "1"), "running", true),
+/**
+ * One machine whose delete takes `takesMs`, then machines whose deletes stay stuck at the slowest:
+ * as that first delete's time moves across the range, the stuck delete after it starts ever nearer
+ * the sweep's edge, so the range finds the latest one can start and the longest the step can take.
+ */
+const population = (takesMs: number) => [
+  machine("bx_shift001", machineName("59", "1"), "running", true, { deletes: takesMs }),
+  ...Array.from({ length: 5 }, (_, index) =>
+    machine(`bx_stuck00${index}`, machineName(String(70 + index), "1"), "running", true),
+  ),
+];
+/** Every delete duration from instant to the slowest the client allows, two seconds apart. */
+const durations = Array.from(
+  { length: Math.floor(deleteRoomMs / 2_000) + 1 },
+  (_, index) => index * 2_000,
 );
 
-test("every sweep step's measured worst case fits its limit, however many machines are stuck", async (t) => {
-  const job = [probe("archived", false), machine("bx_run00001", runName, "running", true)];
-  for (const [label, limit, machines, recorded] of [
-    ["the final sweep", limitMs("stage-2", sweepStepName), [...leftovers, ...job], job],
+test("every sweep step's worst case, measured across every delete duration, fits its limit", async (t) => {
+  for (const [label, limit, withJob] of [
+    ["the final sweep", limitMs("stage-2", sweepStepName), true],
     [
       "the sweep before the deploy",
       limitMs("stage-2", "Delete any machine of this test that Boat still holds"),
-      leftovers,
-      [],
+      false,
     ],
-    ["the daily sweep", limitMs("boat-sweep", sweepStepName), leftovers, []],
+    ["the daily sweep", limitMs("boat-sweep", sweepStepName), false],
   ] as const) {
-    const { ms, clean, deleted } = await measureSweep(machines, recorded);
+    let worst = 0;
+    for (const takesMs of durations) {
+      // This job's own machines go first, by id: the probe's is the one whose time moves.
+      const job = withJob
+        ? [
+            machine("bx_probe0001", probeName, "archived", false, { deletes: takesMs }),
+            machine("bx_run00001", runName, "running", true),
+          ]
+        : [];
+      const { ms, clean } = await measureSweep([...job, ...population(takesMs)], job);
+      worst = Math.max(worst, ms);
+      assert.equal(
+        clean,
+        false,
+        `${label}, deletes of ${takesMs} ms: the stuck machines read as left`,
+      );
+    }
     t.diagnostic(
-      `${label}: ${ms / 1000} s measured, ${deleted.length} deletes, limit ${limit / 1000} s`,
+      `${label}: ${worst / 1000} s at worst over ${durations.length} delete durations, limit ${limit / 1000} s`,
     );
     assert.ok(
-      ms + stepStartAllowanceMs <= limit,
-      `${label}: ${(ms + stepStartAllowanceMs) / 60_000} minutes against ${limit / 60_000}`,
+      worst + stepStartAllowanceMs <= limit,
+      `${label}: ${(worst + stepStartAllowanceMs) / 60_000} minutes against ${limit / 60_000}`,
     );
-    assert.equal(clean, false, `${label}: the stuck machines read as left`);
-    assert.ok(deleted.length > 0, `${label}: it deletes what fits before it stops`);
   }
+});
+
+test("machines the sweep had no time for, then missing from the list, still read as left", async () => {
+  const hidden = Array.from({ length: 8 }, (_, index) =>
+    // Each delete it does start succeeds: only the ones it had no time for are left.
+    machine(`bx_hide000${index}`, machineName(String(80 + index), "1"), "running", true, {
+      listedOnce: true,
+      deletes: 0,
+    }),
+  );
+  const { clean, lines } = await measureSweep(hidden, []);
+  assert.equal(clean, false);
+  assert.equal(JSON.parse(lines.at(-1)!).left, "one or more");
+});
+
+test("a label list longer than one page fails loudly, and the sweep reads red", async () => {
+  // More than a page of this test's machines means machines nobody removed: each is billed until
+  // its lifetime cap stops it. The daily sweep and then a person look at a red sweep.
+  const crowd = Array.from({ length: 201 }, (_, index) =>
+    machine(
+      `bx_crowd${String(index).padStart(3, "0")}`,
+      machineName(String(1000 + index), "1"),
+      "archived",
+      true,
+      {
+        deletes: 0,
+      },
+    ),
+  );
+  const { clean, lines } = await measureSweep(crowd, []);
+  assert.equal(clean, false);
+  assert.ok(lines.includes(JSON.stringify({ boatSweep: "failed", reason: "boat_list_too_long" })));
 });
 
 test("a delete at its slowest takes no longer than the room a sweep keeps for it", async (t) => {

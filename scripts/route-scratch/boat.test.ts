@@ -309,8 +309,8 @@ test("a lifetime above the run's cap, a foreign name or an empty setup is refuse
   assert.equal(fake.seen.length, 0);
 });
 
-test("a sweep deletes every machine of this test across pages, whatever its id looks like", async () => {
-  const fake = fakeBoat({ pageSize: 2 });
+test("a sweep deletes every machine of this test its one page lists, whatever its id looks like", async () => {
+  const fake = fakeBoat();
   for (let n = 0; n < 5; n += 1)
     fake.sandboxes.set(`bx_0OIl000${n}`, ours(`basalt-route-scratch-old${n}`, `bx_0OIl000${n}`));
   fake.sandboxes.set("bx_other001", {
@@ -324,13 +324,20 @@ test("a sweep deletes every machine of this test across pages, whatever its id l
 });
 
 test("a sweep that can't read Boat's answer fails; it never reports nothing left", async () => {
-  for (const options of [{ listWithoutKey: true }, { pageSize: 1, dropCursor: true }]) {
-    const fake = fakeBoat(options);
-    fake.sandboxes.set("bx_a0000001", ours("basalt-route-scratch-a", "bx_a0000001"));
-    fake.sandboxes.set("bx_b0000002", ours("basalt-route-scratch-b", "bx_b0000002"));
-    const error = await failure(client(fake).sweep());
-    assert.equal(error.code, "boat_response_invalid");
-  }
+  const fake = fakeBoat({ listWithoutKey: true });
+  fake.sandboxes.set("bx_a0000001", ours("basalt-route-scratch-a", "bx_a0000001"));
+  const error = await failure(client(fake).sweep());
+  assert.equal(error.code, "boat_response_invalid");
+});
+
+test("a label list that runs past one page fails loudly: there are machines nobody removed", async () => {
+  // A job makes two machines; a longer list means leftovers, each billed until its lifetime cap
+  // stops it. The sweep reads red, and the daily sweep and then a person look at it.
+  const fake = fakeBoat({ pageSize: 1 });
+  fake.sandboxes.set("bx_a0000001", ours("basalt-route-scratch-a", "bx_a0000001"));
+  fake.sandboxes.set("bx_b0000002", ours("basalt-route-scratch-b", "bx_b0000002"));
+  for (const read of [() => client(fake).sweep(), () => client(fake).remaining()])
+    assert.equal((await failure(read())).code, "boat_list_too_long");
 });
 
 test("a sweep leaves a labelled machine it can't recognise alone, and fails", async () => {

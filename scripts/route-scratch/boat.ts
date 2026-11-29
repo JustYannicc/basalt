@@ -53,7 +53,6 @@ export const boatTimings = { requestMs: requestTimeoutMs, deleteMs: deleteTimeou
  * `worst-case.test.ts` measures a delete at its slowest against it.
  */
 export const deleteRoomMs = deleteTimeoutMs + 3 * requestTimeoutMs + pollMs;
-const maxPages = 50;
 /** Boat's sandbox id ("bx_" and up to 32 letters and digits), the only shape a recorded id may take. */
 export const machineIdShape = /^bx_[A-Za-z0-9]{1,32}$/u;
 const sandboxId = machineIdShape;
@@ -76,7 +75,8 @@ export type BoatErrorCode =
   | "boat_network_policy_unexpected"
   | "boat_network_policy_refused"
   | "boat_destroy_refused"
-  | "boat_id_not_kept";
+  | "boat_id_not_kept"
+  | "boat_list_too_long";
 
 /** Its message carries the code, the HTTP status and Boat's own error code, and nothing else. */
 export class BoatError extends Error {
@@ -231,34 +231,29 @@ export function boatClient(deps: BoatDependencies) {
    * recognise, so a wrong guess about the shape can never read as "nothing left".
    */
   const list = async (): Promise<Listed[]> => {
+    // One page of 200: a job makes two machines, so a longer list means machines nobody removed.
+    // It fails loudly, the sweep reads red, and the daily sweep and then a person look at it: each
+    // such machine is billed until its lifetime cap stops it, and a stopped one keeps its disk.
+    const query = new URLSearchParams({
+      label: `${machineLabel}=${machineLabelValue}`,
+      limit: "200",
+    });
+    const body = await request("GET", `/sandboxes?${query}`);
+    if (!Array.isArray(body?.sandboxes)) throw new BoatError("boat_response_invalid");
     const items: Listed[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < maxPages; page += 1) {
-      const query = new URLSearchParams({
-        label: `${machineLabel}=${machineLabelValue}`,
-        limit: "200",
-      });
-      if (cursor) query.set("cursor", cursor);
-      const body = await request("GET", `/sandboxes?${query}`);
-      if (!Array.isArray(body?.sandboxes)) throw new BoatError("boat_response_invalid");
-      for (const item of body.sandboxes) {
-        const sandbox = record(item);
-        if (typeof sandbox?.id !== "string" || !sandboxId.test(sandbox.id))
-          throw new BoatError("boat_response_invalid");
-        items.push({
-          id: sandbox.id,
-          name: sandbox.name,
-          labels: record(sandbox.labels),
-          ip: sandbox.ip,
-        });
-      }
-      const pageInfo = record(body.pageInfo);
-      if (pageInfo?.hasMore !== true) return items;
-      if (typeof pageInfo.nextCursor !== "string" || pageInfo.nextCursor === "")
+    for (const item of body.sandboxes) {
+      const sandbox = record(item);
+      if (typeof sandbox?.id !== "string" || !sandboxId.test(sandbox.id))
         throw new BoatError("boat_response_invalid");
-      cursor = pageInfo.nextCursor;
+      items.push({
+        id: sandbox.id,
+        name: sandbox.name,
+        labels: record(sandbox.labels),
+        ip: sandbox.ip,
+      });
     }
-    throw new BoatError("boat_response_invalid");
+    if (record(body.pageInfo)?.hasMore === true) throw new BoatError("boat_list_too_long");
+    return items;
   };
 
   /** Deletes the machine and waits until Boat says it is gone, then reads it back as gone. */
@@ -317,13 +312,10 @@ export function boatClient(deps: BoatDependencies) {
     /** How many machines Boat still returns under this test's label, ours or not. */
     remaining: async () => (await list()).length,
     /**
-     * Deletes every machine of this test, trying each even when one fails. It fails when any
-     * deletion failed, or when Boat returned a machine under this label that isn't recognisably
-     * this test's: that one is left alone and reported, never silently dropped.
-     */
-    /**
-     * Deletes every machine of this test the label list returns. Given `deleteBy`, it starts no
-     * delete without `deleteRoomMs` left before it; one it couldn't reach makes the sweep incomplete.
+     * Deletes every machine of this test the label list returns, trying each even when one fails.
+     * It fails when any deletion failed, when Boat returned a machine under this label that isn't
+     * recognisably this test's (left alone and reported, never silently dropped), or, given
+     * `deleteBy`, when it skipped one because a delete started then could run past it.
      */
     sweep: async (options: { readonly deleteBy?: number } = {}): Promise<number> => {
       const items = await list();

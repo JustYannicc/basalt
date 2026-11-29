@@ -19,7 +19,8 @@ import {
   type Schedule,
 } from "./checks.ts";
 import { exitSchedule, kindOf } from "./exit-checks.ts";
-import type { OperateDependencies } from "./operate.ts";
+import { operate, type OperateDependencies } from "./operate.ts";
+import type { ScratchAccount } from "./cloudflare.ts";
 import { StackCut } from "./stack-child.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
 import { recordedMachines } from "./machine-ids.ts";
@@ -467,6 +468,36 @@ export function machineState(state: unknown) {
   return ["archiving", "archived", "error", "cancelled"].includes(state) ? "stopped" : "running";
 }
 
+/**
+ * Stage 2's destroy step, as run.ts runs it: the state read first, then operate's destroy with an
+ * account made after it, so the teardown's deadline starts there.
+ */
+export async function exitDestroy({
+  exit,
+  account,
+  stack,
+  log,
+}: {
+  readonly exit: Pick<
+    NonNullable<Awaited<ReturnType<typeof exitStage>>>,
+    "reachedByDestroy" | "outside"
+  >;
+  readonly account: () => ScratchAccount;
+  readonly stack: OperateDependencies["stack"];
+  readonly log: (line: string) => void;
+}) {
+  await exit.reachedByDestroy(log);
+  return operate("test-route-scratch-2", "destroy", {
+    account: account(),
+    stack,
+    checks: async () => {
+      throw new Error("a destroy runs no checks");
+    },
+    log,
+    outside: exit.outside,
+  });
+}
+
 /** Whether Boat's stop time moved later between two reads: "unread" when either won't parse. */
 export function stopMoved(first: unknown, last: unknown): boolean | "unread" {
   const [from, to] = [timeOf(first), timeOf(last)];
@@ -548,8 +579,15 @@ export async function exitStage(
       remove: async () => {
         const found = await boat.findByName(name);
         if (found) await boat.remove(found.sandboxId);
+        // The same machine is never deleted twice, even when a read by id disagrees with the
+        // delete's own read-back.
         const own = await ownRecord();
-        if (own !== undefined && (await boat.ownMachine(own)) !== undefined) await boat.remove(own);
+        if (
+          own !== undefined &&
+          own !== found?.sandboxId &&
+          (await boat.ownMachine(own)) !== undefined
+        )
+          await boat.remove(own);
       },
     },
   };
