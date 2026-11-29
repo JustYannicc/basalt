@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decodeSelectedAccountView, SelectedAccountReadFailed } from "apps";
-import { refreshAsSeen } from "./account-actions.ts";
+import { refreshAsSeen, resetAttemptAsSeen, resetCreditsAsSeen } from "./account-actions.ts";
 import type { Account, PoolView } from "./contract.ts";
 
 /** The pool's own copy of an account: every figure, as the Worker answers a refresh with it. */
@@ -43,7 +43,10 @@ const native = (id: string) =>
  * A pool member's own context: the pool view lists `a` (theirs to read) and `b` (refused to them),
  * and a refresh of either answers with the pool's raw copy, as the Worker does.
  */
+/** The pool's reset routes this context asked, so a refusal can be shown to ask nothing. */
+let asked: string[] = [];
 function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers") {
+  asked = [];
   // The pool's copy is an older reading than the refresh's, so an answer shows which it came from.
   const listed = (["a", "b"] as const)
     .filter((id) => pool !== "misses b" || id !== "b")
@@ -84,6 +87,14 @@ function member(pool: "answers" | "fails" | "misses b" | "read fails" = "answers
       const path = new URL(input instanceof Request ? input.url : input).pathname;
       const refresh = /\/accounts\/([^/]+)\/refresh$/.exec(path);
       if (refresh && init?.method === "POST") return Response.json(raw(refresh[1]!));
+      if (/\/accounts\/[^/]+\/resets$/.test(path)) {
+        asked.push(path);
+        return Response.json({ credits: [{ id: "credit-1", expiresAt: "2030-02-01T00:00:00Z" }] });
+      }
+      if (/\/accounts\/[^/]+\/resets\/attempt$/.test(path)) {
+        asked.push(path);
+        return Response.json({ requestId: "request-1", outcome: "confirmed" });
+      }
       if (path.endsWith("/pool") && pool !== "fails") return Response.json(view);
       return new Response(null, { status: 503 });
     },
@@ -134,4 +145,31 @@ test("without the pool view, or with the account missing from it, a refresh answ
     null,
     true,
   ]);
+});
+
+// The pool owner's reset reads follow the account's own read rule, as the pool view does.
+test("reading the resets of an account refused to the caller is refused before the pool is asked", async () => {
+  for (const read of [resetCreditsAsSeen, resetAttemptAsSeen]) {
+    const refused = await read(member(), "b");
+    assert.deepEqual(refused, {
+      ok: false,
+      error: "not_readable",
+      message: "You may not read this account, so its resets aren't shown.",
+    });
+    assert.deepEqual(asked, []);
+    const readable = await read(member(), "a");
+    assert.equal(readable.ok, true);
+    assert.equal(asked.length, 1);
+    // Without the pool view nobody can say the caller may read it: the pool's own error, unasked.
+    const unread = await read(member("fails"), "a");
+    assert.deepEqual(unread.ok === false && unread.error, "backend_unavailable");
+    // A provider read that fails twice says so, and still asks nothing.
+    const lost = await read(member("read fails"), "a");
+    assert.deepEqual(lost.ok === false && [lost.error, lost.message], [
+      "not_readable",
+      "This account couldn't be read on the last check, so its resets aren't shown.",
+    ]);
+    assert.deepEqual(asked, []);
+    assert.deepEqual(asked, []);
+  }
 });

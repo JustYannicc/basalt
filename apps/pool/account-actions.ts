@@ -5,7 +5,8 @@ import type { ResetAttempt, ResetCredits, ResetResult } from "./action-contract.
 import { requirements } from "./requirements.ts";
 type Context = QueryContext<typeof requirements>;
 import { accountAsSeen } from "./account-as-seen.ts";
-import { control } from "./control.ts";
+import { control, type Result } from "./control.ts";
+import { withheldFromViewer } from "./withheld.ts";
 
 const accountInput = object({ id: string({ minLength: 1 }) });
 const path = (id: string, action: string) => `/accounts/${encodeURIComponent(id)}/${action}`;
@@ -53,21 +54,48 @@ export const clearCooldown = mutation(
   async (ctx: Context, { id }) =>
     control<{ cleared: boolean }>(ctx, path(id, "cooldown/clear"), { method: "POST" }),
 );
+/**
+ * Reading an account's resets follows the account's own read rule, as the pool view does: pool
+ * ownership alone doesn't make an account's figures the owner's to read.
+ */
+async function readableAccount(ctx: Context, id: string): Promise<Refusal | null> {
+  const seen = await accountAsSeen(ctx, id);
+  if (!seen.ok) return seen;
+  if (!withheldFromViewer(seen.value)) return null;
+  return {
+    ok: false,
+    error: "not_readable",
+    message: seen.value.viewUnavailable
+      ? "This account couldn't be read on the last check, so its resets aren't shown."
+      : "You may not read this account, so its resets aren't shown.",
+  };
+}
+type Refusal = Extract<Result<never>, { ok: false }>;
+
+export async function resetCreditsAsSeen(ctx: Context, id: string) {
+  return (await readableAccount(ctx, id)) ?? control<ResetCredits>(ctx, path(id, "resets"));
+}
+export async function resetAttemptAsSeen(ctx: Context, id: string) {
+  return (
+    (await readableAccount(ctx, id)) ??
+    control<ResetAttempt | null>(ctx, path(id, "resets/attempt"))
+  );
+}
 export const resetCredits = query(
   {
     description:
-      "Read current Codex reset credits or Claude reset grants, including IDs, expiry, supported windows and whether Claude permits use now. Only the pool owner can read them.",
+      "Read current Codex reset credits or Claude reset grants, including IDs, expiry, supported windows and whether Claude permits use now. Only the pool owner can read them, and only for an account they may read.",
     input: accountInput,
   },
-  async (ctx: Context, { id }) => control<ResetCredits>(ctx, path(id, "resets")),
+  async (ctx: Context, { id }) => resetCreditsAsSeen(ctx, id),
 );
 export const resetAttempt = query(
   {
     description:
-      "Read this account's latest durable reset attempt after a lost reply, reload or device change. Returns the original request and credit IDs, outcome, follow-up flags and provider retry deadline. Reading never retries or spends. Only the pool owner can read it.",
+      "Read this account's latest durable reset attempt after a lost reply, reload or device change. Returns the original request and credit IDs, outcome, follow-up flags and provider retry deadline. Reading never retries or spends. Only the pool owner can read it, and only for an account they may read.",
     input: accountInput,
   },
-  async (ctx: Context, { id }) => control<ResetAttempt | null>(ctx, path(id, "resets/attempt")),
+  async (ctx: Context, { id }) => resetAttemptAsSeen(ctx, id),
 );
 export const useReset = mutation(
   {

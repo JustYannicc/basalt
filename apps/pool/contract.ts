@@ -358,6 +358,8 @@ export type ControlErrorCode =
   | "ProviderAppConnectionRequired"
   | "unauthorized"
   | "not_owner"
+  /** The caller may not read this account, or a read that would show they may failed. */
+  | "not_readable"
   | "unknown_provider"
   | "invalid_query"
   | "invalid_session"
