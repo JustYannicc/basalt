@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { makeChangeFeed } from "../../.upstream/packages/apps/src/browser/change-feed.ts";
+import {
+  ChangeReadRetry,
+  makeChangeFeed,
+} from "../../.upstream/packages/apps/src/browser/change-feed.ts";
 import { viewReads } from "../../apps/pool/ui/view-reads.ts";
 import { capacityReads, summaryReads, versionOf } from "../../apps/pool/ui/summary-snapshot.ts";
 import {
   initialPoolState,
+  poolShown,
   poolViewController,
   type PoolState,
 } from "../../apps/pool/ui/pool-view-controller.ts";
 import {
   summaryController,
+  summaryShown,
   type SummaryQuery,
   type SummarySnapshot,
 } from "../../apps/pool/ui/summary-controller.ts";
@@ -1304,19 +1309,53 @@ function seeded(seed: number) {
   };
 }
 
+type When = "never" | "during" | "after";
 type Schedule = {
   readonly seed: number;
-  readonly role: "manager" | "member";
-  /** `mixed`: every kind of move, latency and failure; the others move one topic only. */
-  readonly kind: "mixed" | "usage" | "readings";
+  /** `flip`: a manager whose role changes, both ways, on some member changes. */
+  readonly role: "manager" | "member" | "flip";
+  /**
+   * `mixed`: every kind of move, latency and failure; `usage` and `readings` move one topic only;
+   * `failing`: one member change, after which every usage read fails, and nothing else moves.
+   */
+  readonly kind: "mixed" | "usage" | "readings" | "failing";
+  /** When the page is hidden for 3 s: never, while hints run, or just after they stop. */
+  readonly hide: When;
+  /** When the person picks another breakdown or range: never, while hints run, or after. */
+  readonly breakdown: When;
+  readonly switchTo: "breakdown" | "range";
 };
 
+/** The heads the fake pool's bodies carry, as they were when the body began. */
+type Truth = Record<"members" | "accountHead" | "readings" | "usage" | "readAt" | "role", string>;
+/** One panel as the page draws it: a value read under some heads, and whether it admits a failure. */
+type Panel = {
+  readonly value?: Partial<Truth>;
+  readonly failed: boolean;
+  /** A failure drawn for a read that gave no answer: it did not land, or the pool failed it. */
+  readonly unread?: boolean;
+  /** An error drawn that answers the read: the figures no longer apply. */
+  readonly answered?: boolean;
+};
+const fieldsOf = {
+  view: ["members", "accountHead", "readings"],
+  usage: ["members", "accountHead", "usage"],
+  capacity: ["members", "accountHead", "readings"],
+} as const;
 /**
- * One App-tab page load against the real feed and the real view and summary controllers. The
- * fake pool's bodies carry the members, readings and usage they were read under.
+ * How far behind the pool a panel may draw while hints run, unless it says it could not confirm:
+ * a summary body of up to 4 s, the 15 s settle after it, then a member's summary and own-usage
+ * bodies (4 s and 2 s) with their head reads. Members or accounts that move every few seconds
+ * keep capacity aside until they pause; this bounds that too.
+ */
+const LAG = 28_000;
+
+/**
+ * One App-tab page load against the real feed and the real view and summary controllers, judged
+ * on what the page draws (`poolShown`, `summaryShown`) at every tick and at the end.
  */
 async function pageLoad(t: TestContext, schedule: Schedule) {
-  const { server, feed, watch: harness } = setup(t, ["session"]);
+  const { server, feed, watch: harness, page } = setup(t, ["session"]);
   harness.stop();
   const random = seeded(schedule.seed);
   const between = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
@@ -1324,69 +1363,183 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   for (const topic of ["membership", "apps", "pool-readings", "pool-samples", "pool-prices"])
     server.heads.set(topic, "1");
   let failing = mixed;
-  server.state.currentLatency = () => between(0, 6) * 50;
   server.state.currentFails = () => failing && random() < 0.04;
-  const truth = () => ({
+  /** Whether the person manages the pool now; a flip schedule changes it on some member moves. */
+  let role: "manager" | "member" = schedule.role === "member" ? "member" : "manager";
+  /** From the forced member change on, every usage read of a `failing` schedule fails. */
+  let usageFails = false;
+  const truth = (): Truth => ({
     members: server.heads.get("membership")!,
+    accountHead: server.heads.get("accounts")!,
     readings: server.heads.get("pool-readings")!,
     usage: server.heads.get("pool-usage")!,
+    readAt: String(Date.now()),
+    role,
   });
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const counts = { home: 0, summary: 0, capacity: 0, personal: 0 };
   const fails = () => failing && random() < 0.04;
-  const unavailable = { ok: false, error: "backend_unavailable", message: "unavailable" } as const;
+  /**
+   * An error the pool sends back: one that only fails the read, one that answers it (the figures
+   * no longer apply), or a code released after this tab's bundle, which answers it too.
+   */
+  const errors = [
+    { ok: false, error: "backend_unavailable", message: "unavailable" },
+    { ok: false, error: "not_found", message: "gone" },
+    { ok: false, error: "released_after_this_tab_loaded", message: "new refusal" },
+  ] as const;
+  const answers = new Set<string>(["gone", "new refusal"]);
+  const failure = () => errors[between(0, 2)]!;
+  /** What each part's latest delivered body was: an answer, or a failure the pool sent back. */
+  const lastOutcome: Record<string, "answer" | "failure" | "pending"> = {};
+  const day = 86_400_000;
+  let hides = 0;
+  // GEN_TRACE=1 with GEN_SEED prints each body read and what the page draws.
+  // Kept until the run ends: writing while it runs changes when its promises settle.
+  const traced: string[] = [];
+  const trace = (line: string) => {
+    if (process.env.GEN_TRACE) traced.push(`TRACE ${Date.now() - START} ${schedule.role} ${line}`);
+  };
+  t.after(() => {
+    if (traced.length) console.error(traced.join("\n"));
+  });
+  /**
+   * Once armed, the page is hidden on one of the next few head reads, so the hide lands inside
+   * some part's read: before its body, or between a member's summary and own-usage reads.
+   */
+  let hideIn: number | undefined;
+  let hiddenAt = -1;
+  const hide = () => {
+    hideIn = undefined;
+    hiddenAt = Date.now() - START;
+    trace("hide");
+    hides++;
+    page.show(false);
+  };
+  server.state.currentLatency = () => {
+    if (hideIn !== undefined && --hideIn <= 0) hide();
+    return between(0, 6) * 50;
+  };
+  /** Each part's latest read start, and the read the pool last failed with that start. */
+  const started: Record<string, number> = {};
+  const failedRead: Record<string, { start: number; at: number }> = {};
+  /** A read begun and not yet delivered has given no answer yet. */
+  const begin = (part: string) => {
+    lastOutcome[part] = "pending";
+    return (started[part] = Date.now());
+  };
+  const answer = <T>(part: string, start: number, value: T) => {
+    const error = value as { ok?: boolean; message?: string };
+    const failed = error.ok === false && error.message === errors[0].message;
+    if (failed) failedRead[part] = { start, at: Date.now() };
+    lastOutcome[part] = failed ? "failure" : "answer";
+    return value;
+  };
+  /** The real summary reads through `readWhileActive`: hiding the page aborts it. */
+  const whileActive = async <T>(work: () => Promise<T>) => {
+    if (!page.isActive()) throw new ChangeReadRetry("hidden");
+    const hidAt = hides;
+    const value = await work();
+    if (hides !== hidAt || !page.isActive()) throw new ChangeReadRetry("hidden");
+    return value;
+  };
   const api = {
     changes: () => feed,
     view: async (options: { fresh?: boolean; saved?: boolean } = {}) => {
       if (options.saved) return { ok: false, error: "no_saved_view", message: "none" };
       counts.home++;
+      const start = begin("view");
       const read = truth();
+      trace(`view body ${JSON.stringify(read)}`);
       await sleep(between(5, 20) * 100);
-      if (fails()) return unavailable;
+      if (fails()) return answer("view", start, failure());
       return { ok: true, value: { accounts: [], reading: { source: "live" }, ...read } };
     },
     summary: async (input: { from: string; to: string }) => {
-      counts.summary++;
-      const read = truth();
-      await sleep(between(10, 40) * 100);
-      if (fails()) return unavailable;
-      if (schedule.role === "member")
-        return { ok: false, error: "unauthorized", message: "Managers only" };
-      return {
-        ok: true,
-        value: {
-          from: input.from,
-          to: input.to,
-          homeCapture: { completeHours: [], capturedAt: null },
-          requestsByHour: [],
-          ...read,
-        },
-      };
+      let start = 0;
+      // A body the hide aborted never reaches the page, so only a delivered one counts.
+      const value = await whileActive(async () => {
+        counts.summary++;
+        start = begin("summary");
+        const read = truth();
+        trace(`summary body ${JSON.stringify(read)}`);
+        await sleep(between(10, 40) * 100);
+        if (usageFails || fails()) return usageFails ? errors[0] : failure();
+        if (read.role === "member")
+          return { ok: false, error: "unauthorized", message: "Managers only", ...read };
+        return {
+          ok: true,
+          value: {
+            from: input.from,
+            to: input.to,
+            days: String(Math.ceil((Date.parse(input.to) - Date.parse(input.from)) / day)),
+            homeCapture: { completeHours: [], capturedAt: null },
+            requestsByHour: [],
+            ...read,
+          },
+        };
+      });
+      return answer("summary", start, value);
     },
     personalOverview: async () => {
       counts.personal++;
+      const start = begin("personal");
       const read = truth();
-      await sleep(between(5, 20) * 100);
-      if (fails()) return unavailable;
+      trace(`personal body ${JSON.stringify(read)}`);
+      // Some own-usage reads land late, after whatever changed meanwhile.
+      await sleep((random() < 0.2 ? between(20, 40) : between(5, 20)) * 100);
+      if (usageFails || fails())
+        return answer("personal", start, usageFails ? errors[0] : failure());
       return { ok: true, value: read };
     },
-    capacity: async (_days: number, now: number) => {
+    capacity: async (days: number, now: number) => {
       counts.capacity++;
+      const start = begin("capacity");
       const read = truth();
+      trace(`capacity body ${JSON.stringify(read)}`);
       await sleep(between(2, 10) * 100);
-      if (fails()) return unavailable;
-      return { ok: true, value: { to: now, points: [], ...read } };
+      // The pool's own rules: managers only, and a time no older than five minutes.
+      if (read.role === "member")
+        return answer("capacity", start, {
+          ok: false,
+          error: "unauthorized",
+          message: "Only a pool manager can read capacity history.",
+        });
+      if (now > Number(read.readAt) || now < Number(read.readAt) - 5 * 60_000)
+        return answer("capacity", start, {
+          ok: false,
+          error: "invalid_query",
+          message: "Use the current overview read time.",
+        });
+      if (fails()) return answer("capacity", start, failure());
+      return answer("capacity", start, {
+        ok: true,
+        value: { to: now, points: [], days: String(days), ...read },
+      });
     },
   } as unknown as PoolApi;
-  const incoherent: string[] = [];
+  const red: string[] = [];
+  const once = new Set<string>();
+  const flag = (kind: string, line: string) => {
+    if (once.has(kind)) return;
+    once.add(kind);
+    red.push(`${kind} ${line}`);
+  };
   let view: PoolState = initialPoolState;
   let snapshot: SummarySnapshot | undefined;
   let reading: object | undefined;
-  let failedMessage: string | undefined;
-  const members = (value: unknown) =>
-    (value as { ok?: boolean; value?: { members?: string } } | undefined)?.ok === true
-      ? (value as { value: { members: string } }).value.members
-      : undefined;
+  let failed: { query: SummaryQuery; message: string } | undefined;
+  /** What the page draws now, through the one function that decides it. */
+  const shownNow = () => summaryShown(query, snapshot, reading, failed);
+  const okValue = (value: unknown) => {
+    const result = value as { ok?: boolean; value?: Partial<Truth> } | undefined;
+    return result?.ok === true ? result.value : undefined;
+  };
+  const authorityOf = (value: Partial<Truth> | undefined) =>
+    value && `members ${value.members}, accounts ${value.accountHead}`;
+  /** What capacity must agree with to stand beside usage: members, accounts and range. */
+  const besideOf = (value: (Partial<Truth> & { days?: string }) | undefined) =>
+    value && `${authorityOf(value)}, ${value.days} days`;
   const views = poolViewController(api, (update) => {
     view = update(view);
   });
@@ -1395,28 +1548,74 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     now: () => Date.now(),
     setSnapshot: (update) => {
       snapshot = typeof update === "function" ? update(snapshot) : update;
-      const value = snapshot?.value;
-      const capacity = members(value?.capacity);
-      const beside = members(value?.summary) ?? members(value?.personal);
+      const value = shownNow().state;
+      // COHERENCE: capacity is never drawn beside usage read under other members or accounts.
+      const capacity = authorityOf(okValue(value?.capacity));
+      const beside = authorityOf(okValue(value?.personal) ?? okValue(value?.summary));
       if (capacity !== undefined && beside !== undefined && capacity !== beside)
-        incoherent.push(
+        flag(
+          "COHERENCE",
           `${Date.now() - START} ms: capacity under ${capacity}, usage under ${beside}`,
+        );
+      // Nor for another range than the usage beside it.
+      const days = (okValue(value?.capacity) as { days?: string } | undefined)?.days;
+      const usageDays = (okValue(value?.summary) as { days?: string } | undefined)?.days;
+      if (days !== undefined && usageDays !== undefined && days !== usageDays)
+        flag(
+          "COHERENCE range",
+          `${Date.now() - START} ms: capacity for ${days} days beside ${usageDays}`,
         );
     },
     setReading: (update) => {
       reading = typeof update === "function" ? update(reading) : update;
     },
-    setFailed: (failed) => {
-      failedMessage = failed?.message;
+    setFailed: (next) => {
+      failed = next;
     },
   });
-  const query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
+  let query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
   const stopView = views.start();
-  const stopSummary = summaries.start(query);
+  let stopSummary = summaries.start(query);
   t.after(() => {
     stopView();
     stopSummary();
   });
+  /** What the page draws now; a member's page draws their own usage and no capacity. */
+  const screen = (): Record<string, Panel> => {
+    const pool = poolShown(view);
+    const usage = shownNow();
+    // The "couldn't confirm" line speaks for what is drawn; a panel with nothing drawn says it
+    // could not be read itself.
+    const banner = usage.failed !== undefined;
+    const panel = (result: unknown, failedBeside = false): Panel => {
+      const value = okValue(result);
+      const error = result as { ok?: boolean; message?: string } | undefined;
+      return {
+        value,
+        failed: value !== undefined ? banner : result !== undefined || failedBeside,
+        // Any error but the pool's answer means the read gave no answer.
+        unread: error?.ok === false && !answers.has(error.message ?? ""),
+        answered: error?.ok === false && answers.has(error.message ?? ""),
+      };
+    };
+    const drawn: Record<string, Panel> = {
+      view: {
+        value: pool.view as Partial<Truth> | undefined,
+        failed: pool.error !== undefined,
+        answered: answers.has(pool.error ?? ""),
+      },
+    };
+    if (usage.member) drawn.usage = panel(usage.state?.personal);
+    else {
+      drawn.usage = panel(usage.state?.summary);
+      // Without the pool view the capacity panel has no rows: it says why, or waits.
+      drawn.capacity =
+        pool.view === undefined
+          ? { failed: pool.error !== undefined }
+          : panel(usage.state?.capacity);
+    }
+    return drawn;
+  };
   const settle = async () => {
     for (let index = 0; index < 50; index++) await new Promise((resolve) => setImmediate(resolve));
   };
@@ -1424,119 +1623,301 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   const headsBefore = server.state.currentReads;
   server.handshake();
   await settle();
-  const painted = () =>
-    view.view !== undefined &&
-    snapshot?.value.capacity !== undefined &&
-    (schedule.role === "manager"
-      ? snapshot.value.summary !== undefined
-      : snapshot.value.personal !== undefined);
+  const painted = () => {
+    const drawn = screen();
+    return Object.values(drawn).every((panel) => panel.value !== undefined);
+  };
   let headsAtPaint: number | undefined;
   const active = 20_000;
   const quiet = 25_000;
   const odds =
     schedule.kind === "usage"
-      ? { readings: 0, usage: 0.5, membership: 0 }
+      ? { readings: 0, usage: 0.5, membership: 0, accounts: 0 }
       : schedule.kind === "readings"
-        ? { readings: 0.5, usage: 0, membership: 0 }
-        : { readings: random() * 0.6, usage: random() * 0.6, membership: 0.015 };
+        ? { readings: 0.5, usage: 0, membership: 0, accounts: 0 }
+        : schedule.kind === "failing"
+          ? { readings: 0, usage: 0, membership: 0, accounts: 0 }
+          : {
+              readings: random() * 0.6,
+              usage: random() * 0.6,
+              membership: schedule.role === "flip" ? 0.03 : 0.015,
+              accounts: 0.01,
+            };
+  /** Events each bound below is counted from. */
+  const events = { authority: 0, switches: 0 };
+  let readsAtFailure: { summary: number; capacity: number } | undefined;
+  /** The newest answer drawn under each layout, by when its read began. */
+  const layoutAt = { manager: -Infinity, member: -Infinity };
+  let lastLayout: "manager" | "member" | undefined;
+  const at = (when: When, during: [number, number], after: [number, number]) =>
+    when === "never"
+      ? -1
+      : when === "during"
+        ? between(...during) * 100
+        : active + between(...after) * 100;
+  const hideAt = at(schedule.hide, [20, 150], [1, 30]);
+  const switchAt = at(schedule.breakdown, [30, 180], [1, 15]);
+  const firstEvent = Math.min(...[hideAt, switchAt].filter((ms) => ms > 0), Infinity);
+  /** The pool's heads at each 100 ms tick, to judge what a panel draws against. */
+  const history: Truth[] = [truth()];
+  const shown = new Set<string>();
+  const blankSince = new Map<string, number>();
+  /** When an error that answers a part was first drawn, and for which query. */
+  const answeredAt = new Map<string, { at: number; query: SummaryQuery }>();
+  /** The members and accounts of the capacity last drawn. */
+  let capacityUnder: string | undefined;
+  const judge = (ms: number, lag: number) => {
+    const behind = history[Math.max(0, Math.floor((ms - lag) / 100))]!;
+    const drawn = screen();
+    const usageUnder = besideOf(drawn.usage?.value);
+    const usageParts = schedule.role === "manager" ? ["summary"] : ["summary", "personal"];
+    // ROLE: once an answer under one role is drawn, no answer read before it under the other
+    // role is drawn again, in whatever order they land.
+    const usageNow = shownNow();
+    const summaryAt = Number((usageNow.state?.summary as { readAt?: string } | undefined)?.readAt);
+    const layout = usageNow.member ? "member" : "manager";
+    const other = usageNow.member ? "manager" : "member";
+    // A change of layout draws another usage panel; until it is read it may wait.
+    if (usageNow.state !== undefined && layout !== lastLayout) {
+      shown.delete("usage");
+      blankSince.delete("usage");
+      lastLayout = layout;
+    }
+    if (!Number.isNaN(summaryAt)) {
+      if (summaryAt < layoutAt[other])
+        flag(
+          "ROLE",
+          `at ${ms} ms: the ${layout} page from a read at ${summaryAt - START} ms, after the ${other} page from ${layoutAt[other] - START} ms`,
+        );
+      layoutAt[layout] = Math.max(layoutAt[layout], summaryAt);
+      const ownAt = Number(
+        (okValue(usageNow.state?.personal) as { readAt?: string } | undefined)?.readAt,
+      );
+      if (usageNow.member && ownAt < layoutAt.manager)
+        flag("ROLE", `at ${ms} ms: own usage read at ${ownAt - START} ms, before the manager page`);
+    }
+    for (const [name, panel] of Object.entries(drawn)) {
+      // MARKED: a part drawn from figures whose latest read the pool failed, with no newer read
+      // of it begun, says it could not confirm them.
+      const readsOf = name === "usage" ? usageParts : name === "capacity" ? ["capacity"] : ["view"];
+      for (const part of readsOf) {
+        const failure = failedRead[part];
+        if (
+          failure !== undefined &&
+          failure.start >= (started[part] ?? 0) &&
+          // The feed's head read after the body, and a retry's before it, come first.
+          Date.now() >= failure.at + 700 &&
+          panel.value !== undefined &&
+          !panel.failed
+        )
+          flag(
+            `MARKED ${name}`,
+            `at ${ms} ms: the ${part} read failed at ${failure.at - START} ms and nothing says so`,
+          );
+      }
+      // A drawn value never gives way to a read that gave no answer: it stays, marked as not
+      // confirmed. Capacity stepped aside for usage under other members or accounts has nothing
+      // to keep.
+      const asideOk = name === "capacity" && usageUnder !== capacityUnder;
+      if (shown.has(name) && panel.unread && !asideOk)
+        flag(`LIVENESS ${name} lost`, `at ${ms} ms: a failure replaced what was drawn`);
+      // ANSWERED: once an error that answers a part is drawn for a query, no figure of that part
+      // read before it is drawn for that query again.
+      if (panel.answered && panel.value !== undefined)
+        flag(`ANSWERED ${name}`, `at ${ms} ms: figures drawn beside an error that answers them`);
+      if (panel.answered && !answeredAt.has(name)) answeredAt.set(name, { at: Date.now(), query });
+      const answer = answeredAt.get(name);
+      if (panel.value !== undefined && answer !== undefined) {
+        if (Number(panel.value.readAt) >= answer.at) answeredAt.delete(name);
+        else if (answer.query === query)
+          flag(
+            `ANSWERED ${name}`,
+            `at ${ms} ms: figures read at ${Number(panel.value.readAt) - START} ms drawn after an answering error at ${answer.at - START} ms`,
+          );
+      }
+      if (panel.failed) {
+        blankSince.delete(name);
+        continue;
+      }
+      if (panel.value === undefined) {
+        // A panel that drew a value never falls back to its skeleton; capacity alone steps
+        // aside, while the usage beside it is under other members or accounts than it was.
+        if (shown.has(name) && !asideOk)
+          flag(`LIVENESS ${name} blank`, `at ${ms} ms after it was drawn`);
+        const since = blankSince.get(name) ?? ms;
+        blankSince.set(name, since);
+        if (ms - since >= lag)
+          flag(`LIVENESS ${name} blank`, `from ${since} ms to ${ms} ms with no message`);
+        continue;
+      }
+      shown.add(name);
+      blankSince.delete(name);
+      if (name === "capacity") capacityUnder = besideOf(panel.value);
+      for (const field of fieldsOf[name as keyof typeof fieldsOf])
+        if (Number(panel.value[field]) < Number(behind[field]))
+          flag(
+            `LIVENESS ${name} stale`,
+            `at ${ms} ms: ${field} ${panel.value[field]}, the pool had ${behind[field]} ${lag} ms before`,
+          );
+    }
+  };
   for (let ms = 100; ms <= active + quiet; ms += 100) {
+    const open = server.streamOpen();
     if (ms <= active) {
       if (random() < odds.readings)
-        server.commit("pool-readings", String(Number(truth().readings) + 1));
-      if (random() < odds.usage) server.commit("pool-usage", String(Number(truth().usage) + 1));
-      if (random() < odds.membership)
-        server.commit("membership", String(Number(truth().members) + 1));
+        server.commit("pool-readings", String(Number(truth().readings) + 1), open);
+      if (random() < odds.usage)
+        server.commit("pool-usage", String(Number(truth().usage) + 1), open);
+      const forced = schedule.kind === "failing" && ms === 5_000;
+      if (forced || random() < odds.membership) {
+        events.authority++;
+        if (schedule.role === "flip" && random() < 0.6)
+          role = role === "manager" ? "member" : "manager";
+        if (forced) {
+          usageFails = true;
+          readsAtFailure = { summary: counts.summary, capacity: counts.capacity };
+        }
+        server.commit("membership", String(Number(truth().members) + 1), open);
+      }
+      if (random() < odds.accounts) {
+        events.authority++;
+        server.commit("accounts", String(Number(truth().accountHead) + 1), open);
+      }
     } else failing = false;
-    if (ms % 5_000 === 0) server.heartbeat();
+    history.push(truth());
+    if (ms === hideAt) hideIn = between(1, 4);
+    // With no head read soon after, the page is hidden between reads.
+    if (ms === hideAt + 5_000 && hideIn !== undefined) hide();
+    if (ms % 5_000 === 0 && server.streamOpen()) server.heartbeat();
+    if (!page.isActive() && Date.now() - START >= hiddenAt + 3_000) {
+      trace("show");
+      page.show(true);
+      await settle();
+      server.handshake();
+    }
+    if (ms === switchAt) {
+      events.switches++;
+      stopSummary();
+      if (schedule.switchTo === "range") {
+        const month = { kind: "days", days: 30 } as const;
+        summaries.choose(month);
+        query = { ...query, key: rangeKey(month) };
+      } else query = { ...query, by: "model" };
+      stopSummary = summaries.start(query);
+    }
     t.mock.timers.tick(100);
     await settle();
-    if (headsAtPaint === undefined && painted())
+    if (headsAtPaint === undefined && ms < firstEvent && painted())
       headsAtPaint = server.state.currentReads - headsBefore;
+    // Nobody sees a hidden page; the reads it parked start again once it is shown.
+    const hidden = hiddenAt >= 0 && ms < hiddenAt + 3_000 + LAG;
+    if (page.isActive()) judge(ms, LAG + (hidden ? 3_000 : 0));
   }
-  return {
-    truth: truth(),
-    view,
-    snapshot,
-    reading,
-    failedMessage,
-    counts,
-    incoherent,
-    headsAtPaint,
-  };
+  // Once hints stop, every panel draws the latest, or says it could not.
+  judge(active + quiet, 0);
+  const end = shownNow();
+  // CLEARED: with every part's latest read answered, no line says one could not be confirmed.
+  if (
+    end.failed !== undefined &&
+    Object.values(lastOutcome).every((outcome) => outcome === "answer")
+  )
+    flag("CLEARED", `"${end.failed}" still drawn with every latest read answered`);
+  // UPDATING: nothing is in flight 25 s after the last hint, so nothing says "Updating…".
+  if (end.updating) flag("UPDATING", "still updating 25 s after the last hint");
+  return { red, counts, headsAtPaint, firstEvent, events, readsAtFailure, hides };
 }
 
-/** What a panel shows is current, or it says it could not be confirmed. */
-const current = (shown: unknown, truth: Record<string, string>, fields: readonly string[]) => {
-  const value = shown as { ok?: boolean; value?: Record<string, string> } | undefined;
-  return value?.ok === true && fields.every((field) => value.value?.[field] === truth[field]);
-};
-
 const schedules: Schedule[] = [];
-// GEN_SEED=<n> runs that seed alone, both roles, to look at a red schedule again.
+const whens = ["never", "during", "after"] as const;
+// GEN_SEED=<n> runs that seed alone, every role, to look at a red schedule again.
 const only = process.env.GEN_SEED === undefined ? undefined : Number(process.env.GEN_SEED);
-for (let seed = only ?? 1; schedules.length < (only === undefined ? 240 : 2); seed++)
-  for (const role of ["manager", "member"] as const)
+for (let seed = only ?? 1; schedules.length < (only === undefined ? 240 : 3); seed++)
+  for (const role of ["manager", "member", "flip"] as const)
     schedules.push({
       seed,
       role,
-      kind: seed % 6 === 0 ? "usage" : seed % 6 === 3 ? "readings" : "mixed",
+      kind:
+        seed % 6 === 0
+          ? "usage"
+          : seed % 6 === 3
+            ? "readings"
+            : seed % 6 === 5
+              ? "failing"
+              : "mixed",
+      hide: whens[Math.floor(seed / 6) % 3]!,
+      breakdown: whens[Math.floor(seed / 18) % 3]!,
+      switchTo: Math.floor(seed / 2) % 2 === 0 ? "breakdown" : "range",
     });
 
-test("generated page loads: coherence, liveness and bounds hold over every schedule", async (t) => {
-  const red: string[] = [];
-  for (const schedule of schedules) {
-    await t.test(`seed ${schedule.seed} ${schedule.role} ${schedule.kind}`, async (run) => {
-      const load = await pageLoad(run, schedule);
-      const where = `seed ${schedule.seed} (${schedule.role}, ${schedule.kind})`;
-      // COHERENCE: nothing is ever drawn from two different members side by side.
-      if (load.incoherent.length) red.push(`${where} COHERENCE ${load.incoherent[0]}`);
-      // LIVENESS: once hints stop, every panel shows the latest, or says it could not.
-      const view = load.view;
-      if (
-        !(
-          view.error !== undefined ||
-          current(view.view && { ok: true, value: view.view }, load.truth, ["members", "readings"])
-        )
-      )
-        red.push(
-          `${where} LIVENESS view ${JSON.stringify(view.view)} truth ${JSON.stringify(load.truth)}`,
-        );
-      const value = load.snapshot?.value;
-      const usagePanel = schedule.role === "manager" ? value?.summary : value?.personal;
-      // The summary panel says it could not confirm the latest.
-      const unconfirmed = load.failedMessage !== undefined;
-      const usageOk =
-        unconfirmed ||
-        current(usagePanel, load.truth, ["members", "usage"]) ||
-        (usagePanel !== undefined &&
-          (usagePanel as { ok: boolean }).ok === false &&
-          schedule.role === "manager");
-      if (!usageOk)
-        red.push(
-          `${where} LIVENESS usage ${JSON.stringify(usagePanel)} truth ${JSON.stringify(load.truth)}`,
-        );
-      if (
-        !(
-          unconfirmed ||
-          current(value?.capacity, load.truth, ["members", "readings"]) ||
-          (value?.capacity as { ok?: boolean } | undefined)?.ok === false
-        )
-      )
-        red.push(
-          `${where} LIVENESS capacity ${JSON.stringify(value?.capacity)} truth ${JSON.stringify(load.truth)}`,
-        );
-      // BOUND: traffic on topics a part does not follow costs it no read.
-      if (schedule.kind === "usage" && load.counts.home !== 1)
-        red.push(`${where} BOUND view read Home ${load.counts.home} times under usage only`);
-      if (schedule.kind === "readings" && load.counts.summary !== 1)
-        red.push(`${where} BOUND summary read ${load.counts.summary} times under readings only`);
-      const paintBound = schedule.role === "manager" ? 4 : 6;
-      if (schedule.kind !== "mixed" && (load.headsAtPaint ?? Infinity) > paintBound)
-        red.push(
-          `${where} BOUND ${load.headsAtPaint} head reads before paint, more than ${paintBound}`,
-        );
-    });
-  }
-  if (process.env.GEN_DUMP) console.error("GEN-RED\\n" + red.join("\\n"));
-  assert.deepEqual(red.slice(0, 10), [], `${red.length} of ${schedules.length} schedules red`);
-});
+// Six tests of 40 schedules, each well inside a test's time limit.
+const chunk = 40;
+for (let start = 0; start < schedules.length; start += chunk) {
+  const part = schedules.slice(start, start + chunk);
+  const name = `${start / chunk + 1} of ${Math.ceil(schedules.length / chunk)}`;
+  test(`generated page loads ${name}: coherence, liveness and bounds hold over every schedule`, async (t) => {
+    const red: string[] = [];
+    let schedulesRed = 0;
+    for (const schedule of part) {
+      await t.test(
+        `seed ${schedule.seed} ${schedule.role} ${schedule.kind} hide ${schedule.hide} ${schedule.switchTo} ${schedule.breakdown}`,
+        async (run) => {
+          const load = await pageLoad(run, schedule);
+          const where = `seed ${schedule.seed} (${schedule.role}, ${schedule.kind}, hide ${schedule.hide}, ${schedule.switchTo} ${schedule.breakdown})`;
+          const lines = [...load.red];
+          // BOUND: traffic on topics a part does not follow costs it no read.
+          if (schedule.kind === "usage" && load.counts.home !== 1)
+            lines.push(`BOUND view read Home ${load.counts.home} times under usage only`);
+          // A new breakdown reads the summary once more; a read the page's hiding parked, once.
+          const summaries =
+            1 + (schedule.breakdown === "never" ? 0 : 1) + (schedule.hide === "never" ? 0 : 1);
+          if (schedule.kind === "readings" && load.counts.summary > summaries)
+            lines.push(`BOUND summary read ${load.counts.summary} times under readings only`);
+          // Capacity follows usage and readings, but at most once per settle (15 s at the latest).
+          const { counts, events, hides } = load;
+          if (
+            (schedule.kind === "usage" || schedule.kind === "readings") &&
+            counts.capacity > 6 + events.switches
+          )
+            lines.push(`BOUND capacity read ${counts.capacity} times`);
+          // A member's page draws no capacity, so it reads none.
+          if (schedule.role === "member" && counts.capacity !== 0)
+            lines.push(`BOUND a member read capacity ${counts.capacity} times`);
+          // After a member change, usage that keeps failing is read at most twice (the change and
+          // one catch-up), capacity likewise, plus once per hide.
+          if (load.readsAtFailure !== undefined) {
+            const summary = counts.summary - load.readsAtFailure.summary;
+            const capacity = counts.capacity - load.readsAtFailure.capacity;
+            if (summary > 2 + hides || capacity > 2 + hides)
+              lines.push(
+                `BOUND ${summary} summary and ${capacity} capacity reads after one member change while usage fails`,
+              );
+          }
+          // Every schedule: per member or account change, two reads of each; per usage or readings
+          // settle (at most one per 2 s of hints), one; per switch or hide, two; three reconfirms.
+          const settles = 10;
+          const reads = 1 + 2 * events.authority + 2 * events.switches + 2 * hides + 3;
+          if (counts.summary > reads + settles || counts.capacity > reads + 2 * settles)
+            lines.push(
+              `BOUND ${counts.summary} summary and ${counts.capacity} capacity reads for ${events.authority} member or account changes`,
+            );
+          // Before paint: one shared head read and an after-read for the view and the summary, then
+          // capacity's own pair once the summary says manager, or a member's own usage's pair.
+          const paintBound = 5;
+          if (
+            (schedule.kind === "usage" || schedule.kind === "readings") &&
+            schedule.role !== "flip" &&
+            load.headsAtPaint !== undefined &&
+            load.headsAtPaint > paintBound
+          )
+            lines.push(
+              `BOUND ${load.headsAtPaint} head reads before paint, more than ${paintBound}`,
+            );
+          if (lines.length) schedulesRed++;
+          for (const line of lines) red.push(`${where} ${line}`);
+        },
+      );
+    }
+    if (process.env.GEN_DUMP) console.error("GEN-RED\n" + red.join("\n"));
+    assert.deepEqual(red.slice(0, 10), [], `${schedulesRed} of ${part.length} schedules red`);
+  });
+}
