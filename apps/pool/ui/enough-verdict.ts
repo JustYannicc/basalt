@@ -146,7 +146,7 @@ const horizonDays = (forecast: CapacityForecast, to: number) => {
 };
 
 /**
- * - Tight: a forecast projects a run-out, or every serving account read 0 left this week.
+ * - Tight: a forecast projects a run-out, or every account with a current reading has 0 left this week.
  * - Covered: every weekly forecast for the lab is estimated and projects no run-out.
  * - Not enough use: no estimate, and the usage forecast says the lab is too little used.
  * - Unavailable: a forecast exists but its own state says an input is missing, or the limits
@@ -166,11 +166,16 @@ export function labVerdict(input: {
   const { lab, weekly, capacity, summary } = input;
   const history = refusalText(limitRefusals(summary, lab), input.name);
   const withHistory = (text: string) => (history === null ? text : `${text} ${history}`.trim());
-  if (weekly !== null && weekly.unread === 0 && weekly.of > 0 && weekly.left === 0)
+  // Decided from the accounts that were read. A reading can age out between two loads; the account
+  // then shows as missing beside the verdict instead of turning "used up" into another answer.
+  if (weekly !== null && weekly.of > 0 && weekly.left === 0)
     return {
       chip: "Tight",
       tone: "warn",
-      title: "Weekly limit used up.",
+      title:
+        weekly.unread === 0
+          ? "Weekly limit used up."
+          : "Weekly limit used up on every account with a current reading.",
       text: withHistory(weekly.resetAt === null ? "" : `Back ${whenText(weekly.resetAt)}.`),
     };
   if (capacity === undefined)

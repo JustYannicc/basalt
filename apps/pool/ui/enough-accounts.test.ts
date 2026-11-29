@@ -394,12 +394,15 @@ test("the verdict follows the capacity forecast and never invents a threshold", 
     [out?.chip, out?.title, out?.text],
     ["Tight", "Weekly limit used up.", "Back Mon 09:00."],
   );
-  // Used up only when every serving account was read.
+  // Used up is decided from the accounts that were read; the unread ones show as missing beside it.
   const unread = verdict({
     weekly: { ...weekly, left: 0, share: 0, unread: 2 },
     capacity: capacity([]),
   });
-  assert.equal(unread?.chip, "Learning");
+  assert.deepEqual(
+    [unread?.chip, unread?.title],
+    ["Tight", "Weekly limit used up on every account with a current reading."],
+  );
   const failed = verdict({
     weekly,
     capacity: { ok: false, error: "backend_unavailable", message: "raw" },
@@ -410,6 +413,39 @@ test("the verdict follows the capacity forecast and never invents a threshold", 
   );
   // A failed usage read gets no capacity answer, so the verdict stops waiting for one.
   assert.equal(verdict({ capacity: undefined, failed: true })?.chip, "Unavailable");
+});
+
+test("a weekly reading that ages out between two loads never changes the verdict", () => {
+  // Production on 29-11: two serving Claude seats, both used up, while the capacity forecast is
+  // still learning. On one load a seat's weekly reading was past its 30 minutes and dropped out.
+  const learning = capacity([forecast({ status: "learning", history: weeks(1) })]);
+  const aged = (member: Member): Member => ({
+    ...member,
+    windows: member.windows.map((window) =>
+      window.windowSeconds === 604_800
+        ? { ...window, observedAt: new Date(now - 31 * 60_000).toISOString() }
+        : window,
+    ),
+  });
+  const load = (agedOut: boolean) =>
+    enoughRows(
+      view([
+        seat("a", "claude", 0),
+        agedOut ? aged(seat("b", "claude", 0)) : seat("b", "claude", 0),
+      ]),
+      learning,
+      summary([]),
+      now,
+    )[0]!;
+  const both = load(false);
+  const one = load(true);
+  assert.deepEqual([both.verdict?.chip, both.verdict?.title], ["Tight", "Weekly limit used up."]);
+  // Same class on both loads; the missing reading shows as missing, not as a different answer.
+  assert.equal(one.verdict?.chip, both.verdict?.chip);
+  assert.equal(one.verdict?.title, "Weekly limit used up on every account with a current reading.");
+  assert.deepEqual([one.weekly?.of, uncountedText(one)], [1, "1 has no current weekly reading"]);
+  // The same inputs always give the same verdict.
+  assert.deepEqual(load(true).verdict, one.verdict);
 });
 
 test("too little use states the forecast's own 30-day rule, and refusals come from history", () => {
