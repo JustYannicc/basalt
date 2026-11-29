@@ -5,6 +5,7 @@ import {
 } from "./runtime-slots/configuration.ts";
 import type { RuntimeState } from "./runtime-slots/runtime-state.ts";
 import { markStopSent, recordStart } from "./runtime-slots/container-end.ts";
+import { stopGracefully } from "./runtime-slots/forced-stop.ts";
 import { PoolLifecycle } from "./lifecycle.ts";
 import { readRuntimeHealth } from "./runtime-health.ts";
 import { poolDatabase } from "./database-settings.ts";
@@ -80,7 +81,9 @@ export async function createPoolLifecycle(
       },
       stop: async () => {
         await markStopSent(ctx);
-        await container.destroy();
+        // SIGTERM first: a Home holding a claimed refresh writes the rotated token back within
+        // the grace, and is destroyed only if it is still running after it.
+        await stopGracefully(container);
       },
       keepAlive: (duration) => container.setInactivityTimeout(duration),
       status: () =>
