@@ -199,6 +199,47 @@ test("neither device ever stands in for the other, and an unknown choice is refu
   assert.deepEqual(minted, []);
 });
 
+test("the test device's turns use the dispatch's own model, never the release's variable", async () => {
+  const { mint } = recordMints();
+  // The release's variable names a model the test pool does not serve; it is never read here.
+  const release = { POOL_ACCEPTANCE_MODEL: "gpt-6.1-sol" };
+  const chosen = await acceptanceFromEnvironment(
+    testRun(testDevice, { ...release, POOL_FLEET_MODEL: "emulated-chat" }),
+    mint,
+  );
+  assert.ok(!(chosen instanceof FleetLaneRefused), String(chosen));
+  assert.equal(chosen.model, "emulated-chat");
+  // Without the input the test device names no model: the lane takes the catalog's only model, or
+  // refuses as ambiguous, before it sends anything.
+  const unnamed = await acceptanceFromEnvironment(testRun(testDevice, release), mint);
+  assert.ok(!(unnamed instanceof FleetLaneRefused), String(unnamed));
+  assert.equal(unnamed.model, undefined);
+  // The release's device keeps its own variable.
+  const own = await acceptanceFromEnvironment(environment(device, release), mint);
+  assert.ok(!(own instanceof FleetLaneRefused), String(own));
+  assert.equal(own.model, "gpt-6.1-sol");
+});
+
+test("a model input is refused with the release's device, and a malformed one with either", async () => {
+  const { minted, mint } = recordMints();
+  const withRelease = await acceptanceFromEnvironment(
+    environment(device, { POOL_FLEET_MODEL: "emulated-chat" }),
+    mint,
+  );
+  assert.ok(withRelease instanceof FleetLaneRefused);
+  assert.equal(withRelease.reason, "model-input-release");
+  // Surrounding space is trimmed; what is left must be one model name.
+  for (const model of ["-chat", "a b", "x".repeat(129), "chat\nx"]) {
+    const malformed = await acceptanceFromEnvironment(
+      testRun(testDevice, { POOL_FLEET_MODEL: model }),
+      mint,
+    );
+    assert.ok(malformed instanceof FleetLaneRefused, JSON.stringify(model));
+    assert.equal(malformed.reason, "model-input-invalid", JSON.stringify(model));
+  }
+  assert.deepEqual(minted, [], "nothing is minted for a refused input");
+});
+
 test("the fleet workflow passes each run only the device it chose, as secrets, and no stored model key", async () => {
   const { parse } = createRequire(new URL("../architecture/package.json", import.meta.url))("yaml");
   const workflow = await readFile(
@@ -230,6 +271,9 @@ test("the fleet workflow passes each run only the device it chose, as secrets, a
     "${{ inputs.device == 'test' && secrets.POOL_ACCEPTANCE_TEST_DEVICE || '' }}",
   );
   assert.equal(env?.POOL_FLEET_DEVICE, "${{ inputs.device }}");
+  // The test device's model is the dispatch's own input; nothing stored names it.
+  assert.equal(env?.POOL_FLEET_MODEL, "${{ inputs.model }}");
+  assert.equal(parsed.on.workflow_dispatch.inputs.model?.default, "");
   assert.equal(env?.POOL_APP_SIGNING_KEY, "${{ secrets.POOL_APP_SIGNING_KEY }}");
   assert.equal(env?.POOL_APP_SIGNING_KEY_PREVIOUS, "${{ secrets.POOL_APP_SIGNING_KEY_PREVIOUS }}");
 });
@@ -245,7 +289,7 @@ test("no workflow input or step env carries a pool: the crash's pool comes from 
     jobs: { fleet: { steps: { env?: Record<string, string> }[] } };
   };
   // GitHub prints inputs and every step's env in clear; only secrets are masked.
-  const inputs = ["mode", "go", "active", "key", "device", "target-active"];
+  const inputs = ["mode", "go", "active", "key", "device", "model", "target-active"];
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), inputs);
   assert.deepEqual(
     [...new Set([...text.matchAll(/inputs\.([a-z-]+)/gu)].map((match) => match[1]))].sort(),
