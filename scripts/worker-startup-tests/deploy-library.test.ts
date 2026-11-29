@@ -53,6 +53,17 @@ test("a Worker that reaches none says none, and a module without a readable map 
     deployLibraryLine("PoolWorker", partial),
     "PoolWorker: deploy library modules: Util/data; no readable source map for chunks/broken-1q2w3e4r.js, chunks/lost-9z8y7x6w.js",
   );
+  // A runtime-named chunk that has a map is read like any other module.
+  const runtimeWithMap = deployLibraryModules(
+    bundle(["worker.js", "chunks/worker-rolldown-runtime-1a2b3c4d.js"]),
+    (map) =>
+      map === "chunks/worker-rolldown-runtime-1a2b3c4d.js.map"
+        ? JSON.stringify({ sources: [`${store}/lib/Plan.js`, { toString: 1 }, 7] })
+        : map === "worker.js.map"
+          ? JSON.stringify({ sources: [] })
+          : undefined,
+  );
+  assert.deepEqual(runtimeWithMap, { names: ["Plan"], unmapped: [] });
   // A map that cannot be read counts as unreadable instead of failing the check.
   const throwing = deployLibraryModules(bundle(["worker.js"]), () => {
     throw new Error("EACCES");

@@ -162,12 +162,13 @@ export const deployLibraryModules = (
   const names = new Set<string>();
   const unmapped: string[] = [];
   for (const module of bundle.modules) {
-    if (!module.endsWith(".js") || bundlerRuntime.test(module)) continue;
+    if (!module.endsWith(".js")) continue;
     let sources: unknown;
     try {
       const map = readMap(`${module}.map`);
       if (map === undefined) {
-        unmapped.push(module);
+        // Only a mapless runtime chunk is the bundler's own: one with a map is read like any other.
+        if (!bundlerRuntime.test(module)) unmapped.push(module);
         continue;
       }
       sources = (JSON.parse(map) as { sources?: unknown }).sources;
@@ -176,7 +177,8 @@ export const deployLibraryModules = (
       continue;
     }
     for (const source of Array.isArray(sources) ? sources : []) {
-      const name = deployLibrarySource.exec(String(source))?.[1];
+      if (typeof source !== "string") continue;
+      const name = deployLibrarySource.exec(source)?.[1];
       if (name) names.add(name);
     }
   }
