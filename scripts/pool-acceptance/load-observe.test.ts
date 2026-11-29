@@ -481,11 +481,13 @@ test("the longest gap counts an outage at the start and the end, and long runs d
 
 test("a counting run that is stopped names no call as its stop", async () => {
   const stop = new AbortController();
-  const stopThenServe: Answer = (response, path) => {
+  // The stop comes while a call is still out and stays out past the stop's wait, so the run is
+  // reported from what ended.
+  const stopThenHang: Answer = (response) => {
+    response.writeHead(200, streamHeaders(kept));
     stop.abort("SIGTERM");
-    return streamed()(response, path);
   };
-  const pool = await stage([streamed({ content: "NO" }), stopThenServe]);
+  const pool = await stage([streamed({ content: "NO" }), stopThenHang]);
   try {
     const lines: string[] = [];
     await runLoadFromEnvironment(
