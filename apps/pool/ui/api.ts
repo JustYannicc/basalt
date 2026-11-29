@@ -176,12 +176,15 @@ export const pool = {
         result<ComputerContext>(),
       ),
     ),
-  /** `fresh` waits for a live read; otherwise the pool may answer at once from its retained view. */
-  view: (options: { readonly fresh?: boolean } = {}) =>
+  /**
+   * `fresh` waits for a live read; `saved` answers only from the pool's retained view, reading
+   * nothing; otherwise the pool may answer at once from its retained view.
+   */
+  view: (options: { readonly fresh?: boolean; readonly saved?: boolean } = {}) =>
     read(
       client.query(
         queryReference<typeof view>("view"),
-        options.fresh ? { fresh: true } : {},
+        options.fresh ? { fresh: true } : options.saved ? { saved: true } : {},
         result<PoolView>(),
       ),
     ),

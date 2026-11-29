@@ -1,5 +1,5 @@
 import { ChangeReadRetry, type ChangeWatch, type ChangeReceipt } from "apps/client";
-import { topics, capacityTopics, versionOf, withRequests } from "./summary-snapshot.ts";
+import { capacityReads, summaryReads, versionOf, withRequests } from "./summary-snapshot.ts";
 import { unconfirmed } from "./pool-view.ts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PoolCapacityHistory } from "../capacity-contract.ts";
@@ -95,7 +95,9 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
       const finish = () => {
         if (--remaining !== 0) return;
         setReading((value) => (value === marker ? undefined : value));
-        if (id === pending.id && new Set(versions.values()).size > 1) current.request();
+        // Parts read at different heads catch up together once the heads settle.
+        if (id === pending.id && new Set(versions.values()).size > 1)
+          current.request({ settle: true });
       };
       const publish = (next: typeof pieces, version: string) => {
         if (id !== pending.id) return;
@@ -194,7 +196,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
     let initial = true;
     let capacityPrimed = false;
     const capacity = api.changes().watch({
-      topics: capacityTopics,
+      ...capacityReads,
       confirmed: () => {
         // A data-free head check cannot settle a capacity read parked by hiding or failure.
         if (capacityNeedsRead.current) capacity.request();
@@ -282,7 +284,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
     });
     capacityWatch.current = capacity;
     const current = api.changes().watch({
-      topics,
+      ...summaryReads,
       refresh: () => {
         const fresh = !initial;
         initial = false;

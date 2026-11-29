@@ -10,7 +10,36 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
   * current-heads route both derive scope and resources on the server.
   */
  import { Option, Schema } from "effect";
-@@ -51,9 +52,10 @@
+@@ -28,6 +29,16 @@
+   readonly refresh: () => unknown;
+   /** Access ended. Drop protected data now; defaults to `refresh`, whose refusal clears it. */
+   readonly revoked?: () => void;
++  /**
++   * Topics that move on their own, such as readings and usage. With them, a read is one head read
++   * and its body, accepted as soon as the body is back with the heads read before it, even when
++   * they moved meanwhile. A hint on one of these topics reads again only once they have paused
++   * `settleQuiet`, or at the latest `settleMost` after the last read; any other hint, a deadline,
++   * a handshake or a request reads at once. For data that is safe to show a moment behind, never
++   * for a permission, a balance someone spends against or the confirmation of something
++   * destructive.
++   */
++  readonly settle?: readonly string[];
+ }
+ 
+ /** Fence reads for one mounted view and stop them when that view leaves. */
+@@ -44,16 +55,20 @@
+     work: () => Promise<T>,
+     publish?: (value: T, version: string, receipt: ChangeReceipt) => void,
+   ) => Promise<T>;
+-  /** Ask for a read through `refresh`, coalesced with any hint-driven one. */
+-  readonly request: () => void;
++  /**
++   * Ask for a read through `refresh`, coalesced with any hint-driven one. With `settle`, a watch
++   * with settling topics reads when they settle, like their hint, instead of at once.
++   */
++  readonly request: (options?: { readonly settle?: boolean }) => void;
+   readonly stop: () => void;
+ }
  
  /**
   * A read that could not be accepted. `moving`: heads kept changing, and their hints will read
@@ -23,15 +52,18 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
   */
  export class ChangeReadRetry extends Error {
    readonly retryable = true;
-@@ -98,6 +100,7 @@
+@@ -98,6 +113,10 @@
  
  /** Reads whose heads keep moving stop here; the hints for those moves read again. */
  const attempts = 3;
 +const reconfirmDelays = [1_000, 3_000, 9_000];
++/** A `settle` watch reads again once hints have paused this long, or at most this long after its last read. */
++const settleQuiet = 2_000;
++const settleMost = 15_000;
  /** Only a disconnect lasting this long is shown; a quick reconnect stays silent. */
  const pausedAfter = 30_000;
  /** The server sends a heartbeat every 15 seconds; three missed ones mean the socket is gone. */
-@@ -126,6 +129,7 @@
+@@ -126,6 +145,7 @@
    body: ReadableStream<Uint8Array>,
    onBytes: () => void,
    onEvent: (name: string, data: string) => void,
@@ -39,7 +71,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
  ) {
    const reader = body.getReader();
    const decoder = new TextDecoder();
-@@ -139,12 +143,15 @@
+@@ -139,12 +159,15 @@
      while (end >= 0) {
        let name = "message";
        const data: string[] = [];
@@ -56,7 +88,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        end = buffer.indexOf("\n\n");
      }
    }
-@@ -161,7 +168,9 @@
+@@ -161,9 +184,24 @@
    dirty: boolean;
    reading: boolean;
    /** The last read through this watch was not accepted. */
@@ -66,8 +98,94 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
 +  reconfirmTimer: ReturnType<typeof setTimeout> | undefined;
    /** `request()` asked for a read; consumed when one starts, so one asked mid-read survives. */
    requested: boolean;
++  /** For a `settle` watch: when its last settling hint arrived, and its last read started and ended. */
++  hintAt: number;
++  startedAt: number;
++  readAt: number;
++  settleTimer: ReturnType<typeof setTimeout> | undefined;
++  /** For a `settle` watch: the last head read started before it became due. */
++  dueAfter: number;
++  /** Something other than a settling topic's hint made it due: it reads at once. */
++  urgent: boolean;
++  /** `request({ settle: true })` is owed a read, even if made during one. */
++  settleOwed: boolean;
++  /** Its last read was a lag follow-up; another one waits for a new hint. */
++  lagged: boolean;
  }
-@@ -251,11 +260,44 @@
+ 
+ /** Follow committed revisions, reconcile reconnects and accept reads under one server identity. */
+@@ -220,19 +258,44 @@
+     }
+     return false;
+   };
++  const cancelSettle = (watch: WatchState) => {
++    clearTimeout(watch.settleTimer);
++    watch.settleTimer = undefined;
++  };
+   const kick = (watch: WatchState) => {
+     if (closed || revoked || watch.abort.signal.aborted) return;
+     if (!watch.dirty || watch.reading || !activity.isActive()) return;
+     // The first read waits for the handshake unless the stream could not provide one.
+     if (connection === undefined && !fallback) return;
++    if (watch.options.settle !== undefined && !watch.requested && !watch.urgent) {
++      cancelSettle(watch);
++      // Behind with no hint since its last read began (its heads lag what the page knows), it
++      // waits the longest; otherwise until the hints pause, at most that long after the last read.
++      const until =
++        watch.hintAt < watch.startedAt
++          ? watch.readAt + settleMost
++          : Math.min(watch.hintAt + settleQuiet, watch.readAt + settleMost);
++      const wait = until - Date.now();
++      if (wait > 0) {
++        watch.settleTimer = setTimeout(() => {
++          watch.settleTimer = undefined;
++          kick(watch);
++        }, wait);
++        return;
++      }
++    }
+     watch.dirty = false;
+     watch.requested = false;
++    watch.urgent = false;
++    watch.settleOwed = false;
+     watch.reading = true;
++    watch.startedAt = Date.now();
+     void Promise.resolve()
+       .then(() => watch.options.refresh())
+       .catch(() => undefined)
+       .finally(() => {
+         watch.reading = false;
++        watch.readAt = Date.now();
+         // `dirty` here means a hint, request or deadline arrived during the read.
+         const arrived = watch.dirty;
+         if (watch.failed) {
+@@ -242,20 +305,71 @@
+           return;
+         }
+         // A hint the finished read already covered needs no second read; an explicit request does.
+-        watch.dirty = watch.requested || (arrived && behind(watch));
++        // A `settle` read accepted behind newer heads it already knew reads again, once: heads
++        // that still lag without a new hint wait for one (a reconnect's handshake marks it too).
++        const settles = watch.options.settle !== undefined;
++        const lagging =
++          settles && !arrived && !watch.requested && !watch.settleOwed && behind(watch);
++        if (lagging && watch.lagged) watch.dirty = false;
++        else {
++          watch.lagged = lagging;
++          watch.dirty =
++            watch.requested || watch.settleOwed || ((arrived || settles) && behind(watch));
++        }
++        if (!watch.dirty) watch.urgent = false;
+         kick(watch);
+       });
+   };
+-  const mark = (watch: WatchState) => {
++  /** `settling`: only a settling topic's hint made it due, so a `settle` watch may wait. */
++  const mark = (watch: WatchState, settling = false) => {
++    if (!watch.dirty || !settling) watch.dueAfter = started;
++    if (!settling) watch.urgent = true;
++    watch.lagged = false;
+     watch.dirty = true;
      kick(watch);
    };
  
@@ -108,11 +226,14 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
      clearTimeout(paused);
      clearTimeout(silent);
      retry = paused = silent = undefined;
-+    for (const watch of watches) cancelReconfirm(watch);
++    for (const watch of watches) {
++      cancelReconfirm(watch);
++      cancelSettle(watch);
++    }
    };
    const disconnect = () => {
      stream?.abort();
-@@ -324,7 +366,11 @@
+@@ -324,7 +438,11 @@
      if (streamUntil !== undefined) for (const watch of watches) expireBy(watch, streamUntil);
      setStatus("live");
      for (const watch of watches) {
@@ -125,19 +246,21 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        else watch.options.confirmed?.();
      }
    };
-@@ -338,7 +384,10 @@
+@@ -338,7 +456,12 @@
      for (const watch of watches) {
        if (!interested(watch, key)) continue;
        const seen = watch.heads.get(key);
 -      if (seen === undefined || newerRevision(hint.revision, seen)) mark(watch);
 +      if (seen === undefined || newerRevision(hint.revision, seen)) {
 +        cancelReconfirm(watch);
-+        mark(watch);
++        const paced = settling(watch, hint.topic);
++        if (paced) watch.hintAt = Date.now();
++        mark(watch, paced);
 +      }
      }
    };
  
-@@ -407,6 +456,10 @@
+@@ -407,6 +530,10 @@
            if (Option.isNone(extras)) return resync();
            handshake(event.value.revisions, extras.value);
          },
@@ -148,7 +271,59 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        );
        if (stream === owner) lost();
      } catch {
-@@ -488,6 +541,10 @@
+@@ -467,10 +594,49 @@
+       .join("\n");
+   const sameHeads = (watch: WatchState, left: Current, right: Current) =>
+     headVersion(watch, left) === headVersion(watch, right);
+-  /** Every head this page knows, including acknowledged writes, is at or below `value`'s. */
+-  const coversKnown = (value: Current) => {
++  /** A topic that moves on its own for this watch. */
++  const settling = (watch: WatchState, topic: string | undefined) =>
++    topic !== undefined && watch.options.settle?.includes(topic) === true;
++  /** `headVersion` over the topics whose move repeats a `settle` watch's body. */
++  const authorityVersion = (watch: WatchState, value: Current) =>
++    value.revisions
++      .filter(
++        (hint) =>
++          (watch.topics === undefined || watch.topics.has(hint.topic)) &&
++          !settling(watch, hint.topic),
++      )
++      .map((hint) => `${revisionKey(hint)}=${hint.revision}`)
++      .sort()
++      .join("\n");
++  /** The fence checks a `settle` watch's settling topics as the page knows them. */
++  const fenced = (watch: WatchState, value: Current) =>
++    watch.options.settle === undefined
++      ? value.revisions
++      : value.revisions.map((hint) => {
++          const newer = known.get(revisionKey(hint));
++          return settling(watch, hint.topic) &&
++            newer !== undefined &&
++            newerRevision(newer, hint.revision)
++            ? { ...hint, revision: newer }
++            : hint;
++        });
++  /**
++   * Every head this page knows, including acknowledged writes, is at or below `value`'s; for a
++   * `settle` watch, every head but its settling topics'.
++   */
++  const coversKnown = (value: Current, watch?: WatchState) => {
+     const read = new Map(value.revisions.map((hint) => [revisionKey(hint), hint.revision]));
+     for (const [key, revision] of known) {
++      if (watch !== undefined && settling(watch, topicOf.get(key))) continue;
++      const seen = read.get(key);
++      if (seen === undefined || newerRevision(revision, seen)) return false;
++    }
++    return true;
++  };
++  /** `value` is at or above every head in `heads`. */
++  const covers = (value: Current, heads: ReadonlyMap<string, string>) => {
++    const read = new Map(value.revisions.map((hint) => [revisionKey(hint), hint.revision]));
++    for (const [key, revision] of heads) {
+       const seen = read.get(key);
+       if (seen === undefined || newerRevision(revision, seen)) return false;
+     }
+@@ -488,6 +654,10 @@
    };
  
    const onActive = (active: boolean) => {
@@ -159,7 +334,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
      if (!active) {
        // Hidden pages hold nothing open; showing it again handshakes and compares heads.
        disconnect();
-@@ -515,7 +572,9 @@
+@@ -515,8 +685,18 @@
          deadline: undefined,
          dirty: true,
          reading: false,
@@ -168,20 +343,76 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
 +        reconfirmations: 0,
 +        reconfirmTimer: undefined,
          requested: false,
++        hintAt: -Infinity,
++        startedAt: -Infinity,
++        readAt: -Infinity,
++        settleTimer: undefined,
++        dueAfter: 0,
++        urgent: false,
++        settleOwed: false,
++        lagged: false,
        };
        if (
-@@ -567,7 +626,9 @@
+         options.accepted !== undefined &&
+@@ -542,54 +722,81 @@
+           work: () => Promise<T>,
+           publish?: (value: T, version: string, receipt: ChangeReceipt) => void,
+         ): Promise<T> => {
++          // With settling topics, only an authority move (anything else the watch follows) repeats
++          // the body; a settling move is accepted with the heads read before the body.
++          const settles = watch.options.settle !== undefined;
+           let reason: ChangeReadRetry["reason"] = "moving";
+           let body: { readonly version: string; readonly value: T } | undefined;
+           try {
+             for (let attempt = 0; attempt < attempts; attempt++) {
+               // A hidden page does no more data work; the foreground handshake reads again.
+               if (!activity.isActive()) throw new ChangeReadRetry("hidden");
+-              const before = await current(0);
++              // Watches that became due together share this head read.
++              const before = await current(settles && attempt === 0 ? watch.dueAfter : 0);
+               live();
+               if (!activity.isActive()) throw new ChangeReadRetry("hidden");
+-              const version = headVersion(watch, before);
++              const version = settles
++                ? authorityVersion(watch, before)
++                : headVersion(watch, before);
+               if (body === undefined || body.version !== version)
+                 body = { version, value: await work() };
+               const value = body.value;
+               live();
+               const after = await current(started);
+               live();
+-              if (!sameHeads(watch, before, after) || !coversKnown(after)) continue;
++              if (settles) {
++                if (
++                  authorityVersion(watch, before) !== authorityVersion(watch, after) ||
++                  !coversKnown(after, watch)
++                )
++                  continue;
++              } else if (!sameHeads(watch, before, after) || !coversKnown(after)) continue;
+               // Stable authorized heads survive transport replacement; the current handshake
+               // must cover them before this result can be called live.
+               if (
+                 connection !== undefined &&
+-                (fence === undefined || !fence.accept(connection, after.revisions))
++                (fence === undefined || !fence.accept(connection, fenced(watch, after)))
                )
                  continue;
-               record(watch, after);
+-              record(watch, after);
 -              watch.failed = false;
++              // A body read while settling topics moved holds what was committed before it began.
++              const receipt = sameHeads(watch, before, after) ? after : before;
++              // Never put heads older than what this watch shows on screen.
++              if (settles && !covers(receipt, watch.heads)) continue;
++              record(watch, receipt);
 +              watch.failed = undefined;
 +              watch.reconfirmations = 0;
 +              cancelReconfirm(watch);
                // Data accepted with no stream is shown, but never as live.
                if (connection === undefined) setStatus("paused");
-               publish?.(value, headVersion(watch, after), after);
-@@ -575,21 +636,25 @@
+-              publish?.(value, headVersion(watch, after), after);
++              publish?.(value, headVersion(watch, receipt), receipt);
+               return value;
              }
            } catch (error) {
              if (!(error instanceof ChangeReadRetry)) {
@@ -196,20 +427,28 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
 +          scheduleReconfirm(watch);
            throw new ChangeReadRetry(reason);
          },
-         request: () => {
+-        request: () => {
+-          watch.requested = true;
+-          mark(watch);
++        request: (options) => {
 +          watch.reconfirmations = 0;
 +          cancelReconfirm(watch);
-           watch.requested = true;
-           mark(watch);
++          const settles = options?.settle === true && watch.options.settle !== undefined;
++          if (settles) {
++            watch.settleOwed = true;
++            watch.hintAt = Date.now();
++          } else watch.requested = true;
++          mark(watch, settles);
          },
          stop: () => {
            if (watch.abort.signal.aborted) return;
            watch.abort.abort();
 +          cancelReconfirm(watch);
++          cancelSettle(watch);
            clearTimeout(watch.deadline);
            watches.delete(watch);
            if (watches.size > 0) return;
-@@ -624,6 +689,7 @@
+@@ -624,6 +831,7 @@
        window.removeEventListener("online", online);
        for (const watch of watches) {
          watch.abort.abort();

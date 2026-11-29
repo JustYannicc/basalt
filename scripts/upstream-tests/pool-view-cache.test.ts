@@ -281,3 +281,47 @@ for (const eligible of [false, true]) {
       ));
   }
 }
+
+test("a fill during which only the pool's readings or usage moved answers once, uncached; any other move reads again", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const cache = makePoolViewCache();
+      let readings = 1;
+      let accounts = 1;
+      let reads = 0;
+      let moveDuringRead: "readings" | "accounts" | undefined = "readings";
+      const guard = Effect.sync(() => ({
+        revisions: [
+          { topic: "pool-readings", resource: "app_a", revision: String(readings) },
+          { topic: "accounts", resource: "*", revision: String(accounts) },
+        ],
+      }));
+      const read = Effect.sync(() => {
+        reads++;
+        if (moveDuringRead === "readings") readings++;
+        if (moveDuringRead === "accounts") accounts++;
+        moveDuringRead = undefined;
+        return { windows: [reads] };
+      });
+      assert.deepEqual(yield* cache("caller", guard, read), { windows: [1] });
+      assert.equal(reads, 1, "a readings move during the fill does not read Home again");
+      assert.deepEqual(
+        yield* cache("caller", guard, read),
+        { windows: [2] },
+        "and nothing was stored",
+      );
+      assert.deepEqual(
+        yield* cache("caller", guard, read),
+        { windows: [2] },
+        "a stable fill is reused",
+      );
+      readings++;
+      moveDuringRead = "accounts";
+      assert.deepEqual(yield* cache("caller", guard, read), { windows: [4] });
+      assert.equal(
+        reads,
+        4,
+        "an accounts move during the fill reads once more, so a changed grant decides",
+      );
+    }),
+  ));
