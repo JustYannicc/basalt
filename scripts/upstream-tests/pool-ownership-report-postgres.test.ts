@@ -121,10 +121,12 @@ test("each run of the hourly job writes the ownership report's one line and noth
     const [first, second] = [await jobLines(schema), await jobLines(schema)];
     for (const lines of [first, second]) {
       assert.equal(lines.length, 1);
-      assert.equal(lines[0]?.inventory, "pool-ownership-v1");
-      assert.equal(lines[0]?.complete, true);
-      assert.equal((lines[0]?.counts as { owned: number }).owned, 1);
-      assert.equal(typeof lines[0]?.snapshot, "string");
+      const [line] = lines;
+      assert.ok(line);
+      assert.equal(line.inventory, "pool-ownership-v1");
+      assert.equal(line.complete, true);
+      assert.equal((line.counts as { owned: number }).owned, 1);
+      assert.equal(typeof line.snapshot, "string");
     }
     // Each run has its own id.
     assert.notEqual(first[0]?.run, second[0]?.run);
