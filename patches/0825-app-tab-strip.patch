@@ -68,7 +68,29 @@ diff --git a/e2e/support/app-browser.ts b/e2e/support/app-browser.ts
 diff --git a/e2e/tests/app-pages.spec.ts b/e2e/tests/app-pages.spec.ts
 --- a/e2e/tests/app-pages.spec.ts
 +++ b/e2e/tests/app-pages.spec.ts
-@@ -123,7 +123,7 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+@@ -66,6 +66,21 @@ const tabs = (page: Page) =>
+     .locator("a, button, [role=status]")
+     .allTextContents()
+     .then((names) => names.map((name) => name.trim()));
++/** What keeps the strip from fitting, or "" when every tab and More sit fully in view. */
++const stripOverflow = (page: Page) =>
++  navigation(page).evaluate((nav) => {
++    const width = document.documentElement.clientWidth;
++    const outside = [...nav.querySelectorAll("a, button")].flatMap((item) => {
++      const box = item.getBoundingClientRect();
++      return box.left < 0 || box.right > width + 1
++        ? [`"${item.textContent?.trim()}" spans ${Math.round(box.left)}–${Math.round(box.right)}`]
++        : [];
++    });
++    const scroll = nav.scrollWidth - nav.clientWidth;
++    return [...(scroll > 1 ? [`the strip scrolls ${scroll}px sideways`] : []), ...outside].join(
++      "; ",
++    );
++  });
+ /** The app's screen and its History page are separate documents of one origin. */
+ const screenFrame = '[data-app-frames] iframe:not([src*="/history"])';
+ const historyFrame = '[data-app-frames] iframe[src*="/history"]';
+@@ -123,7 +138,7 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
              .then(() => page.emulateMedia({ colorScheme: "light" })),
          );
  
@@ -77,7 +99,7 @@ diff --git a/e2e/tests/app-pages.spec.ts b/e2e/tests/app-pages.spec.ts
          yield* openThroughBrowser(
            "Open the app without pages",
            `/org/${actors.organization.slug}/apps/${legacy.id}`,
-@@ -133,17 +133,40 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+@@ -133,17 +148,40 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
          );
          expect(yield* browser.use("Read the legacy app's tabs", tabs)).toEqual([
            "App",
@@ -124,7 +146,7 @@ diff --git a/e2e/tests/app-pages.spec.ts b/e2e/tests/app-pages.spec.ts
  
          yield* openThroughBrowser("Open the app with a History page", detail);
          yield* browser.use("The app opens on its screen", (page) =>
-@@ -152,16 +175,11 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+@@ -152,16 +190,11 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
          expect(yield* browser.use("History is a tab after App", tabs)).toEqual([
            "App",
            "History",
@@ -142,7 +164,7 @@ diff --git a/e2e/tests/app-pages.spec.ts b/e2e/tests/app-pages.spec.ts
          ]);
          expect(yield* browser.use("App is selected", selected)).toEqual(["App"]);
          yield* browser.use("Type a draft on the screen", (page) =>
-@@ -425,6 +443,17 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+@@ -425,6 +458,17 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
              yield* browser.checkpoint(`History tab ${width} ${colorScheme}`);
            }
          }
@@ -160,6 +182,51 @@ diff --git a/e2e/tests/app-pages.spec.ts b/e2e/tests/app-pages.spec.ts
  
          // Search changes only parameters of the declared page, including after reload and Back.
          yield* openInApp("Open the screen before its filtered History link", detail);
+@@ -548,6 +592,44 @@ layer(HostedLive, { excludeTestServices: true })("App pages", (it) => {
+           if (refused.status === 200) yield* keep(refused, label);
+           expect(refused.status, label).toBe(422);
+         }
++
++        // The strip wraps rather than scrolling: every tab, and More where there is one, is in
++        // view on a desktop and on a phone, for an app with a screen and for a tool-only app.
++        const toolOnly = yield* keep(
++          yield* api.request(actors.owner, "POST", `${prefix}/apps/deploy`, {
++            name: `Tool only ${randomUUID().slice(0, 8)}`,
++            files: [{ path: "index.ts", content: declared("undefined") }, appsManifest],
++          }),
++          "tool-only deploy",
++        );
++        for (const [kind, id, more] of [
++          ["with a screen", legacy.id, 1],
++          ["without a screen", toolOnly.id, 0],
++        ] as const)
++          for (const width of [1280, 390]) {
++            yield* browser.use(`Use a ${width} viewport for the app ${kind}`, (page) =>
++              page.setViewportSize({ width, height: 900 }),
++            );
++            yield* openThroughBrowser(
++              `Open the app ${kind} at ${width}`,
++              `/org/${actors.organization.slug}/apps/${id}`,
++            );
++            expect(
++              yield* browser.use(
++                `The app ${kind} shows More at ${width} only if it has a screen`,
++                (page) =>
++                  navigation(page)
++                    .getByRole("link")
++                    .first()
++                    .waitFor()
++                    .then(() => navigation(page).getByRole("button", { name: /^More/ }).count()),
++              ),
++            ).toBe(more);
++            expect(
++              yield* browser.use(`The strip of the app ${kind} fits at ${width}`, stripOverflow),
++              `the strip of the app ${kind} at ${width}`,
++            ).toBe("");
++          }
+       }),
+     ),
+   );
 diff --git a/e2e/tests/embedded-app-ui.spec.ts b/e2e/tests/embedded-app-ui.spec.ts
 --- a/e2e/tests/embedded-app-ui.spec.ts
 +++ b/e2e/tests/embedded-app-ui.spec.ts
@@ -273,9 +340,16 @@ diff --git a/packages/ui/src/implementation/dashboard/app-detail.tsx b/packages/
    return (
      <div className="flex min-h-0 flex-1 flex-col [--app-tools-list-width:260px]">
        <header className="shrink-0 px-7 pb-7 pt-5 max-[740px]:flex max-[740px]:items-center max-[740px]:py-1.5 max-[740px]:pl-1 max-[740px]:pr-4">
-@@ -202,45 +203,119 @@ export function AppDetailLayout({
+@@ -198,49 +199,125 @@ export function AppDetailLayout({
+         </div>
+       </header>
+       <div className="shrink-0 border-b">
++        {/* Tabs that don't fit wrap onto another row, as the approved mock draws at 390: the strip
++            never scrolls sideways, so nothing, More included, sits out of view. */}
+         <nav
            aria-label="App navigation"
-           className="-mb-px flex gap-1 overflow-x-auto px-7 max-[740px]:px-4"
+-          className="-mb-px flex gap-1 overflow-x-auto px-7 max-[740px]:px-4"
++          className="-mb-px flex flex-wrap gap-1 px-7 max-[740px]:px-4"
          >
 -          {sections
 -            .filter((section) => section.view !== "app" || appScreen !== "absent")
@@ -426,7 +500,7 @@ diff --git a/packages/ui/src/implementation/dashboard/app-detail.tsx b/packages/
      const content = (
        <>
          <HugeiconsIcon
-@@ -277,7 +352,7 @@ export function AppDetailLayout({
+@@ -277,7 +354,7 @@ export function AppDetailLayout({
            </button>
          </DisabledTooltip>
        );

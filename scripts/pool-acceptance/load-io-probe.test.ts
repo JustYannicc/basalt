@@ -7,6 +7,12 @@ import { parseLoadShape } from "./load-shape.ts";
 import { runLoad } from "./load.ts";
 import { deviceCredential, frame, pacedPool, testClock } from "./test/load-fixtures.ts";
 
+/** The loop thread's own CPU time: a block of the loop counts, time spent descheduled does not. */
+const loopCpuMs = () => {
+  const { user, system } = process.threadCpuUsage();
+  return (user + system) / 1000;
+};
+
 const busy = (ms: number) => {
   const until = performance.now() + ms;
   while (performance.now() < until);
@@ -101,6 +107,20 @@ test("a block that starts when no probe byte is waiting is still measured", asyn
   assert.ok((lag ?? 0) >= ioLagLimitMs + 100, String(lag));
 });
 
+test("a CPU-bound block of the loop is measured past the limit on the loop thread's CPU clock", async () => {
+  const probe = await startIoProbe(loopCpuMs);
+  await new Promise<void>((resolve) =>
+    setImmediate(() => {
+      // Spins for CPU time, so the block is the same length however loaded the machine is.
+      const until = loopCpuMs() + ioLagLimitMs + 100;
+      while (loopCpuMs() < until);
+      resolve();
+    }),
+  );
+  const lag = await probe.stop();
+  assert.ok((lag ?? 0) >= ioLagLimitMs + 100, String(lag));
+});
+
 test("a healthy run at the highest concurrency keeps its wait far under the limit", async () => {
   const clock = testClock();
   const chat = {
@@ -119,12 +139,15 @@ test("a healthy run at the highest concurrency keeps its wait far under the limi
       mix: [{ shape: "chat", weight: 1 }],
     }),
   );
+  // The driver's own wait, on its loop thread's CPU time: on a machine loaded past its cores the
+  // scheduler alone can hold the process off the CPU longer than any bound on wall time.
   const run = await runLoad({
     client: pool.client,
     credential: deviceCredential(),
     shape,
     clock,
     witness: pool.witness,
+    ioProbeClock: loopCpuMs,
   });
   assert.equal(run.calls.length, 5_000);
   assert.equal(run.verdict.passes, 5_000);

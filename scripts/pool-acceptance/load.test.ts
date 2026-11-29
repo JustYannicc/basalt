@@ -11,6 +11,7 @@ import { runLoadFromEnvironment } from "./load-entry.ts";
 import { summaryLines } from "./load.ts";
 import {
   boot,
+  chatOnly,
   device,
   deviceEnv,
   go,
@@ -414,4 +415,28 @@ test("a run passes only with its own loop lag measured and under the limit, and 
   );
   assert.equal(verdictOf([call], undefined, unarmed).passed, false);
   assert.match(lines(undefined)!, /io_lag_max_ms=unmeasured .* timings_not_trusted$/u);
+});
+
+test("each worker waits thinkSeconds after a call before its next, and the shape says so", async () => {
+  const { run, lines } = await load(
+    [streamed(), streamed(), streamed()],
+    chatOnly(3, { thinkSeconds: 7 }),
+  );
+  assert.equal(run.calls.length, 3);
+  for (const [previous, next] of run.calls.slice(0, -1).map((call, i) => [call, run.calls[i + 1]!]))
+    assert.ok(
+      next.startedAt - previous.endedAt >= 7_000,
+      `${next.startedAt - previous.endedAt} ms`,
+    );
+  assert.ok(lines.some((line) => line.startsWith("load shape ") && line.includes(" think_s=7 ")));
+  // Without it a worker sends back to back, as before.
+  const back = await load([streamed(), streamed()], 2);
+  assert.ok(back.run.calls[1]!.startedAt - back.run.calls[0]!.endedAt < 7_000);
+});
+
+test("thinkSeconds is a whole number of seconds from 0 to 600, and 0 by default", () => {
+  assert.equal(chatOnly(1).thinkMs, 0);
+  assert.equal(chatOnly(1, { thinkSeconds: 600 }).thinkMs, 600_000);
+  for (const value of [-1, 601, 1.5, "5"])
+    assert.throws(() => chatOnly(1, { thinkSeconds: value }), /POOL_LOAD_SHAPE thinkSeconds/u);
 });

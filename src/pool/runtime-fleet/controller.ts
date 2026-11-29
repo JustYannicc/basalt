@@ -1172,6 +1172,10 @@ export class RuntimeFleet {
     const first = rows.find((value) => value.phase === "ready" && this.serves(value))?.identity;
     if (now < ((await this.deps.recentDemandUntil?.()) ?? 0) && sameIdentity(first, identity))
       return false;
+    // Growth would start a cell again at once for the calls held elsewhere: one stays while the
+    // cells serving are no more than growth asks for.
+    const serving = rows.filter((value) => value.phase !== "quarantined").length;
+    if (serving <= (await this.demandedCells(rows))) return false;
     // The last runtime that can take a call stays while the root can't take it.
     return this.othersServing(identity);
   }
