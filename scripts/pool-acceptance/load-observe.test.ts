@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import type { Attempt } from "./load-call.ts";
-import type { JudgedCall } from "./load-classes.ts";
-import { observedRestart, type ObserveWord } from "./load-observe.ts";
+import { poolRestartMessage, type Attempt } from "./load-call.ts";
+import { verdictOf, type JudgedCall } from "./load-classes.ts";
+import { runLoadFromEnvironment } from "./load-entry.ts";
+import { countedRun, longestGap, observedRestart, type ObserveWord } from "./load-observe.ts";
+import { RuntimeOrdinals } from "./load-runtimes.ts";
+import { runLoad, summaryLines } from "./load.ts";
 import { parseLoadShape } from "./load-shape.ts";
 import {
+  deviceCredential,
+  deviceEnv,
+  go,
   load,
+  stage,
   streamed,
   streamHeaders,
   streams,
@@ -325,4 +336,208 @@ test("counted, a run where every call passes still never passes, and observed wi
   const observed = await load([streamed()], 3, testClock(), undefined, true);
   assert.equal(observed.run.verdict.observe?.word, "no_runtime_gone");
   assert.equal(observed.run.verdict.passed, false, "no restart seen is no restart served");
+});
+
+/** A Messages or Responses stream the pool ended with its own restart terminal, on `boot`. */
+const poolRestarted =
+  (boot: string): Answer =>
+  (response, path) => {
+    response.writeHead(200, streamHeaders(boot));
+    const claude = path.endsWith("/messages");
+    const event = claude
+      ? { type: "error", error: { type: "api_error", message: poolRestartMessage } }
+      : {
+          type: "response.failed",
+          response: {
+            status: "failed",
+            error: { code: "server_error", message: poolRestartMessage },
+          },
+        };
+    response.end(
+      `${streams[path]!("OK")[0]}event: ${claude ? "error" : "response.failed"}\ndata: ${JSON.stringify(event)}\n\n`,
+    );
+  };
+const shapeOf = (kind: string) =>
+  parseLoadShape(
+    JSON.stringify({
+      concurrency: 1,
+      durationMinutes: 1,
+      calls: 3,
+      mix: [{ shape: kind, weight: 1 }],
+    }),
+  );
+
+test("observed, a Messages or Responses stream the pool ends with its restart terminal is a cut", async () => {
+  for (const kind of ["messages", "responses"]) {
+    const clock = testClock();
+    const { run } = await load(
+      [
+        after(clock, 10, streamed({ withBoot: kept })),
+        after(clock, 10, poolRestarted(gone)),
+        after(clock, 10, streamed({ withBoot: kept })),
+        after(clock, 10, streamed({ withBoot: fresh })),
+      ],
+      shapeOf(kind),
+      clock,
+      undefined,
+      true,
+    );
+    assert.equal(run.calls[1]!.attempts[0]!.poolRestart, true, kind);
+    assert.equal(run.verdict.observe?.word, "restart_served", kind);
+  }
+  // Not observing, the same answer is a plain failure and carries no new field.
+  const { run } = await load([poolRestarted(gone)], shapeOf("messages"), testClock());
+  assert.equal(run.calls[0]!.attempts[0]!.poolRestart, undefined);
+  // The driver's copy of the pool's restart message is the pool's own.
+  const pool = readFileSync(
+    new URL("../../src/pool/runtime-unavailable.ts", import.meta.url),
+    "utf8",
+  );
+  assert.ok(pool.includes(`const message = "${poolRestartMessage}";`));
+});
+
+test("observed, a resend the mock has no record of is not served, and its boot leaves no record", async () => {
+  const clock = testClock();
+  const unrecorded: Answer = Object.assign(after(clock, 10, streamed({ withBoot: kept })), {
+    says: () => [],
+  });
+  const { run } = await load(
+    [
+      after(clock, 10, streamed({ withBoot: kept })),
+      after(clock, 10, cut(gone)),
+      unrecorded,
+      after(clock, 10, streamed({ withBoot: fresh })),
+    ],
+    3,
+    clock,
+    undefined,
+    true,
+  );
+  assert.equal(run.calls[1]!.resend?.passed, false, "the mock never saw it, so it was not served");
+  assert.equal(run.verdict.observe?.word, "resend_not_served");
+  assert.equal(run.verdict.passed, false);
+  const named = new RuntimeOrdinals().record(run.calls[1]!);
+  assert.match(
+    named.resend?.boot ?? "",
+    /^runtime-\d+$/u,
+    "the resend's boot is renamed like any send's",
+  );
+});
+
+test("observed, a red run never prints the served word as its status", () => {
+  const observe = { ...observedRestart([]), word: "restart_served" as const };
+  const verdict = verdictOf(
+    [],
+    undefined,
+    { armed: false, at: undefined },
+    "SIGTERM",
+    1,
+    { read: true, sends: 0 },
+    observe,
+  );
+  assert.equal(verdict.passed, false);
+  const lines = summaryLines({ calls: [], killAt: undefined, verdict }, parseLoadShape("{}"));
+  assert.ok(lines[0]!.startsWith("load status=failed "));
+  assert.ok(lines.some((line) => line.startsWith("load observe verdict=restart_served")));
+});
+
+test("observed, a late or disputed cut and a runtime that kept serving are failures, not a restart", () => {
+  const resent = { boot: kept, ok: true };
+  const late = {
+    ...call(2, gone, 100, 1_000, "cut", resent),
+    classes: ["failed", "delayed"] as const,
+  };
+  assert.equal(
+    word([call(1, kept, 0, 500), late as unknown as JudgedCall, call(9, fresh, 3_000, 3_500)]),
+    "failure_off_gone_runtime",
+  );
+  // One stream cut, while another it held then was served: the runtime did not go.
+  assert.equal(
+    word([
+      call(1, kept, 0, 500),
+      call(2, gone, 100, 1_000, "cut", resent),
+      call(3, gone, 200, 2_000),
+      call(9, fresh, 3_000, 3_500),
+    ]),
+    "no_runtime_gone",
+  );
+});
+
+test("the longest gap counts an outage at the start and the end, and long runs do not overflow", () => {
+  assert.equal(longestGap([call(1, kept, 0, 500), call(2, kept, 600, 700, "cut")]), 500);
+  assert.equal(
+    longestGap([call(1, kept, 0, 400, "cut"), call(2, kept, 0, 9_000, "cut")]),
+    9_000,
+    "nothing served is one gap",
+  );
+  const many = Array.from({ length: 200_000 }, (_, index) => call(index, kept, index, index + 50));
+  assert.equal(longestGap(many), 50);
+  assert.equal(
+    countedRun(many).minutes.reduce((sum, minute) => sum + minute.started, 0),
+    200_000,
+  );
+  assert.equal(observedRestart(many).word, "no_runtime_gone");
+});
+
+test("a counting run that is stopped names no call as its stop", async () => {
+  const pool = await stage([streamed({ content: "NO" }), streamed()]);
+  const stop = new AbortController();
+  try {
+    const lines: string[] = [];
+    await runLoadFromEnvironment(
+      {
+        ...deviceEnv,
+        ...pool.witnessEnv,
+        POOL_LOAD_GO: go,
+        POOL_LOAD_SHAPE: JSON.stringify({
+          concurrency: 1,
+          durationMinutes: 1,
+          onNonPass: "count",
+          mix: [{ shape: "chat", weight: 1 }],
+        }),
+        POOL_LOAD_OUTPUT_DIRECTORY: await mkdtemp(join(tmpdir(), "pool-load-")),
+      },
+      pool.client,
+      (line) => {
+        lines.push(line);
+        if (!stop.signal.aborted) stop.abort("SIGTERM");
+      },
+      { stop: stop.signal, stopWaitMs: 50 },
+    );
+    assert.ok(!lines.some((line) => line.startsWith("load stopped_by")));
+  } finally {
+    pool.close();
+  }
+});
+
+test("observed, a stop that came during a cut call sends no resend", async () => {
+  const stop = new AbortController();
+  const stopThenCut: Answer = (response, path) => {
+    stop.abort("SIGTERM");
+    return cut(gone)(response, path);
+  };
+  const pool = await stage([stopThenCut, streamed()]);
+  try {
+    const run = await runLoad({
+      client: pool.client,
+      credential: deviceCredential(),
+      shape: parseLoadShape(
+        JSON.stringify({
+          concurrency: 1,
+          durationMinutes: 1,
+          calls: 3,
+          mix: [{ shape: "chat", weight: 1 }],
+        }),
+      ),
+      clock: testClock(),
+      observe: true,
+      stop: stop.signal,
+      witness: pool.witness,
+    });
+    assert.equal(pool.seen.length, 1, "the cut send only: no resend after the stop");
+    assert.equal(run.calls[0]?.resend, undefined);
+    assert.equal(run.verdict.passed, false);
+  } finally {
+    pool.close();
+  }
 });

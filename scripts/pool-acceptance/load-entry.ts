@@ -192,7 +192,9 @@ export async function runLoadFromEnvironment(
   if (!run) {
     const killAt = kill?.read();
     const error = failure ?? (stop ? stopKind(stop) : "unknown");
-    const firstFailure = ended.find((call) => !call.pass)?.call;
+    // A counting run is stopped by no call, so it names none as its stop.
+    const counting = observe || shape.onNonPass === "count";
+    const firstFailure = counting ? undefined : ended.find((call) => !call.pass)?.call;
     run = {
       calls: ended,
       killAt,
@@ -204,7 +206,7 @@ export async function runLoadFromEnvironment(
         undefined,
         undefined,
         observe ? observedRestart(ended) : undefined,
-        (observe || shape.onNonPass === "count") && ended.length ? countedRun(ended) : undefined,
+        counting && ended.length ? countedRun(ended) : undefined,
       ),
     };
   }

@@ -108,7 +108,7 @@ export const stopKind = (signal: AbortSignal) =>
  * Workers send back to back from their ramp step until the duration or the call budget ends. The
  * first call that is not a pass, or a worker that throws, stops every worker from starting another;
  * calls in flight finish and are recorded. A call in flight at the kill time is then sent once more,
- * for its own class.
+ * for its own class. A counting run (`onNonPass: count`, or `observe`) is stopped by no call.
  */
 export async function runLoad(input: LoadInput): Promise<LoadRun> {
   const { shape } = input;
@@ -122,6 +122,7 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
     // Observed, a call is sent once and, if it does not pass, once more: never retried quietly.
     maxAttempts: input.observe ? 1 : shape.maxAttempts,
     attemptTimeoutMs: shape.attemptTimeoutMs,
+    ...(input.observe ? { observe: true } : {}),
   };
   const kinds = new Map(shape.mix.map((kind) => [kind.name, kind]));
   const next = kindRotation(shape.mix);
@@ -154,23 +155,19 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
       if (call === shape.calls) halt.abort();
       const record = await sendCall(context, kind, call, index);
       records.push(record);
-      // Whether a call passes never depends on the kill time, so the first non-pass stops the run.
+      // Whether a call passes never depends on the kill time, so the first non-pass stops a run
+      // that does not count.
       const classes = barClasses(record, kind);
-      let resend: Resend | undefined;
-      if (input.observe && classes.length) {
-        const sent = await sendAttempt(context, kind, record.traceId, record.attempts.length + 1);
-        resend = {
-          ...sent,
-          passed: servedClean(sent) && sent.boot !== undefined && !delayed(sent, kind),
-        };
-        resends.set(record.call, resend);
+      // Recorded before its resend, so a stopped run keeps the call that did not pass.
+      input.ended?.({ ...record, classes, pass: classes.length === 0 });
+      if (input.observe && classes.length && !input.stop?.aborted) {
+        const again = await sendAttempt(context, kind, record.traceId, record.attempts.length + 1);
+        // The driver's view only; the mock's record of it is read after the run, as for any send.
+        resends.set(record.call, {
+          ...again,
+          passed: servedClean(again) && again.boot !== undefined && !delayed(again, kind),
+        });
       }
-      input.ended?.({
-        ...record,
-        classes,
-        pass: classes.length === 0,
-        ...(resend ? { resend } : {}),
-      });
       if (classes.length && firstFailure === undefined && !counting) {
         firstFailure = record.call;
         halt.abort();
@@ -222,11 +219,30 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
   const sends = await input.witness?.read(run).catch(() => undefined);
   const marked = sends && byMarker(sends);
   const calls = judged
+    .map((call) => witnessed(call, kinds.get(call.kind)!, run, marked, loadClasses))
     .map((call) => {
       const resend = resends.get(call.call);
-      return resend ? { ...call, resend } : call;
-    })
-    .map((call) => witnessed(call, kinds.get(call.kind)!, run, marked, loadClasses));
+      if (!resend) return call;
+      // A resend is served only as both witnesses see it, as the same send would be in its own call.
+      const alone = witnessed(
+        {
+          call: call.call,
+          worker: call.worker,
+          kind: call.kind,
+          traceId: call.traceId,
+          startedAt: resend.startedAt,
+          endedAt: resend.endedAt,
+          attempts: [resend],
+          classes: [],
+          pass: true,
+        },
+        kinds.get(call.kind)!,
+        run,
+        marked,
+        loadClasses,
+      );
+      return { ...call, resend: { ...resend, passed: resend.passed && alone.pass } };
+    });
   input.stop?.removeEventListener("abort", stopped);
   if (signalled()) error ??= stopKind(input.stop!);
   return {
@@ -255,12 +271,25 @@ const percentile = (sorted: readonly number[], share: number) =>
     ? Math.round(sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))]!)
     : 0;
 
+/**
+ * The run's own status word. Observed, its word, but "failed" when the run is red for any other
+ * reason (a stop, the witness, the loop's lag); counted, always "counted"; else passed or failed.
+ */
+function statusWord(verdict: LoadVerdict) {
+  if (verdict.observe)
+    return verdict.observe.word === "restart_served" && !verdict.passed
+      ? "failed"
+      : `observe_${verdict.observe.word}`;
+  if (verdict.counted) return "counted";
+  return verdict.passed ? "passed" : "failed";
+}
+
 /** The run's public lines: counts and the shape. No boot, request id, trace id, host or account. */
 export function summaryLines(run: LoadRun, shape: LoadShape): string[] {
   const { verdict } = run;
   const lines = [
     // Observed, the run's status is its own word: never the bar's or the restart phase's "passed".
-    `load status=${verdict.observe ? `observe_${verdict.observe.word}` : verdict.counted ? "counted" : verdict.passed ? "passed" : "failed"} calls=${verdict.calls} passes=${verdict.passes} attempts=${verdict.attempts}`,
+    `load status=${statusWord(verdict)} calls=${verdict.calls} passes=${verdict.passes} attempts=${verdict.attempts}`,
     `load classes ${loadOutcomes.map((name) => `${name}=${verdict.counts[name]}`).join(" ")}`,
     verdict.witness.read
       ? `load witness=read sends=${verdict.witness.sends}`

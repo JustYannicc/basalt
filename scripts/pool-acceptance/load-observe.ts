@@ -1,5 +1,5 @@
 import { servedClean, type Attempt } from "./load-call.ts";
-import type { JudgedCall } from "./load-classes.ts";
+import type { JudgedCall, LoadClass } from "./load-classes.ts";
 
 /** The most the cuts of one killed runtime may spread: its streams end together when it goes. */
 export const cutWindowMs = 3_000;
@@ -42,21 +42,37 @@ export interface ObservedRestart {
 export type Resend = Attempt & { readonly passed: boolean };
 
 const answeredAt = (attempt: Attempt) => attempt.startedAt + (attempt.headersMs ?? 0);
-/** A stream that had begun on a runtime and ended before its answer did: a refusal is no cut. */
+/**
+ * A stream that had begun on a runtime and ended before its answer did, cut or closed with the
+ * pool's own restart terminal: a refusal is no cut.
+ */
 const cutOn = (attempt: Attempt) =>
-  attempt.end === "cut" && attempt.boot !== undefined ? attempt.boot : undefined;
+  (attempt.end === "cut" || attempt.poolRestart === true) && attempt.boot !== undefined
+    ? attempt.boot
+    : undefined;
+/** What a cut alone makes a call: failed, and the mock's view that it never sent the end. */
+const cutClasses: readonly LoadClass[] = ["failed", "mock_cut"];
+const onlyCut = (call: JudgedCall) => call.classes.every((name) => cutClasses.includes(name));
+// Loops, not spreads: a long run holds more calls than a call's arguments may.
+const least = (values: readonly number[]) => {
+  let low = Infinity;
+  for (const value of values) low = Math.min(low, value);
+  return low;
+};
+
+/** Every send of the calls, their observe resends included. */
+const sendsOf = (calls: readonly (JudgedCall & { readonly resend?: Resend })[]) =>
+  calls.flatMap((call) => [...call.attempts, ...(call.resend ? [call.resend] : [])]);
 
 /**
- * The restart as the calls themselves show it, without a kill time: the runtime whose sends were cut
- * and which answers no send started after its first cut. Every other call must pass.
+ * The restart as the calls themselves show it, without a kill time: the runtime whose streams were
+ * cut and which answered nothing after its first cut, neither a new send nor a stream it held.
+ * Every other call must pass.
  */
 export function observedRestart(
   calls: readonly (JudgedCall & { readonly resend?: Resend })[],
 ): ObservedRestart {
-  const attempts = calls.flatMap((call) => [
-    ...call.attempts,
-    ...(call.resend ? [call.resend] : []),
-  ]);
+  const attempts = sendsOf(calls);
   const cutAt = new Map<string, number>();
   for (const call of calls) {
     const first = call.attempts[0]!;
@@ -67,7 +83,10 @@ export function observedRestart(
   const gone = [...cutAt].filter(
     ([boot, at]) =>
       !attempts.some(
-        (attempt) => attempt.boot === boot && attempt.startedAt > at && attempt.status,
+        (attempt) =>
+          attempt.boot === boot &&
+          ((attempt.startedAt > at && attempt.status !== undefined) ||
+            (attempt.endedAt > at && servedClean(attempt))),
       ),
   );
   const longestGapMs = longestGap(calls);
@@ -88,11 +107,13 @@ export function observedRestart(
   const [boot, firstCutAt] = gone[0]!;
   const onGone = (call: JudgedCall) => !call.pass && cutOn(call.attempts[0]!) === boot;
   const cuts = calls.filter(onGone);
-  const lastCutAt = Math.max(...cuts.map((call) => call.attempts[0]!.endedAt));
+  let lastCutAt = firstCutAt;
+  for (const call of cuts) lastCutAt = Math.max(lastCutAt, call.attempts[0]!.endedAt);
   const cutSpanMs = lastCutAt - firstCutAt;
   const inWindow = (call: JudgedCall) => call.attempts[0]!.endedAt - firstCutAt <= cutWindowMs;
+  // A cut call that was also late, or that a witness disputes, is a failure of its own.
   const otherFailures = calls.filter(
-    (call) => !call.pass && !(onGone(call) && inWindow(call)),
+    (call) => !call.pass && !(onGone(call) && inWindow(call) && onlyCut(call)),
   ).length;
   const held = attempts.filter(
     (attempt) =>
@@ -105,7 +126,7 @@ export function observedRestart(
     attempts.filter((attempt) => attempt.startedAt <= firstCutAt).map((attempt) => attempt.boot),
   );
   const fresh = attempts
-    .filter((attempt) => attempt.boot && !before.has(attempt.boot) && attempt.status)
+    .filter((attempt) => attempt.boot && !before.has(attempt.boot) && attempt.status !== undefined)
     .map(answeredAt);
   const after = calls.filter((call) => call.startedAt > firstCutAt);
   const facts = {
@@ -117,7 +138,7 @@ export function observedRestart(
     otherFailures,
     startedAfter: after.length,
     passedAfter: after.filter((call) => call.pass).length,
-    newRuntimeAfterMs: fresh.length ? Math.min(...fresh) - firstCutAt : undefined,
+    newRuntimeAfterMs: fresh.length ? least(fresh) - firstCutAt : undefined,
     longestGapMs,
   };
   const word: ObserveWord =
@@ -140,19 +161,29 @@ export function observeLine(observed: ObservedRestart) {
   return `load observe verdict=${observed.word} first_cut_at=${at} held=${observed.held} cut=${observed.cut} cut_span_ms=${observed.cutSpanMs} resend_served=${observed.resendServed} other_failures=${observed.otherFailures} started_after=${observed.startedAfter} passed_after=${observed.passedAfter} new_runtime_after_ms=${observed.newRuntimeAfterMs ?? "none"} longest_gap_ms=${observed.longestGapMs}`;
 }
 
-/** Every send of the calls, their observe resends included. */
-const sendsOf = (calls: readonly (JudgedCall & { readonly resend?: Resend })[]) =>
-  calls.flatMap((call) => [...call.attempts, ...(call.resend ? [call.resend] : [])]);
-
-/** The longest time between two sends that ended served, over the whole run. */
+/**
+ * The longest time in which no send ended served, from the run's first send to its last end: an
+ * outage at the start or the end counts, and a run that served nothing is one gap.
+ */
 export function longestGap(calls: readonly (JudgedCall & { readonly resend?: Resend })[]) {
-  const ends = sendsOf(calls)
+  const sends = sendsOf(calls);
+  if (!sends.length) return 0;
+  let start = Infinity;
+  let end = -Infinity;
+  for (const send of sends) {
+    start = Math.min(start, send.startedAt);
+    end = Math.max(end, send.endedAt);
+  }
+  const served = sends
     .filter(servedClean)
     .map((attempt) => attempt.endedAt)
-    .sort((a, b) => a - b);
+    .sort((x, y) => x - y);
   let gap = 0;
-  for (let index = 1; index < ends.length; index++)
-    gap = Math.max(gap, ends[index]! - ends[index - 1]!);
+  let last = start;
+  for (const at of [...served, end]) {
+    gap = Math.max(gap, at - last);
+    last = at;
+  }
   return gap;
 }
 
@@ -175,7 +206,7 @@ export interface CountedRun {
 }
 
 export function countedRun(calls: readonly JudgedCall[]): CountedRun {
-  const start = Math.min(...calls.map((call) => call.startedAt));
+  const start = least(calls.map((call) => call.startedAt));
   const minutes = new Map<
     number,
     { started: number; passed: number; retried: number; delayed: number; failed: number }
