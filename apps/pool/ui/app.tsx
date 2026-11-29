@@ -110,9 +110,27 @@ function Overview({
       {error && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 px-4 py-3">
           <Problem>{error}</Problem>
-          <Button size="sm" variant="outline" onClick={() => void reload()}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              void reload();
+              if (usage.failed) void usage.reload();
+            }}
+          >
             Try again
           </Button>
+        </div>
+      )}
+      {/* Without the pool view there is no freshness line to say the usage reads failed. */}
+      {view === undefined && usage.failed && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 px-4 py-3">
+          <Problem>{usage.failed}</Problem>
+          {!error && (
+            <Button size="sm" variant="outline" onClick={() => void usage.reload()}>
+              Try again
+            </Button>
+          )}
         </div>
       )}
       {empty && view && (

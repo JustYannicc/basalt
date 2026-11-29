@@ -37,6 +37,13 @@ export const catchUp = (versions: Iterable<string>): "now" | "settle" | undefine
   if (distinct.length < 2) return undefined;
   return new Set(distinct.map(authorityOf)).size > 1 ? "now" : "settle";
 };
+/** The readings and samples a receipt was read at, which `versionOf` leaves out. */
+export const readingsOf = (receipt: ChangeReceipt) =>
+  receipt.revisions
+    .filter((hint) => hint.topic === "pool-readings" || hint.topic === "pool-samples")
+    .map((hint) => `${hint.topic}:${hint.resource}=${hint.revision}`)
+    .sort()
+    .join("\n");
 export const versionOf = (receipt: ChangeReceipt) =>
   receipt.revisions
     .filter((hint) => topics.includes(hint.topic))
