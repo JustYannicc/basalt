@@ -209,20 +209,24 @@ the earlier import's manifest as the proof requires.
   pool's history session, so the run repeats calls, up to 600 or 22 minutes. A
   source that changes again after one restart is refused with `source_changed`.
   The optional input `pace_seconds` sets the pause between those calls, in whole
-  seconds from 2 to 60, with 6 as the default; any other value is refused before
-  any call, and the run prints the pace it runs at once. One call reads one range,
-  fetching about 1/256 of every history row from storage; on a fast database that
-  read takes well under a second, so the pause, not the read, sets how hard the
-  dry run presses the database. A longer pause spreads the same reads over more
-  time; it changes when ranges are read, never what is read or stored. Dispatch
-  it with `-f pace_seconds=<seconds>` beside the dry run's other inputs; verify
-  and apply ignore it.
+  seconds from 2 to 60, with 6 as the default; after a session deadline the wait
+  is never shorter than the pace. Any other value is refused before any pool
+  call, for every action of this operation, and the dry run prints the pace it
+  runs at once. One range is about 1/256 of every history row, fetched from
+  storage; on a fast database a call reads it in well under a second, so the
+  pause, not the read, sets how hard the dry run presses the database. A longer
+  pause spreads the same reads over more time; it changes when ranges are read,
+  never what is read or stored. Dispatch it with `-f pace_seconds=<seconds>`
+  beside the dry run's other inputs; verify and apply do not pace, but still
+  refuse a bad value. A dispatch that ends with fewer ranges stored than the one
+  before it means the source changed between them: stop, and find what writes
+  into it, before dispatching again.
   Progress is kept between runs; dispatching the same dry run again continues it.
   The run succeeds only with a plan an apply can record. Otherwise it fails and
   names each value that differs, with the expected and observed counts or digests.
-  Reconciling reads every history row once: each call reads at most one of the
-  256 ID-prefix ranges (1/256 of the whole table, every source), in statements
-  of about a thousand rows. No call counts the source. The plan and the apply
+  Reconciling reads every history row once: each call reads one of the 256
+  ID-prefix ranges (1/256 of the whole table, every source), or more while they
+  fit its budget, in statements of about a thousand rows. No call counts the source. The plan and the apply
   read only the stored ranges and a change mark. On the smallest database size
   run it in a quiet hour.
   It refuses with `table_too_large` before reading when the table is estimated

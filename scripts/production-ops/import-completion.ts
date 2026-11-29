@@ -245,7 +245,8 @@ export async function importCompletionOperation(
       storedRanges = now;
     }
     if (calls >= reconcileCalls || Date.now() - started >= reconcileWindowMs) break;
-    await wait(reply.status === 503 ? retryMs * 2 ** (failed - 1) : pauseMs);
+    // After a session deadline the wait is never shorter than the pace the dispatch asked for.
+    await wait(reply.status === 503 ? Math.max(pauseMs, retryMs * 2 ** (failed - 1)) : pauseMs);
     reply = await call();
     calls++;
   }

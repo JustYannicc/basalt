@@ -73,6 +73,7 @@ for (const [given, seconds] of [
   ["60", 60],
   [undefined, 6],
   ["", 6],
+  ["06", 6],
 ] as const)
   test(`the dry run waits ${seconds} s between calls when the dispatch gives ${JSON.stringify(given)}, and says so once`, async () => {
     const { plan, waits, lines, calls } = await dryRun(given);
@@ -83,10 +84,15 @@ for (const [given, seconds] of [
   });
 
 test("a pace outside 2 to 60 whole seconds is refused before any call", async () => {
-  for (const wrong of ["1", "0", "61", "600", "6.5", "-2", " 6", "6s", "abc", "06 "]) {
+  for (const [wrong, action, mode] of [
+    ..."1 0 61 600 6.5 -2 6s abc 2e1 ６".split(" ").map((value) => [value, "migrate", "dry-run"]),
+    ...[" 6", "6\n", "06 ", "9".repeat(4096)].map((value) => [value, "migrate", "dry-run"]),
+    ["1", "migrate", "apply"],
+    ["61", "inventory", "dry-run"],
+  ] as const) {
     const answer = pool();
     let caught: unknown;
-    await importCompletionOperation(input(wrong), answer.fetcher, {
+    await importCompletionOperation(input(wrong, action, mode), answer.fetcher, {
       sleep: async () => {},
       log: () => {},
     }).catch((error: unknown) => (caught = error));
@@ -112,4 +118,44 @@ test("only the dry run is paced: a verify neither waits nor prints the pace", as
   assert.equal(calls, 1);
   assert.deepEqual(waits, []);
   assert.deepEqual(lines, []);
+});
+
+test("after a session deadline the wait is never shorter than the pace", async () => {
+  for (const [pace, expected] of [
+    ["2", [5_000, 2_000]],
+    ["6", [6_000, 6_000]],
+    ["60", [60_000, 60_000]],
+  ] as const) {
+    const waits: number[] = [];
+    let calls = 0;
+    // One 503, then the plan.
+    const fetcher = (async () => {
+      calls++;
+      return calls === 1
+        ? Response.json(
+            { error: "unavailable", cause: "timeout", timeout: "total_deadline" },
+            { status: 503 },
+          )
+        : calls === 2
+          ? Response.json(
+              { action: "dry-run", status: "reconciling", ranges: 1, totalRanges: 256 },
+              { status: 202 },
+            )
+          : Response.json({
+              action: "dry-run",
+              planSha256: sha("plan"),
+              reconciled: true,
+              contiguous: true,
+              alreadyComplete: false,
+              differences: [],
+              current: null,
+              actual: { rows: "3", frozenFrom: at, frozenTo: at, idsDigest: request.idsDigest },
+            });
+    }) as typeof fetch;
+    await importCompletionOperation(input(pace), fetcher, {
+      sleep: async (ms) => void waits.push(ms),
+      log: () => {},
+    });
+    assert.deepEqual(waits, expected, pace);
+  }
 });
