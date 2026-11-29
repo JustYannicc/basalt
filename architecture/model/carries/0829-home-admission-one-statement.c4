@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "A call for a credential without a concurrency policy is admitted in one database statement: it locks the node's membership and its Home incarnation for key share for that statement, checks that both are active and that the credential has no policy, and makes the session binding's compare-and-swap in the same statement. A lifecycle transition that locks the membership or the Home first is waited for. A first policy activation writes the Homes it locks, so a call that waited on it is counted against the new limit, and a credential with a policy runs the admission transaction that counts it against its limits. A credential once seen with a policy is remembered in a bounded set and goes to the transaction directly; an entry that has gone stale either way costs time, never a different answer."
+    }
+  }
+}
