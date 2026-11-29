@@ -23,7 +23,12 @@ import {
   sha256,
   verifyGeneration,
 } from "./framework-rebuild/input.ts";
-import { frameworkHashes, hashManifest, moduleMapSha256 } from "./framework-rebuild/manifest.ts";
+import {
+  finishRebuild,
+  frameworkHashes,
+  hashManifest,
+  moduleMapSha256,
+} from "./framework-rebuild/manifest.ts";
 import { generationName as preparationGenerationName } from "./upstream-dependencies.ts";
 
 const { parse } = createRequire(new URL("./architecture/package.json", import.meta.url))("yaml");
@@ -234,7 +239,7 @@ test("hashes bind identical runtime bytes in both packages and reject mismatched
   );
 });
 
-test("the complete manifest hashes real package files and emits no bodies or absolute paths", () => {
+test("the complete manifest hashes real package files and emits no bodies or absolute paths", (context) => {
   const root = mkdtempSync(join(tmpdir(), "framework-hashes-"));
   const git = (cwd: string, args: string[]) =>
     execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -311,6 +316,58 @@ test("the complete manifest hashes real package files and emits no bodies or abs
       hashManifest(root, { ...actualInput, expectedFramework }, commit, unlogged).status;
     assert.equal(compared(manifest.identity), "matched");
     assert.equal(compared(`${manifest.framework.version}-${"0".repeat(64)}`), "differs");
+    // A rebuild that differs ends red, names both identities, and still leaves its manifest to upload.
+    const recorded = `${manifest.framework.version}-${"0".repeat(64)}`;
+    const differs = hashManifest(
+      root,
+      { ...actualInput, expectedFramework: recorded },
+      commit,
+      unlogged,
+    );
+    // Outside the checkout, as the runner's temp folder is: inside it the source would read as changed.
+    const output = mkdtempSync(join(tmpdir(), "framework-rebuild-hashes-"));
+    context.after(() => rmSync(output, { recursive: true, force: true }));
+    const errors: string[] = [];
+    assert.equal(
+      finishRebuild(
+        output,
+        differs,
+        () => {},
+        (line) => errors.push(line),
+      ),
+      1,
+    );
+    assert.equal(
+      JSON.parse(readFileSync(join(output, "hash-manifest.json"), "utf8")).status,
+      "differs",
+    );
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0]!.includes(manifest.identity) && errors[0]!.includes(recorded), errors[0]);
+    const matching = hashManifest(
+      root,
+      { ...actualInput, expectedFramework: manifest.identity },
+      commit,
+      unlogged,
+    );
+    assert.equal(
+      finishRebuild(
+        output,
+        matching,
+        () => {},
+        (line) => errors.push(line),
+      ),
+      0,
+    );
+    assert.equal(
+      finishRebuild(
+        output,
+        manifest,
+        () => {},
+        (line) => errors.push(line),
+      ),
+      0,
+    );
+    assert.equal(errors.length, 1);
     assert.equal(manifest.bundles.length, 3);
     assert.equal(manifest.framework.declarations.length, 1);
     assert.doesNotMatch(JSON.stringify(manifest), /secret body|declaration body|framework-hashes-/);
@@ -340,6 +397,8 @@ test("workflow dispatch has five inputs, no credentials and uploads only the has
     (step: { uses?: string }) => step.uses === "actions/upload-artifact@v4",
   );
   assert.equal(upload.with.path, "${{ runner.temp }}/framework-rebuild-hashes/hash-manifest.json");
+  // A run that failed as differs must still upload what it built.
+  assert.equal(upload.if, "always()");
 });
 
 test("a source that names its generation by its key rebuilds without a logged UUID", () => {

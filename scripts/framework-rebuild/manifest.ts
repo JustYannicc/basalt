@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sha256, type DependencyCheck, type RebuildInput } from "./input.ts";
 
@@ -142,4 +142,26 @@ export function hashManifest(
     runtimeBytesEqualAcrossPackages: true,
     outputNormalization: false,
   };
+}
+
+/**
+ * Writes the manifest the workflow uploads, then reports it: a rebuild that differs from the
+ * recorded identity exits 1 with both identities named, after the manifest is written, so the run
+ * is red and its artifact still shows what was built.
+ */
+export function finishRebuild(
+  output: string,
+  manifest: ReturnType<typeof hashManifest>,
+  log: (line: string) => void = console.log,
+  error: (line: string) => void = console.error,
+) {
+  writeFileSync(join(output, "hash-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  log(
+    `Framework ${manifest.framework.version} protocol ${manifest.framework.protocol}: ${manifest.framework.serverModuleMapSha256} (${manifest.status})`,
+  );
+  if (manifest.status !== "differs") return 0;
+  error(
+    `Rebuilt framework ${manifest.identity} is not the recorded ${manifest.request.expectedFramework}.`,
+  );
+  return 1;
 }

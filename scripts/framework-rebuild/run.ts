@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DependencyKeyMismatch, rebuildInput, pinPreparation, verifyGeneration } from "./input.ts";
-import { hashManifest } from "./manifest.ts";
+import { finishRebuild, hashManifest } from "./manifest.ts";
 
 const temporary = process.env.RUNNER_TEMP ?? "";
 const workspace = process.env.GITHUB_WORKSPACE ?? "";
@@ -96,16 +96,7 @@ try {
       readFileSync(join(controller, "controller-commit"), "utf8"),
       dependencies,
     );
-    writeFileSync(join(output, "hash-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
-    console.log(
-      `Framework ${manifest.framework.version} protocol ${manifest.framework.protocol}: ${manifest.framework.serverModuleMapSha256} (${manifest.status})`,
-    );
-    if (manifest.status === "differs") {
-      console.error(
-        `Rebuilt framework ${manifest.identity} is not the recorded ${input.expectedFramework}.`,
-      );
-      process.exitCode = 1;
-    }
+    process.exitCode = finishRebuild(output, manifest);
   } else throw new Error("unknown rebuild command");
 } catch (error) {
   const diagnostic: {
