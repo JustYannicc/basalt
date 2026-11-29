@@ -7,8 +7,46 @@ import {
   shortHash,
   type ControllerAccess,
 } from "./controller.ts";
-import { refuse } from "./errors.ts";
+import { refuse, workerAnswer, type FleetLaneRefused } from "./errors.ts";
 import { selectedPrimary } from "./operations.ts";
+
+/** A real pool's id, as the app host mints them; the crash names the test's own. */
+export const testPoolPattern = /^app_[A-Za-z0-9_-]{1,124}$/u;
+
+/**
+ * About one request a second through the public pool, stopped by the proof or at `boundMs`,
+ * whichever comes first, so a proof that waits longer never keeps spending real accounts.
+ */
+export function requestLoop(input: {
+  request: (index: number) => Promise<unknown>;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+  boundMs: number;
+}) {
+  const outcomes: { startedAt: number; ok: boolean }[] = [];
+  let running = true;
+  const started = input.now();
+  const loop = (async () => {
+    for (let index = 0; running && input.now() - started < input.boundMs; index++) {
+      const startedAt = input.now();
+      const ok = await input.request(index).then(
+        () => true,
+        () => false,
+      );
+      outcomes.push({ startedAt, ok });
+      await input.sleep(1_000);
+    }
+  })();
+  return {
+    outcomes,
+    // Settles when the loop ends, by stop() or at its bound.
+    done: loop,
+    stop: async () => {
+      running = false;
+      await loop;
+    },
+  };
+}
 
 const call = <A>(work: () => Promise<A>) =>
   Effect.tryPromise({ try: work, catch: (error) => error });
@@ -22,17 +60,30 @@ export interface CrashInput {
   controller: ControllerAccess;
   go: string;
   operator: string;
+  /**
+   * The test's own pool, which `request` calls run in: the only pool whose calls the kill may cut.
+   * It comes from a masked secret and never reaches this lane's output.
+   */
+  pool: string;
   /** One request through the public pool API; the loop numbers them so callers can vary the kind. */
   request: (index: number) => Promise<unknown>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   detectBoundMs?: number;
   restartBoundMs?: number;
+  /** When the request loop stops even if the proof still waits. */
+  trafficBoundMs?: number;
+  /** Checked just before the kill: a run that can no longer test anything kills no cell. */
+  halted?: () => FleetLaneRefused | undefined;
 }
 
 /**
  * The production restart proof (R3): hard-kill one ready cell that is not the primary while a
- * request loop runs. The cell refuses in-process when its Home is the elected master.
+ * request loop runs. The controller refuses while another pool's call, or one whose pool it can't
+ * name, is in flight on the cell, and the cell refuses in-process when its Home is the elected
+ * master. The fleet inspect doesn't say whose calls a cell holds, so the lane tries the ready cells
+ * in order and the controller's refusal is what keeps other pools' calls whole. That refusal spends
+ * no nonce, so the next cell is tried under the same GO, each at most once.
  */
 export const crashReadyCell = (input: CrashInput) =>
   Effect.gen(function* () {
@@ -66,28 +117,45 @@ export const crashReadyCell = (input: CrashInput) =>
           "Run configure-and-accept first, or send traffic so a cell starts, then rerun.",
         ),
       );
-    const target = ready[0]!.identity!;
     const before = cells(fleet.resources).length;
-    const outcomes: { startedAt: number; ok: boolean }[] = [];
-    let running = true;
-    const loop = (async () => {
-      for (let index = 0; running; index++) {
-        const startedAt = now();
-        const ok = await input.request(index).then(
-          () => true,
-          () => false,
-        );
-        outcomes.push({ startedAt, ok });
-        await input.sleep(1_000);
-      }
-    })();
-    const stop = Effect.promise(async () => {
-      running = false;
-      await loop;
-    });
+    const loop = requestLoop({ ...input, boundMs: input.trafficBoundMs ?? 330_000 });
+    const { outcomes } = loop;
+    const stop = Effect.promise(loop.stop);
     const proof = Effect.gen(function* () {
       yield* call(() => input.sleep(3_000));
-      yield* call(() => crashCell(access, target, nonce, input.operator));
+      let sentTo: SlotIdentity | undefined;
+      let cellsTried = 0;
+      for (const row of ready) {
+        // Checked before every cell: the run may stop testing while an earlier cell refuses.
+        const halt = input.halted?.();
+        if (halt) return yield* halt;
+        cellsTried++;
+        const killed = yield* call(() =>
+          crashCell(access, row.identity!, nonce, input.operator, input.pool),
+        ).pipe(
+          Effect.as(true),
+          // That refusal spent no nonce, so the next ready cell is asked under the same one.
+          Effect.catchIf(
+            (error) => workerAnswer(error) === "other_pool_in_flight",
+            () => Effect.succeed(false),
+          ),
+        );
+        if (killed) {
+          sentTo = row.identity!;
+          break;
+        }
+      }
+      if (!sentTo) {
+        // The run may have stopped testing while the last cell refused: that is its ending.
+        const halt = input.halted?.();
+        if (halt) return yield* halt;
+        return yield* refuse(
+          "other-pool-in-flight",
+          `The controller refused the kill on every ready non-primary cell (${cellsTried} tried): a call from a pool other than the test's own, or one whose pool it can't name, was in flight on each. Nothing was killed.`,
+          "Rerun under the same GO when only the test's calls run on the cells; POOL_CRASH_REFUSED in the PoolWorker logs counts the calls that refused it.",
+        );
+      }
+      const target = sentTo;
       const killedAt = now();
       let detectedMs: number | undefined;
       while (true) {
@@ -100,7 +168,7 @@ export const crashReadyCell = (input: CrashInput) =>
           detectedMs !== undefined &&
           live.filter((row) => !same(row.identity, target)).length >= before
         )
-          return { killedAt, detectedMs, restartedMs: elapsed };
+          return { target, cellsTried, killedAt, detectedMs, restartedMs: elapsed };
         if (detectedMs === undefined && elapsed > detectBound)
           return yield* Effect.fail(
             refuse(
@@ -135,6 +203,7 @@ export const crashReadyCell = (input: CrashInput) =>
           "Traffic did not move to the primary and the other cells; read the PoolWorker logs.",
         ),
       );
+    const { target } = measured;
     return {
       status: "proven" as const,
       nonce,
@@ -144,6 +213,8 @@ export const crashReadyCell = (input: CrashInput) =>
       killedAt: measured.killedAt,
       detectedMs: measured.detectedMs,
       restartedMs: measured.restartedMs,
+      // Cells tried in order until the controller let one be killed; the earlier ones were refused.
+      cellsTried: measured.cellsTried,
       bounds: { detectMs: detectBound, restartMs: restartBound },
       requests: { total: outcomes.length, afterCrash: after.length, failedAfter, failedInFlight },
     };

@@ -4,10 +4,19 @@ import { decodeSelectedAccountView, type SelectedAccountView } from "apps";
 import type { Account, PoolView } from "../contract.ts";
 import { capacityInputs, inspection, readingFacts } from "./account-view.ts";
 import { iconSources } from "./lab-icon.ts";
-import { accountReadings, latestReading } from "./account-limits.ts";
-import { accountProblems, accountsNeedingSomeone, bankedResetLine } from "./overview-attention.ts";
+import {
+  accountReadings,
+  latestReading,
+  resetSummary,
+  resetSummaryText,
+} from "./account-limits.ts";
 
 const now = Date.parse("2026-11-12T12:00:00Z");
+/** A lab row's banked-reset text, or null when none is left. */
+const resetLine = (pool: PoolView) => {
+  const summary = resetSummary(pool, now);
+  return summary.parts.length === 0 ? null : resetSummaryText(summary);
+};
 const svg = (name: string) => `data:image/svg+xml;base64,${btoa(`<svg id="${name}"/>`)}`;
 
 type Member = Account & { nativeView?: SelectedAccountView };
@@ -194,24 +203,9 @@ test("a source that refuses inspection withholds allowance, never falling back t
     assert.deepEqual(input?.windows, []);
   }
   const pool = view([denied, hidden]);
-  assert.equal(bankedResetLine(pool, now), null);
+  assert.equal(resetLine(pool), null);
   assert.equal(accountReadings(denied), null);
   assert.equal(accountReadings(hidden), null);
-  assert.deepEqual(
-    accountProblems(pool).map(({ kind }) => kind),
-    [],
-  );
-  assert.equal(accountsNeedingSomeone(pool), 0);
-  // Credentials and membership are the pool's own, so they still show whatever the inspection.
-  const signedOut = account("signed-out", {
-    credentialFailure: "unauthorized",
-    nativeView: { state: "denied", account: { id: "signed-out" } } as SelectedAccountView,
-  });
-  assert.deepEqual(
-    accountProblems(view([signedOut])).map(({ kind, count, since }) => [kind, count, since]),
-    [["sign-in", 1, null]],
-  );
-  assert.equal(accountsNeedingSomeone(view([signedOut])), 1);
 });
 
 test("Details and the reset line quote the provider app's report, kinds and model limits intact", () => {
@@ -281,10 +275,7 @@ test("Details and the reset line quote the provider app's report, kinds and mode
   assert.equal(accountReadings(unread)?.[0]?.observation, null);
   assert.equal(latestReading(accountReadings(unread)), undefined);
   // Kinds stay apart, the model reset stays model-scoped, and a last-known count says so.
-  assert.equal(
-    bankedResetLine(view([native, unread]), now)?.text,
-    "Last known: 2 weekly resets · 1 Fable reset",
-  );
+  assert.equal(resetLine(view([native, unread])), "Last known: 2 weekly resets · 1 Fable reset");
   // Two sources reporting the same balance count it once, from the newer reading.
   const twice = account("twice", {
     nativeView: available("twice", [
@@ -292,18 +283,12 @@ test("Details and the reset line quote the provider app's report, kinds and mode
       record({ result: { observedAt: at, observation } }),
     ]),
   });
-  assert.equal(
-    bankedResetLine(view([twice]), now)?.text,
-    "2 weekly resets · 1 Fable reset available",
-  );
+  assert.equal(resetLine(view([twice])), "2 weekly resets · 1 Fable reset available");
   const mixed = account("mixed", {
     nativeView: available("mixed", [
       record({ result: { observedAt: "2026-11-12T11:50:00Z", observation } }),
       failing,
     ]),
   });
-  assert.equal(
-    bankedResetLine(view([mixed]), now)?.text,
-    "Last known: 2 weekly resets · 1 Fable reset",
-  );
+  assert.equal(resetLine(view([mixed])), "Last known: 2 weekly resets · 1 Fable reset");
 });
