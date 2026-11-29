@@ -4,6 +4,9 @@ import { brand } from "../../brand.ts";
 import { retainedInventory } from "./inventory-pagination.ts";
 import { productionOperation } from "./client.ts";
 import { failure, failureReceipt, OperationFailure, type FailureReceipt } from "./failure.ts";
+import { completionDifferenceText } from "../../src/pool/model-history/import-completion-contract.ts";
+import { importCompletionOpsName } from "../../src/pool/model-history/import-completion-ops-paths.ts";
+import { reconcileRanges } from "../../src/pool/model-history/import-reconcile.ts";
 
 const output = resolve(process.env.OPS_OUTPUT_DIRECTORY ?? ".generated/production-ops");
 let phase: FailureReceipt["phase"] = "config";
@@ -104,6 +107,19 @@ try {
     backupSha256: result.backupSha256,
     repeated: result.repeated,
     verification: result.verification,
+    // Import completion: counts, digests and the frozen range only.
+    selection: result.selection,
+    requestSha256: result.requestSha256,
+    calls: result.calls,
+    progressWrites: result.progressWrites,
+    reconciled: result.reconciled,
+    contiguous: result.contiguous,
+    alreadyComplete: result.alreadyComplete,
+    current: result.current,
+    actual: result.actual,
+    writes: result.writes,
+    certificate: result.certificate,
+    matches: result.matches,
   };
   writeFileSync(join(output, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`, {
     mode: 0o600,
@@ -112,10 +128,16 @@ try {
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      `\nProduction operation completed. Inventory and backup contents are encrypted.\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`,
+      `\nProduction operation completed. ${
+        result.selection === importCompletionOpsName
+          ? "Import completion holds only counts, digests and the frozen range; nothing is encrypted."
+          : "Inventory and backup contents are encrypted."
+      }\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`,
     );
   process.stdout.write(
-    "Production operation completed; encrypted artifact and safe summary saved.\n",
+    result.selection === importCompletionOpsName
+      ? "Production operation completed; summary saved.\n"
+      : "Production operation completed; encrypted artifact and safe summary saved.\n",
   );
 } catch (error) {
   const receipt =
@@ -146,6 +168,21 @@ try {
     }
   } catch {
     process.stderr.write("Safe failure receipt could not be saved.\n");
+  }
+  if (safe.completion) {
+    const { reason, differences, ranges } = safe.completion;
+    const detail = `Import completion refused: ${reason}.${
+      differences ? ` ${completionDifferenceText(differences)}.` : ""
+    }${
+      reason === "reconciling"
+        ? ` ${ranges ?? 0} of ${reconcileRanges} ranges stored; progress is kept, dispatch the same dry run again to continue.`
+        : reason === "source_changed"
+          ? " The source changed twice while it reconciled; dry-run again once nothing writes into it."
+          : ""
+    }`;
+    process.stderr.write(`::error::${detail}\n`);
+    if (process.env.GITHUB_STEP_SUMMARY)
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n${detail}\n`);
   }
   if (safe.reasonCode && !safe.retainedRead) {
     const detail = `Production operation refused: ${safe.reasonCode}.`;
