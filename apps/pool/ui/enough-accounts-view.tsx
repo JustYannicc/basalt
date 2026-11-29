@@ -163,18 +163,19 @@ export function EnoughAccounts({
   view,
   capacity,
   summary,
-  failed,
+  viewError,
   now,
 }: {
   api: PoolApi;
   view: PoolView | undefined;
+  /** As `summaryShown` draws it, "could not be read" included; this panel decides nothing. */
   capacity: Result<PoolCapacityHistory> | undefined;
   summary: PoolUsageSummaryResult | undefined;
-  /** The usage read failed, so no capacity answer will follow it. */
-  failed: boolean;
+  /** Why the pool view is not drawn, when an answer took it away. */
+  viewError: string | undefined;
   now: number;
 }) {
-  const rows = view === undefined ? undefined : enoughRows(view, capacity, summary, now, failed);
+  const rows = view === undefined ? undefined : enoughRows(view, capacity, summary, now);
   // A pool without accounts shows its own first-account prompt instead.
   if (rows?.length === 0) return null;
   return (
@@ -188,7 +189,9 @@ export function EnoughAccounts({
           history
         </span>
       </div>
-      {rows === undefined ? (
+      {rows === undefined && viewError !== undefined ? (
+        <p className="text-sm text-muted-foreground">{viewError}</p>
+      ) : rows === undefined ? (
         <div aria-hidden="true" className="h-40 animate-pulse rounded-lg bg-accent" />
       ) : (
         <div className="rounded-lg border">

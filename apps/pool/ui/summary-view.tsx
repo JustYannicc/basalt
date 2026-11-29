@@ -539,6 +539,7 @@ export function SummaryOverview({
   updating,
   controls,
   view,
+  viewError,
   providers,
   now,
   onRetry,
@@ -551,6 +552,8 @@ export function SummaryOverview({
   updating: boolean;
   controls: SummaryControls;
   view: PoolView | undefined;
+  /** Why the pool view is not drawn, when an answer took it away. */
+  viewError: string | undefined;
   providers: readonly Provider[];
   now: number;
   onRetry: () => void;
@@ -615,7 +618,7 @@ export function SummaryOverview({
         view={view}
         capacity={state?.capacity}
         summary={summary?.ok ? summary.value : undefined}
-        failed={summary?.ok === false}
+        viewError={viewError}
         now={now}
       />
     </>

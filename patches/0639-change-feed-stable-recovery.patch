@@ -244,20 +244,25 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
    };
    const disconnect = () => {
      stream?.abort();
-@@ -324,7 +448,11 @@
+@@ -324,7 +448,16 @@
      if (streamUntil !== undefined) for (const watch of watches) expireBy(watch, streamUntil);
      setStatus("live");
      for (const watch of watches) {
 -      if (behind(watch)) mark(watch);
 +      cancelReconfirm(watch);
++      // A read is owed even when no head moved since the last one this watch accepted: one
++      // parked by hiding or whose heads could not be read, and a request or hint that arrived while
++      // the page was hidden, which keeps its own pace.
 +      if (watch.failed === "moving") {
 +        if (!watch.reading) watch.reconfirmations = 0;
 +        reconfirm(watch);
-+      } else if (behind(watch)) mark(watch);
++      } else if (behind(watch) || watch.failed === "hidden" || watch.failed === "unavailable")
++        mark(watch);
++      else if (watch.dirty) kick(watch);
        else watch.options.confirmed?.();
      }
    };
-@@ -338,7 +466,12 @@
+@@ -338,7 +471,12 @@
      for (const watch of watches) {
        if (!interested(watch, key)) continue;
        const seen = watch.heads.get(key);
@@ -271,7 +276,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
      }
    };
  
-@@ -407,6 +540,10 @@
+@@ -407,6 +545,10 @@
            if (Option.isNone(extras)) return resync();
            handshake(event.value.revisions, extras.value);
          },
@@ -282,7 +287,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        );
        if (stream === owner) lost();
      } catch {
-@@ -467,10 +604,56 @@
+@@ -467,10 +609,56 @@
        .join("\n");
    const sameHeads = (watch: WatchState, left: Current, right: Current) =>
      headVersion(watch, left) === headVersion(watch, right);
@@ -341,7 +346,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        const seen = read.get(key);
        if (seen === undefined || newerRevision(revision, seen)) return false;
      }
-@@ -488,6 +671,10 @@
+@@ -488,6 +676,10 @@
    };
  
    const onActive = (active: boolean) => {
@@ -352,7 +357,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
      if (!active) {
        // Hidden pages hold nothing open; showing it again handshakes and compares heads.
        disconnect();
-@@ -515,8 +702,18 @@
+@@ -515,8 +707,18 @@
          deadline: undefined,
          dirty: true,
          reading: false,
@@ -372,7 +377,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        };
        if (
          options.accepted !== undefined &&
-@@ -541,55 +738,84 @@
+@@ -541,55 +743,84 @@
          read: async <T>(
            work: () => Promise<T>,
            publish?: (value: T, version: string, receipt: ChangeReceipt) => void,
@@ -470,7 +475,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
            clearTimeout(watch.deadline);
            watches.delete(watch);
            if (watches.size > 0) return;
-@@ -624,6 +850,7 @@
+@@ -624,6 +855,7 @@
        window.removeEventListener("online", online);
        for (const watch of watches) {
          watch.abort.abort();

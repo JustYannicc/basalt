@@ -2,6 +2,7 @@ import type { ChangeWatch } from "apps/client";
 import type { PoolView } from "../contract.ts";
 import { productName } from "../deployment.ts";
 import type { PoolApi } from "./api.ts";
+import { isAnswer } from "./read-answer.ts";
 import { retryReason } from "./read-retry.ts";
 import { viewReads } from "./view-reads.ts";
 
@@ -64,7 +65,6 @@ export function poolViewController(
       if (!mounted || id !== latest) return;
       // Keep the last accepted view, and say it may be behind.
       const reason = retryReason(error);
-      if (reason === undefined) return;
       // A read parked by hiding resumes after the foreground handshake; nothing failed.
       if (reason === "hidden") {
         setState((previous) => ({ ...previous, updating: false }));
@@ -82,8 +82,12 @@ export function poolViewController(
     setState((previous) => {
       const first =
         previous.first === "pending" ? (result.ok ? "success" : "failure") : previous.first;
-      // Keep the last good view on screen; say the refresh failed.
-      if (!result.ok) return { ...previous, first, error: result.message, updating: false };
+      // An error the pool answered (access ended, the pool is gone) takes the view off screen;
+      // one that only failed the read keeps the last good view and says so.
+      if (!result.ok)
+        return isAnswer(result)
+          ? { first, error: result.message, updating: false }
+          : { ...previous, first, error: result.message, updating: false };
       return { view: result.value, error: undefined, first, updating: false };
     });
   };

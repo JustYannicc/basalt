@@ -160,8 +160,6 @@ export function labVerdict(input: {
   weekly: WeeklyFacts | null;
   capacity: Result<PoolCapacityHistory> | undefined;
   summary: PoolUsageSummaryResult | undefined;
-  /** The usage read failed, so no capacity read will follow it. */
-  failed: boolean;
 }): LabVerdict | null {
   const { lab, weekly, capacity, summary } = input;
   const history = refusalText(limitRefusals(summary, lab), input.name);
@@ -173,15 +171,8 @@ export function labVerdict(input: {
       title: "Weekly limit used up.",
       text: withHistory(weekly.resetAt === null ? "" : `Back ${whenText(weekly.resetAt)}.`),
     };
-  if (capacity === undefined)
-    return input.failed
-      ? {
-          chip: "Unavailable",
-          tone: "muted",
-          title: null,
-          text: "Limits couldn't be read just now.",
-        }
-      : null;
+  // Not read yet; one that will not come arrives from `summaryShown` as a failure.
+  if (capacity === undefined) return null;
   if (!capacity.ok)
     return {
       chip: "Unavailable",

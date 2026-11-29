@@ -80,8 +80,6 @@ export function enoughRows(
   capacity: Result<PoolCapacityHistory> | undefined,
   summary: PoolUsageSummaryResult | undefined,
   now: number,
-  /** The usage read failed, so the verdicts won't get a capacity answer to wait for. */
-  failed = false,
 ): EnoughRow[] {
   const labs = [...new Set(labAccounts(view, null).map((account) => account.provider))];
   return labs
@@ -144,7 +142,6 @@ export function enoughRows(
           weekly: weekly === null ? null : { ...weekly, unread },
           capacity,
           summary,
-          failed,
         }),
       };
     })

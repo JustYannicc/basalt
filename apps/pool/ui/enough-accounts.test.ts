@@ -160,7 +160,6 @@ const verdict = (
     name: "Claude",
     weekly: null,
     summary: summary([]),
-    failed: false,
     ...input,
   });
 
@@ -408,8 +407,6 @@ test("the verdict follows the capacity forecast and never invents a threshold", 
     [failed?.chip, failed?.text],
     ["Unavailable", "Limits couldn't be read just now."],
   );
-  // A failed usage read gets no capacity answer, so the verdict stops waiting for one.
-  assert.equal(verdict({ capacity: undefined, failed: true })?.chip, "Unavailable");
 });
 
 test("too little use states the forecast's own 30-day rule, and refusals come from history", () => {

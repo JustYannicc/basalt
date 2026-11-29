@@ -16,8 +16,9 @@ import {
   summaryController,
   summaryShown,
   type SummaryQuery,
-  type SummarySnapshot,
+  type SummaryParts,
 } from "../../apps/pool/ui/summary-controller.ts";
+import { noParts } from "../../apps/pool/ui/summary-draw.ts";
 import { defaultRange, rangeKey } from "../../apps/pool/ui/summary-model.ts";
 import type { PoolApi } from "../../apps/pool/ui/api.ts";
 
@@ -322,6 +323,60 @@ test("a reconnect reads once for missed heads and never for unchanged ones", asy
   await flush();
   assert.equal(seen.refreshes, 2, "missed heads: exactly one read");
   assert.equal(seen.applied.at(-1)?.accounts, "2");
+});
+
+test("a request made while the page is hidden reads on the handshake that shows it", async (t) => {
+  const { server, page, seen, watch } = setup(t);
+  await flush();
+  server.handshake();
+  await flush();
+  page.show(false);
+  await flush();
+  watch.request();
+  await flush();
+  assert.equal(seen.refreshes, 1, "a hidden page reads nothing");
+  page.show(true);
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(seen.refreshes, 2, "the request is still owed, though no head moved");
+});
+
+test("a read parked by hiding reads again on the handshake that shows the page", async (t) => {
+  const { server, page, seen, watch } = setup(t);
+  await flush();
+  server.handshake();
+  await flush();
+  // The read starts, and the page is hidden before it reads any data.
+  watch.request();
+  page.show(false);
+  await flush();
+  assert.equal(seen.rejected.length, 1, "parked by hiding");
+  page.show(true);
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(seen.refreshes, 3, "read again, though no head moved");
+  assert.equal(seen.applied.length, 2);
+});
+
+test("a read whose heads could not be read reads again on the next handshake", async (t) => {
+  const { server, seen, watch } = setup(t);
+  await flush();
+  server.handshake();
+  await flush();
+  server.state.currentFails = () => true;
+  watch.request();
+  await flush();
+  assert.equal(seen.rejected.length, 1, "the head route answered 503");
+  server.state.currentFails = () => false;
+  server.drop();
+  await flush();
+  t.mock.timers.tick(1_000);
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(seen.applied.length, 2, "read again, though no head moved");
 });
 
 test("revocation discards the in-flight body and ends the feed", async (t) => {
@@ -1526,11 +1581,10 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     red.push(`${kind} ${line}`);
   };
   let view: PoolState = initialPoolState;
-  let snapshot: SummarySnapshot | undefined;
+  let parts: SummaryParts = noParts;
   let reading: object | undefined;
-  let failed: { query: SummaryQuery; message: string } | undefined;
   /** What the page draws now, through the one function that decides it. */
-  const shownNow = () => summaryShown(query, snapshot, reading, failed);
+  const shownNow = () => summaryShown(query, parts, reading);
   const okValue = (value: unknown) => {
     const result = value as { ok?: boolean; value?: Partial<Truth> } | undefined;
     return result?.ok === true ? result.value : undefined;
@@ -1546,8 +1600,8 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   const summaries = summaryController({
     range: defaultRange,
     now: () => Date.now(),
-    setSnapshot: (update) => {
-      snapshot = typeof update === "function" ? update(snapshot) : update;
+    setParts: (next) => {
+      parts = next;
       const value = shownNow().state;
       // COHERENCE: capacity is never drawn beside usage read under other members or accounts.
       const capacity = authorityOf(okValue(value?.capacity));
@@ -1568,9 +1622,6 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     },
     setReading: (update) => {
       reading = typeof update === "function" ? update(reading) : update;
-    },
-    setFailed: (next) => {
-      failed = next;
     },
   });
   let query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
@@ -1921,3 +1972,123 @@ for (let start = 0; start < schedules.length; start += chunk) {
     assert.deepEqual(red.slice(0, 10), [], `${schedulesRed} of ${part.length} schedules red`);
   });
 }
+
+/**
+ * One open App tab for ten minutes with nobody using the pool: collection moves readings every
+ * 60 s, and Home's captures move usage every 150 s unless `quiet`. The fake pool keeps its own
+ * capacity rules: managers only, at a time no older than five minutes. Counts each body read and
+ * what capacity drew at the end; `GEN_IDLE=1` prints them.
+ */
+async function idleTab(t: TestContext, role: "manager" | "member", quiet = false) {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  for (const topic of ["membership", "apps", "pool-readings", "pool-samples", "pool-prices"])
+    server.heads.set(topic, "1");
+  const counts = { view: 0, summary: 0, personal: 0, capacity: 0 };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const api = {
+    changes: () => feed,
+    view: async (options: { saved?: boolean } = {}) => {
+      if (options.saved) return { ok: false, error: "no_saved_view", message: "none" };
+      counts.view++;
+      await sleep(1_000);
+      return { ok: true, value: { accounts: [], reading: { source: "live" } } };
+    },
+    summary: async (input: { from: string; to: string }) => {
+      counts.summary++;
+      await sleep(2_000);
+      if (role === "member") return { ok: false, error: "unauthorized", message: "Managers only" };
+      return {
+        ok: true,
+        value: {
+          ...input,
+          homeCapture: { completeHours: [], capturedAt: null },
+          requestsByHour: [],
+        },
+      };
+    },
+    personalOverview: async () => {
+      counts.personal++;
+      await sleep(1_000);
+      return { ok: true, value: {} };
+    },
+    capacity: async (_days: number, to: number) => {
+      counts.capacity++;
+      const asked = Date.now();
+      await sleep(500);
+      if (role === "member")
+        return {
+          ok: false,
+          error: "unauthorized",
+          message: "Only a pool manager can read capacity.",
+        };
+      if (to > asked || to < asked - 5 * 60_000)
+        return {
+          ok: false,
+          error: "invalid_query",
+          message: "Use the current overview read time.",
+        };
+      return { ok: true, value: { to, points: [] } };
+    },
+  } as unknown as PoolApi;
+  const views = poolViewController(api, () => {});
+  let parts: SummaryParts = noParts;
+  const summaries = summaryController({
+    range: defaultRange,
+    now: () => Date.now(),
+    setParts: (next) => {
+      parts = next;
+    },
+    setReading: () => {},
+  });
+  const query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
+  const stopView = views.start();
+  const stopSummary = summaries.start(query);
+  t.after(() => {
+    stopView();
+    stopSummary();
+  });
+  await flush();
+  server.handshake();
+  await flush();
+  // Ten minutes of moves, then 30 s for the last one's read.
+  for (let second = 1; second <= 630; second++) {
+    if (!quiet && second <= 600 && second % 150 === 0)
+      server.commit("pool-usage", String(Number(server.heads.get("pool-usage")) + 1));
+    if (second <= 600 && second % 60 === 0)
+      server.commit("pool-readings", String(Number(server.heads.get("pool-readings")) + 1));
+    if (second % 15 === 0) server.heartbeat();
+    t.mock.timers.tick(1_000);
+    await flush();
+  }
+  const capacity = summaryShown(query, parts, undefined).state?.capacity;
+  if (process.env.GEN_IDLE)
+    console.error(`IDLE ${role}${quiet ? " quiet" : ""} ${JSON.stringify(counts)}`);
+  return { counts, capacity };
+}
+
+test("an open App tab reads the summary once per usage change, and the view and capacity once per readings change", async (t) => {
+  for (const role of ["manager", "member"] as const) {
+    await t.test(role, async (run) => {
+      const { counts } = await idleTab(run, role);
+      // The first load reads each part once; then four usage moves and ten readings moves.
+      assert.equal(counts.view, 1 + 10, "the view follows readings, never usage");
+      assert.equal(counts.summary, 1 + 4, "one summary read per usage move");
+      if (role === "member") {
+        assert.equal(counts.personal, 1 + 4);
+        assert.equal(counts.capacity, 0, "a member's page draws no capacity and reads none");
+      }
+      // Capacity follows both, with at most one catch-up beside the summary per usage move.
+      else assert.ok(counts.capacity <= 1 + 10 + 4 + 4, `capacity read ${counts.capacity} times`);
+    });
+  }
+});
+
+test("on a pool nobody uses, capacity stays drawn: past four minutes a readings move reads the page again", async (t) => {
+  const { counts, capacity } = await idleTab(t, "manager", true);
+  assert.equal(capacity?.ok, true, "never refused for asking at an old time");
+  // Ten readings moves: capacity alone while the last load is under four minutes old, otherwise
+  // the whole page, which starts a new four minutes.
+  assert.ok(counts.summary <= 1 + 3, `summary read ${counts.summary} times`);
+  assert.ok(counts.capacity <= 1 + 10, `capacity read ${counts.capacity} times`);
+});
