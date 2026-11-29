@@ -3,9 +3,8 @@ import { ChangeReadRetry, type ChangeWatch } from "apps/client";
 import type { PoolView } from "../contract.ts";
 import { productName } from "../deployment.ts";
 import type { PoolApi } from "./api.ts";
+import { viewReads } from "./view-reads.ts";
 
-/** The view's accounts, providers, ownership and Home readings change only through these. */
-const topics = ["accounts", "apps", "membership", "session", "pool-readings"];
 const unreachable = `${productName} couldn't reach your pool. Try again.`;
 /** Newer data exists but no read of it could be confirmed; the last confirmed view stays. */
 export const unconfirmed =
@@ -23,10 +22,11 @@ interface PoolState {
 }
 
 /**
- * Only the first read of a mount may take the pool's retained view, so the page paints a labelled
- * saved view before the change stream handshakes; any other answer to that read is dropped. Every
- * later read is live, runs through the change feed after a handshake, a hint, a server deadline
- * or a person's retry, and is applied only once the feed accepts it. Nothing reads on a timer.
+ * Only the first read of a mount may take the pool's saved view, so the page paints a labelled
+ * saved view before the change stream handshakes; that read never reads Home, and any other
+ * answer to it is dropped. Every later read is live, runs through the change feed after a
+ * handshake, a hint, a server deadline or a person's retry, and is applied once its body is back
+ * with the heads read before it; moving heads read it again once they settle (`viewReads`).
  */
 export function usePool(api: PoolApi) {
   const [state, setState] = useState<PoolState>({ first: "pending", updating: false });
@@ -41,7 +41,8 @@ export function usePool(api: PoolApi) {
       if (fresh)
         setState((previous) => (previous.view ? { ...previous, updating: true } : previous));
       if (!fresh) {
-        const retained = await api.view();
+        // Only a saved view, so this read never reads Home; the live read follows the handshake.
+        const retained = await api.view({ saved: true });
         if (!mounted.current || id !== latest.current) return;
         // Only a labelled saved view may show before an accepted read.
         if (retained.ok && retained.value.reading?.source === "snapshot")
@@ -59,16 +60,16 @@ export function usePool(api: PoolApi) {
       } catch (error) {
         if (!mounted.current || id !== latest.current) return;
         // Keep the last accepted view, and say it may be behind.
-        if (!(error instanceof ChangeReadRetry)) return;
+        const reason = error instanceof ChangeReadRetry ? error.reason : undefined;
         // A read parked by hiding resumes after the foreground handshake; nothing failed.
-        if (error.reason === "hidden") {
+        if (reason === "hidden") {
           setState((previous) => ({ ...previous, updating: false }));
           return;
         }
         setState((previous) => ({
           ...previous,
           updating: false,
-          error: error.reason === "unavailable" ? unreachable : unconfirmed,
+          error: reason === "unavailable" ? unreachable : unconfirmed,
         }));
         return;
       }
@@ -89,7 +90,7 @@ export function usePool(api: PoolApi) {
     // The same ref object for this effect's lifetime; bumping it drops any read still in flight.
     const requests = latest;
     const current = api.changes().watch({
-      topics,
+      ...viewReads,
       refresh: () => load(true),
       revoked: () => {
         requests.current++;
