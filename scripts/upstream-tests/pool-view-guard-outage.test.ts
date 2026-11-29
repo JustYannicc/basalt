@@ -34,8 +34,9 @@ const view = (
   session: string,
   pool: (request: Request) => Promise<Response>,
   read: Effect.Effect<Schema.Json>,
+  input: Schema.Json = {},
 ) =>
-  withPoolViewCache(app, { name: "view", input: {} }, read).pipe(
+  withPoolViewCache(app, { name: "view", input }, read).pipe(
     Effect.provideService(GroupDatabase, Effect.succeed(sql)),
     Effect.provideService(CurrentUserId, "viewer-a"),
     Effect.provideService(CurrentOrganization, {
@@ -120,5 +121,23 @@ test("a view read while the revisions call failed is never stored", () =>
         "a read under answered, equal heads is reused",
       );
       assert.equal(reads, 2);
+    }),
+  ));
+
+test("the page's saved-only view skips the cache and its guard: no head read reaches the pool", () =>
+  fixture(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* registerPool(sql);
+      let asked = 0;
+      let reads = 0;
+      const pool = async () => {
+        asked++;
+        return new Response(null, { status: 500 });
+      };
+      const read = Effect.sync(() => ({ saved: ++reads }));
+      assert.deepEqual(yield* view(sql, "session-a", pool, read, { saved: true }), { saved: 1 });
+      assert.deepEqual(yield* view(sql, "session-a", pool, read, { saved: true }), { saved: 2 });
+      assert.equal(asked, 0, "the pool was never asked for heads");
     }),
   ));

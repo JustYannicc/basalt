@@ -16,6 +16,7 @@ import {
   useReset,
 } from "./account-actions.ts";
 import { publicHistory } from "./history-query.ts";
+import { viewRequest } from "./view-request.ts";
 export { publicHistory } from "./history-query.ts";
 import type { Computer, PoolChoice } from "./ui/computer-types.ts";
 
@@ -24,15 +25,16 @@ type Context = QueryContext<typeof requirements>;
 export const view = query(
   {
     description:
-      "This pool's accounts with their limit windows, reading freshness and banked resets, and its supported providers. Set fresh to await revalidation instead of returning the retained view.",
-    input: object({ fresh: boolean().optional() }),
+      "This pool's accounts with their limit windows, reading freshness and banked resets, and its supported providers. Set fresh to await revalidation instead of returning the retained view. Set saved to answer only from the retained view, without reading the pool's accounts: a pool with none saved answers no_saved_view.",
+    input: object({ fresh: boolean().optional(), saved: boolean().optional() }),
   },
-  async (ctx: Context, { fresh }): Promise<Result<PoolView>> => {
-    const [result, present] = await Promise.all([
-      control<PoolView>(ctx, fresh ? "/pool?fresh=true" : "/pool"),
-      readProviderAccountViews(ctx),
-    ]);
-    return result.ok ? { ok: true, value: present(result.value) } : result;
+  async (ctx: Context, { fresh, saved }): Promise<Result<PoolView>> => {
+    const request = viewRequest({ fresh, saved });
+    const presenting = request.providersBeside ? readProviderAccountViews(ctx) : undefined;
+    presenting?.catch(() => undefined);
+    const result = await control<PoolView>(ctx, request.path);
+    if (!result.ok) return result;
+    return { ok: true, value: (await (presenting ?? readProviderAccountViews(ctx)))(result.value) };
   },
 );
 
