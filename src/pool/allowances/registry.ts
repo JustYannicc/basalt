@@ -47,8 +47,9 @@ interface SourceState {
   entries: readonly PlanAllowance[];
   /**
    * The rows this source last stated, kept through a refused fetch or an answer that does not
-   * parse. Read only to tell whether a row that arrives already expired is a value the source
-   * already held, so one bad answer does not end it. A good answer replaces it.
+   * parse. Read to tell whether a row that arrives already expired is a value the source already
+   * held, so one bad answer does not end it, and to give that value back its revision. A good
+   * answer replaces it.
    */
   held?: readonly PlanAllowance[];
 }
@@ -203,8 +204,9 @@ export class PlanAllowances {
             parse(bodies).map(async (entry) => ({
               ...entry,
               sourceId: id,
-              // The deciding row's revision first; then a key this source never stated keeps the
-              // seed's revision for the same value, whichever source the seed row came from.
+              // The deciding row's revision first; then the same value's revision from this source's
+              // rows or what it last stated; then a key this source never stated keeps the seed's
+              // revision for the same value, whichever source the seed row came from.
               revision:
                 decidedBy(entry) ??
                 [
@@ -288,9 +290,10 @@ export class PlanAllowances {
   }
   /**
    * Reports plans whose last usable row expires within the lead, or expired less than a day ago,
-   * at most once per UTC day, so a source that stopped re-checking is fixed before its value
-   * goes stale. The day counts only once the report was delivered. A refused report waits for Sentry's own retry time, or the
-   * registry's retry cadence, so neither the send nor this read repeats on every upkeep pass.
+   * at most once per UTC day, so a source that stopped re-checking is fixed before its value goes
+   * stale. The day counts only once the report was delivered. A refused report waits for Sentry's
+   * own retry time, or the registry's retry cadence, so neither the send nor this read repeats on
+   * every upkeep pass.
    */
   async reportExpiring(
     report: (rows: readonly ExpiringAllowance[]) => Promise<ReportDelivery>,

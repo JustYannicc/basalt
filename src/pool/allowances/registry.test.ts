@@ -683,5 +683,16 @@ test("state stored before rows were remembered keeps live rows as held, and neve
       await registry.refresh();
     }
     assert.equal((await promax(registry, clock)).known, stored === "live", `stored ${stored}`);
+    // The unlimited 5-hour row too: a revoked one keeps unlimited and no size, so only its
+    // verification tells it apart, and it must not come back as held.
+    const session = (await registry.read()).entries.find(
+      (entry) =>
+        entry.sourceId === "dataset" && entry.plan === "promax" && entry.windowSeconds === 18_000,
+    );
+    assert.equal(
+      session?.verification,
+      stored === "live" ? "reported" : "unknown",
+      `5-hour, stored ${stored}`,
+    );
   }
 });
