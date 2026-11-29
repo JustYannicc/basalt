@@ -22,6 +22,8 @@ import {
 import { RuntimeEndpoint } from "./endpoint.ts";
 import type { NativeMembershipPolicy } from "../membership-contract.ts";
 import { RuntimeDistance } from "../runtime-distance.ts";
+import { decodeCpuLastMinute } from "../runtime-health.ts";
+import { decodeReadySignals } from "../runtime-ready-signals.ts";
 
 export interface RuntimeStub {
   fetch(request: Request): Promise<Response>;
@@ -43,6 +45,9 @@ const Health = Schema.Struct({
   ),
   // An older runtime omits it; a malformed one is dropped below rather than failing the read.
   database: Schema.optional(Schema.Unknown),
+  // Likewise: what the container said about its recent past, re-read with the closed decoders.
+  ready: Schema.optional(Schema.Unknown),
+  cpuLastMinute: Schema.optional(Schema.Unknown),
 });
 const distance = (value: unknown) => {
   const decoded = Schema.decodeUnknownOption(RuntimeDistance)(value);
@@ -137,7 +142,15 @@ export class BoundSlotDriver implements SlotDriver {
       if (policyLeaseUntil <= performance.now())
         // The remaining lease, as before, so the failure record's fields keep their meaning.
         throw new HealthLeaseElapsed(Math.round(roundTripMs), health.leaseMs);
-      return { identity: health.identity, policyLeaseUntil, ...distance(health.database) };
+      const ready = decodeReadySignals(health.ready);
+      const cpuLastMinute = decodeCpuLastMinute(health.cpuLastMinute);
+      return {
+        identity: health.identity,
+        policyLeaseUntil,
+        ...distance(health.database),
+        ...(ready ? { ready } : {}),
+        ...(cpuLastMinute ? { cpuLastMinute } : {}),
+      };
     } catch (error) {
       failEndpointResponse(response, error);
       throw error;

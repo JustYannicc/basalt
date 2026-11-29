@@ -393,6 +393,8 @@ export class RuntimeEndpoint {
       // The whole grant, so the caller counts its own send as the start and the read only once.
       ...(status.policyLeaseMs ? { grantMs: status.policyLeaseMs } : {}),
       ...(status.database ? { database: status.database } : {}),
+      ...(status.ready ? { ready: status.ready } : {}),
+      ...(status.cpuLastMinute ? { cpuLastMinute: status.cpuLastMinute } : {}),
     };
   }
   /** The answer is this record's boot and launch, whatever its lease. */

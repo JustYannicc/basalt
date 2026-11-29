@@ -63,6 +63,7 @@ function poolStatus(
   const database = readinessDistance(status);
   const ready = readySignals(status);
   const refreshing = refreshInFlight(status);
+  const cpu = cpuLastMinute(status);
   return {
     boot_id: status.boot_id,
     started_at: status.started_at,
@@ -80,6 +81,7 @@ function poolStatus(
     ...("resume" in status && status.resume === "v1" ? { resume: "v1" as const } : {}),
     ...(ready ? { ready } : {}),
     ...(refreshing !== undefined ? { refreshInFlight: refreshing } : {}),
+    ...(cpu ? { cpuLastMinute: cpu } : {}),
   };
 }
 
@@ -92,6 +94,50 @@ export function refreshInFlight(body: unknown) {
   if (typeof body !== "object" || body === null || !("refresh_in_flight" in body)) return undefined;
   const count = body.refresh_in_flight;
   return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
+/**
+ * The parts of a cell's last complete minute it reports: CPU in milliseconds per process and for its
+ * cgroup, host steal over `cpus`, traffic off the loopback, and the window's wall time and number.
+ */
+const cpuParts = [
+  "home_ms",
+  "node_ms",
+  "resume_ms",
+  "supervisor_ms",
+  "other_ms",
+  "cgroup_user_ms",
+  "cgroup_system_ms",
+  "steal_ms",
+  "cpus",
+  "net_rx_bytes",
+  "net_rx_packets",
+  "net_tx_bytes",
+  "net_tx_packets",
+  "wall_ms",
+  "window",
+] as const;
+export type CpuLastMinute = Readonly<Partial<Record<(typeof cpuParts)[number], number>>>;
+
+/**
+ * The cell's `cpu_last_minute`, absent on images that don't report it. It crosses a trust
+ * boundary, so only the names above are kept and logged, and a name it sends with anything but a
+ * non-negative integer voids the whole reading; a name it adds later is left out.
+ */
+export function cpuLastMinute(body: unknown): CpuLastMinute | undefined {
+  if (typeof body !== "object" || body === null || !("cpu_last_minute" in body)) return undefined;
+  return decodeCpuLastMinute(body.cpu_last_minute);
+}
+/** The same reading as a value, such as a copy of it that crossed a binding. */
+export function decodeCpuLastMinute(value: unknown): CpuLastMinute | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const reading: Partial<Record<(typeof cpuParts)[number], number>> = {};
+  for (const name of cpuParts) {
+    if (!Object.hasOwn(value, name)) continue;
+    const count: unknown = Reflect.get(value, name);
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return undefined;
+    reading[name] = count;
+  }
+  return Object.keys(reading).length ? reading : undefined;
 }
 // Keeps the refusal's identity, as its ready signals do, so existing refusal handling is unchanged.
 const refusedRefresh = new WeakMap<object, number>();

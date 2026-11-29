@@ -56,6 +56,7 @@ const Row = Schema.Struct({
 });
 type Row = typeof Row.Type;
 export type FleetRow = Row;
+type Capacity = number | ((row: Row) => number);
 export type QuarantineReason = (typeof quarantineReasons)[number];
 const Ledger = Schema.Array(Row);
 const key = "runtime-fleet-v1:resources";
@@ -408,26 +409,33 @@ export class RuntimeFleetState {
     return Schema.decodeUnknownSync(Count)((await this.storage.get(primaryKey)) ?? 0);
   }
   acquire(
-    capacity: number,
+    capacity: Capacity,
     primary?: undefined,
     placement?: FleetPlacement,
     fenced?: (identity: SlotIdentity) => boolean,
   ): Promise<RuntimeReservation>;
   acquire(
-    capacity: number,
+    capacity: Capacity,
     primary: PrimaryRoute,
     placement?: FleetPlacement,
     fenced?: (identity: SlotIdentity) => boolean,
   ): Promise<RuntimeReservation | PrimaryReservation>;
-  /** `fenced` is the controller's local fence, for a read not yet in the durable row. */
+  /**
+   * `capacity` is the calls a row may hold, the same for each row or each row's own. `fenced` is
+   * the controller's local fence, for a read not yet in the durable row.
+   */
   async acquire(
-    capacity: number,
+    capacity: Capacity,
     primary?: PrimaryRoute,
     placement?: FleetPlacement,
     fenced?: (identity: SlotIdentity) => boolean,
   ): Promise<RuntimeReservation | PrimaryReservation> {
-    if (!Number.isSafeInteger(capacity) || capacity < 1)
-      throw new Error("Invalid measured runtime capacity");
+    const valid = (value: number) => {
+      if (!Number.isSafeInteger(value) || value < 1)
+        throw new Error("Invalid measured runtime capacity");
+      return value;
+    };
+    const holds = typeof capacity === "number" ? (valid(capacity), () => capacity) : capacity;
     const selected = await this.change<
       { kind: "runtime"; identity: SlotIdentity } | { kind: "primary"; alone: boolean }
     >(async (rows, transaction) => {
@@ -439,7 +447,7 @@ export class RuntimeFleetState {
             row.phase === "ready" &&
             row.suspect === undefined &&
             !(row.identity && fenced?.(row.identity)) &&
-            row.active < capacity,
+            row.active < valid(holds(row)),
         )
         .sort(
           (left, right) =>

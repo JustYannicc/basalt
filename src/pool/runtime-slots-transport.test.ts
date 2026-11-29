@@ -178,6 +178,24 @@ test("the recovery and adoption read counts the grant once, as the health read d
   assert.ok(health.policyLeaseUntil > performance.now());
 });
 
+test("the health read carries the cell's signals and CPU reading across the binding, and drops what isn't closed", async () => {
+  const identity = slotIdentity("candidate");
+  const reading = (body: Record<string, unknown>) =>
+    new BoundSlotDriver(() => ({
+      fetch: async () => Response.json({ identity, leaseMs: 1_000, ...body }),
+    })).health(identity, AbortSignal.timeout(5_000));
+  const ready = { flips: 2, lapses: 0, stalls: null };
+  const cpu = { home_ms: 21_000, window: 3 };
+  const carried = await reading({ ready, cpuLastMinute: cpu });
+  assert.deepEqual(carried.ready, ready);
+  assert.deepEqual(carried.cpuLastMinute, cpu);
+  const older = await reading({});
+  assert.equal("ready" in older || "cpuLastMinute" in older, false);
+  const malformed = await reading({ ready: "degraded", cpuLastMinute: { home_ms: -1 } });
+  assert.equal("ready" in malformed || "cpuLastMinute" in malformed, false);
+  assert.deepEqual(malformed.identity, identity);
+});
+
 test("an older endpoint's answer without its grant is counted from its remaining lease, as before", async () => {
   const identity = slotIdentity("candidate");
   const begun = performance.now();
