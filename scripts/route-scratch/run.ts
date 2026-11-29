@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 import { defaultIdleMs, runChecks } from "./checks.ts";
 import { scratchAccount } from "./cloudflare.ts";
-import { cutDeploy, exitDestroy, exitRun, exitStage, pageCounter } from "./exit-run.ts";
+import { cutDeploy, exitDestroy, exitRun, exitStage, pageGuard } from "./exit-run.ts";
 import { operate, publicFailure } from "./operate.ts";
 import { guard, type Stage } from "./settings.ts";
 import { runStack, StackCut, teardownBudgetMs } from "./stack-child.ts";
@@ -76,26 +76,25 @@ if (import.meta.main) {
     // The release entry's child inherits this environment, so the stack reads its inputs there.
     if (exit) Object.assign(process.env, exit.stackEnv);
     const stack = releaseStack(cloud);
-    // Stage 2's inventories count their pages against the account its run step was measured for.
-    const pages = exit && mode === "run" ? pageCounter(globalThis.fetch) : undefined;
-    // Made when the operation starts, so a destroy's deadline counts from then.
-    const account = () =>
+    const log = (line: string) => console.log(line);
+    // Stage 2's run step reads no more of the account than its run step was measured for.
+    const fetcher = exit && mode === "run" ? pageGuard(globalThis.fetch, log) : undefined;
+    const account = (deadline?: number) =>
       scratchAccount(
         {
           accountId,
           token,
-          ...(mode === "destroy" ? { deadline: Date.now() + teardownBudgetMs } : {}),
-          ...(pages ? { fetcher: pages.fetcher } : {}),
+          ...(deadline === undefined ? {} : { deadline }),
+          ...(fetcher ? { fetcher } : {}),
         },
         stage,
       );
     try {
-      const log = (line: string) => console.log(line);
       const passed =
         exit && mode === "destroy"
           ? await exitDestroy({ exit, account, stack: operationStack(stack, true), log })
           : await operate(stage, mode, {
-              account: account(),
+              account: account(mode === "destroy" ? Date.now() + teardownBudgetMs : undefined),
               stack: operationStack(stack, exit !== undefined),
               checks: (origin, key) =>
                 exit?.prepared
@@ -114,7 +113,6 @@ if (import.meta.main) {
             });
       if (!passed) process.exitCode = 1;
     } finally {
-      if (pages) console.log(pages.line());
       await exit?.prepared?.authority.remove();
     }
   } catch (error) {

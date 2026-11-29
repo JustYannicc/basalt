@@ -21,7 +21,7 @@ import {
 import { exitSchedule, kindOf } from "./exit-checks.ts";
 import { operate, type OperateDependencies } from "./operate.ts";
 import type { ScratchAccount } from "./cloudflare.ts";
-import { StackCut } from "./stack-child.ts";
+import { StackCut, teardownBudgetMs } from "./stack-child.ts";
 import { gatewayImageContext } from "./gateway-image.ts";
 import { recordedMachines } from "./machine-ids.ts";
 import { scratchMachine, type ScratchMachine } from "./machine/admin.ts";
@@ -269,14 +269,15 @@ export const teardownMs = 200_000;
  * operate's inventories and the stage's origin, Boat's find, policy and last stop-time read.
  * Measured in `worst-case.test.ts`, with the account it assumes.
  */
-export const accountReadsMs = 450_000;
+export const accountReadsMs = 570_000;
 
 /**
- * The account `accountReadsMs` is measured against: each account-wide list (applications, Durable
- * Object namespaces, Worker scripts, 100 a page) at most `listPages` pages, and each of this
- * stage's image repositories' tag lists at most `tagPages` pages. The run prints what each took.
+ * The account `accountReadsMs` is measured against, and the most stage 2's run step reads: each
+ * account-wide list (applications, Durable Object namespaces, Worker scripts, 100 a page) at most
+ * `listPages` pages, and each of this stage's image repositories' tag lists at most `tagPages`
+ * (the registry ends a list with an empty, linked page). `pageGuard` holds the run to it.
  */
-export const inventoryAssumption = { listPages: 2, tagPages: 2 } as const;
+export const inventoryAssumption = { listPages: 2, tagPages: 3 } as const;
 
 const listKinds = [
   ["applications", /\/containers\/applications$/u],
@@ -284,39 +285,80 @@ const listKinds = [
   ["scripts", /\/workers\/scripts$/u],
 ] as const;
 
+/** An inventory that would read past `inventoryAssumption`: the run step's measurement no longer holds. */
+export const inventoryOutgrown = "route_scratch_inventory_outgrew_its_measurement";
+
 /**
- * A fetch that counts the pages the stage's inventories read: the most pages one account-wide list
- * of each kind took, and the most one tag list took, so a run shows when the account has outgrown
- * `inventoryAssumption`. Counts only reach the line: no URL, name or id.
+ * A fetch that holds the stage's inventories to `inventoryAssumption`: a list page or a tag page
+ * past it is refused before it is sent, with a fixed line naming the list, so the run step ends red
+ * rather than running past what it was measured for. As each list ends, its pages print, so a step
+ * cut later still shows how far the account had grown. Counts and list kinds only: no URL or name.
  */
-export function pageCounter(fetch: typeof globalThis.fetch) {
-  const most: Record<string, number> = { applications: 0, namespaces: 0, scripts: 0, tags: 0 };
+export function pageGuard(fetch: typeof globalThis.fetch, log: (line: string) => void) {
+  const { listPages, tagPages } = inventoryAssumption;
   // Per repository: two repositories' tag lists may be read side by side.
   const tagPagesNow = new Map<string, number>();
-  const counted = (async (input: string | URL | Request, init?: RequestInit) => {
+  const refuse = (list: string) => {
+    log(JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list }));
+    return Promise.reject(new Error(inventoryOutgrown));
+  };
+  return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const page = Number(url.searchParams.get("page") ?? "");
-    for (const [kind, path] of listKinds)
-      if (path.test(url.pathname) && Number.isInteger(page))
-        most[kind] = Math.max(most[kind] ?? 0, page);
+    const kind = listKinds.find(([, path]) => path.test(url.pathname))?.[0];
+    const listed = kind !== undefined && Number.isInteger(page) && page >= 1;
+    if (listed && page > listPages) return refuse(kind);
+    let tagPage: number | undefined;
     if (url.pathname.endsWith("/tags/list")) {
       // A tag list's first page asks by size only; each later one carries the registry's cursor.
       const later = url.searchParams.has("last") || url.searchParams.has("cursor");
-      const pages = later ? (tagPagesNow.get(url.pathname) ?? 0) + 1 : 1;
-      tagPagesNow.set(url.pathname, pages);
-      most.tags = Math.max(most.tags ?? 0, pages);
+      tagPage = later ? (tagPagesNow.get(url.pathname) ?? 0) + 1 : 1;
+      tagPagesNow.set(url.pathname, tagPage);
+      if (tagPage > tagPages) return refuse("tags");
     }
-    return fetch(input, init);
+    const answer = await fetch(input, init);
+    if (listed) {
+      const body = (await answer
+        .clone()
+        .json()
+        .catch(() => undefined)) as
+        | { result?: unknown; result_info?: { total_pages?: unknown } }
+        | undefined;
+      const total = body?.result_info?.total_pages;
+      const rows = Array.isArray(body?.result) ? body.result.length : 0;
+      if (typeof total === "number" ? page >= total : rows < 100)
+        log(
+          JSON.stringify({
+            fact: "an inventory list's pages",
+            list: kind,
+            pages: page,
+            allowed: listPages,
+          }),
+        );
+    }
+    // A tag list ends on a page with no next link, or on an empty one, which the registry still
+    // links on from.
+    const emptyTags = async () => {
+      const page = (await answer
+        .clone()
+        .json()
+        .catch(() => undefined)) as { tags?: unknown } | undefined;
+      return Array.isArray(page?.tags) && page.tags.length === 0;
+    };
+    if (
+      tagPage !== undefined &&
+      (!/rel="?next"?/u.test(answer.headers.get("link") ?? "") || (await emptyTags()))
+    )
+      log(
+        JSON.stringify({
+          fact: "an inventory list's pages",
+          list: "tags",
+          pages: tagPage,
+          allowed: tagPages,
+        }),
+      );
+    return answer;
   }) as typeof globalThis.fetch;
-  return {
-    fetcher: counted,
-    line: () =>
-      JSON.stringify({
-        fact: "the pages each inventory list took",
-        ...most,
-        assumed: inventoryAssumption,
-      }),
-  };
 }
 
 /**
@@ -404,13 +446,9 @@ export async function endOfRun({
 export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: ExitRunInput) {
   // The signed envelopes and the sign-in flow go to the scratch stage's own Worker only.
   assertScratchOrigin(origin);
-  const found = await boat.findByName(name);
-  if (!found || !found.address) throw new Error("route_scratch_machine_missing");
+  const found = await machineBefore(boat, name, log);
   const machine = scratchMachine(boat, found.sandboxId, { echoPort });
   const address = Redacted.make(found.address);
-  // Only the probe's machine is held to the policy; this one's is reported, so a policy Boat has
-  // not applied yet shows as itself rather than as a failed setup or route.
-  log(JSON.stringify(policyFact(await boat.networkPolicy(found.sandboxId).catch(() => undefined))));
   const client = stageClient(origin, key, { address: Redacted.value(address), port: echoPort });
   let firstStop: unknown;
   const capped = async () => {
@@ -435,18 +473,43 @@ export async function exitRun({ origin, key, boat, name, stage, log, idleMs }: E
         ),
     );
   } finally {
-    // Whether the run's own commands moved Boat's stop time: evidence for what renews the cap.
-    const last = await boat.read(found.sandboxId).then(
-      (record) => record?.archiveAfter,
-      () => undefined,
-    );
-    log(
-      JSON.stringify({
-        fact: "Boat's stop time for the machine, since setup",
-        moved: stopMoved(firstStop, last),
-      }),
-    );
+    await stopTimeAfter(boat, found.sandboxId, firstStop, log);
   }
+}
+
+/**
+ * exitRun's reads of Boat before its schedule: this run's machine by name, then its network
+ * policy as a fact. Only the probe's machine is held to the policy; this one's is reported, so a
+ * policy Boat has not applied yet shows as itself rather than as a failed setup or route.
+ */
+export async function machineBefore(
+  boat: Pick<BoatClient, "findByName" | "networkPolicy">,
+  name: string,
+  log: (line: string) => void,
+) {
+  const found = await boat.findByName(name);
+  if (!found || !found.address) throw new Error("route_scratch_machine_missing");
+  log(JSON.stringify(policyFact(await boat.networkPolicy(found.sandboxId).catch(() => undefined))));
+  return found;
+}
+
+/** exitRun's read after its schedule: whether the run's own commands moved Boat's stop time. */
+export async function stopTimeAfter(
+  boat: Pick<BoatClient, "read">,
+  sandboxId: string,
+  firstStop: unknown,
+  log: (line: string) => void,
+) {
+  const last = await boat.read(sandboxId).then(
+    (record) => record?.archiveAfter,
+    () => undefined,
+  );
+  log(
+    JSON.stringify({
+      fact: "Boat's stop time for the machine, since setup",
+      moved: stopMoved(firstStop, last),
+    }),
+  );
 }
 
 /** The machine's network policy as a log fact: Boat's own enum values only, nothing else. */
@@ -477,18 +540,21 @@ export async function exitDestroy({
   account,
   stack,
   log,
+  now,
 }: {
   readonly exit: Pick<
     NonNullable<Awaited<ReturnType<typeof exitStage>>>,
     "reachedByDestroy" | "outside"
   >;
-  readonly account: () => ScratchAccount;
+  /** The stage's account with the destroy's deadline, set here once the state read is done. */
+  readonly account: (deadline: number) => ScratchAccount;
   readonly stack: OperateDependencies["stack"];
   readonly log: (line: string) => void;
+  readonly now?: () => number;
 }) {
   await exit.reachedByDestroy(log);
   return operate("test-route-scratch-2", "destroy", {
-    account: account(),
+    account: account((now ?? Date.now)() + teardownBudgetMs),
     stack,
     checks: async () => {
       throw new Error("a destroy runs no checks");
@@ -576,18 +642,13 @@ export async function exitStage(
         const own = await ownRecord();
         return own !== undefined && (await boat.ownMachine(own)) !== undefined;
       },
+      // At most one delete: this run's machine by name, or by its recorded id when the list
+      // doesn't show it. A second machine under the same name is the final sweep's, by id.
       remove: async () => {
         const found = await boat.findByName(name);
-        if (found) await boat.remove(found.sandboxId);
-        // The same machine is never deleted twice, even when a read by id disagrees with the
-        // delete's own read-back.
+        if (found) return boat.remove(found.sandboxId);
         const own = await ownRecord();
-        if (
-          own !== undefined &&
-          own !== found?.sandboxId &&
-          (await boat.ownMachine(own)) !== undefined
-        )
-          await boat.remove(own);
+        if (own !== undefined && (await boat.ownMachine(own)) !== undefined) await boat.remove(own);
       },
     },
   };

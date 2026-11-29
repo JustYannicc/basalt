@@ -126,10 +126,10 @@ test("every limit is exitRunLimits: the run step holds its worst case, and Boat'
   // The most a Boat trial allows, so the run doesn't depend on the plan.
   assert.ok(exitRunLimits.lifetime <= 120);
   // What the destroy and the sweeps take is measured, not summed: worst-case.test.ts.
-  // Every step's limit fits the job's; steps without one are the job's few seconds of setup.
-  assert.ok(
-    steps.reduce((sum, step) => sum + (step["timeout-minutes"] ?? 0), 0) <= exitRunLimits.job,
-  );
+  // The job's limit is above every step's together, so the job never cuts a step that is inside its
+  // own limit; steps without one are the job's few seconds of setup.
+  const stepsTogether = steps.reduce((sum, step) => sum + (step["timeout-minutes"] ?? 0), 0);
+  assert.ok(stepsTogether < exitRunLimits.job, `${stepsTogether} against ${exitRunLimits.job}`);
   for (const step of steps.filter((step) => /^(node|npm) /u.test(step.run ?? "")))
     assert.ok(step["timeout-minutes"] !== undefined, step.name ?? step.run ?? "a step");
 });

@@ -20,15 +20,19 @@ import {
   exitDestroy,
   exitStage,
   inventoryAssumption,
-  pageCounter,
+  inventoryOutgrown,
+  machineBefore,
+  pageGuard,
+  stopTimeAfter,
   teardownMs,
 } from "./exit-run.ts";
 import { scratchMachine } from "./machine/admin.ts";
 import { recordMachine } from "./machine-ids.ts";
+import { operate } from "./operate.ts";
 import { operationStack } from "./run.ts";
-import { applicationNames, machineName, stepStartAllowanceMs } from "./settings.ts";
+import { applicationNames, machineName, stepStartAllowanceMs, workerName } from "./settings.ts";
 import { REQUEST_TIMEOUT_MS } from "./stage-api.mjs";
-import { StackCut, teardownBudgetMs } from "./stack-child.ts";
+import { StackCut } from "./stack-child.ts";
 import { sweepBoat, sweepStep } from "./sweep.ts";
 import { slowBoat, eventClock, virtualClock, type SlowMachine } from "./test/slow-boat.ts";
 import { application, fakeAccount, namespace, script } from "./test/stage-account.mjs";
@@ -88,23 +92,20 @@ async function measureDestroy(machines: readonly SlowMachine[]) {
     const lines: string[] = [];
     const log = (line: string) => lines.push(line);
     const untilDeadline = (at: number) => clock.wait(Math.max(0, at - clock.now()));
-    // The account the run makes when the destroy starts: its teardown runs right up to its deadline.
-    const account = (): ScratchAccount => {
-      const deadline = clock.now() + teardownBudgetMs;
-      return {
-        deadline,
-        inventory: async () => {
-          throw new Error("no inventory in a destroy");
-        },
-        origin: async () => {
-          throw new Error("no origin in a destroy");
-        },
-        destroy: async () => {
-          await untilDeadline(deadline);
-          throw new TeardownStopped(new Error("stopped at its deadline"), {});
-        },
-      };
-    };
+    // The account the run makes with the deadline exitDestroy sets: its teardown runs right up to it.
+    const account = (deadline: number): ScratchAccount => ({
+      deadline,
+      inventory: async () => {
+        throw new Error("no inventory in a destroy");
+      },
+      origin: async () => {
+        throw new Error("no origin in a destroy");
+      },
+      destroy: async () => {
+        await untilDeadline(deadline);
+        throw new TeardownStopped(new Error("stopped at its deadline"), {});
+      },
+    });
     const started = clock.now();
     // The destroy branch the run calls, with the stack the run hands it.
     await exitDestroy({
@@ -115,6 +116,7 @@ async function measureDestroy(machines: readonly SlowMachine[]) {
         throw new StackCut();
       }, true),
       log,
+      now: clock.now,
     }).catch(() => undefined);
     return { ms: clock.now() - started, deleted: boat.deleted, lines };
   });
@@ -148,6 +150,18 @@ test("the destroy's measured worst case fits its step, whichever way this run's 
   }
 });
 
+test("two machines under this run's name: the destroy deletes one and leaves the other to the final sweep", async (t) => {
+  // Two creates of one name that Boat both accepted: the list shows one, the record holds the other.
+  const listed = machine("bx_run00001", runName, "running", true);
+  const recordedOnly = machine("bx_run00002", runName, "archived", false);
+  const { ms, deleted } = await measureDestroy([probe("running", true), recordedOnly, listed]);
+  t.diagnostic(
+    `destroy, two machines under one name: ${ms / 1000} s measured, limit ${destroyLimit / 1000} s`,
+  );
+  assert.deepEqual(deleted, ["bx_run00001"], "one delete: the one the list shows");
+  assert.ok(ms + stepStartAllowanceMs <= destroyLimit);
+});
+
 test("with only the probe's machine on record, the destroy names nothing and leaves it to the sweep", async () => {
   const { deleted, lines } = await measureDestroy([probe("running", true)]);
   assert.deepEqual(deleted, []);
@@ -178,19 +192,46 @@ async function measureSweep(machines: readonly SlowMachine[], recorded: readonly
  * as that first delete's time moves across the range, the stuck delete after it starts ever nearer
  * the sweep's edge, so the range finds the latest one can start and the longest the step can take.
  */
-const population = (takesMs: number) => [
+const population = (takesMs: Moving) => [
   machine("bx_shift001", machineName("59", "1"), "running", true, { deletes: takesMs }),
   ...Array.from({ length: 5 }, (_, index) =>
     machine(`bx_stuck00${index}`, machineName(String(70 + index), "1"), "running", true),
   ),
 ];
-/** Every delete duration from instant to the slowest the client allows, two seconds apart. */
-const durations = Array.from(
-  { length: Math.floor(deleteRoomMs / 2_000) + 1 },
-  (_, index) => index * 2_000,
-);
+type Moving = number | "stuck";
+/** Every delete duration from instant to the slowest the client allows, two seconds apart, then stuck. */
+const durations: readonly Moving[] = [
+  ...Array.from({ length: Math.floor(deleteRoomMs / 2_000) + 1 }, (_, index) => index * 2_000),
+  "stuck",
+];
+const probeMachine = (deletes: Moving, id = "bx_probe0001") =>
+  machine(id, `${probeName}${id === "bx_probe0001" ? "" : "-again"}`, "archived", false, {
+    deletes,
+  });
+const runMachine = (deletes: Moving) =>
+  machine("bx_run00001", runName, "running", true, { deletes });
 
-test("every sweep step's worst case, measured across every delete duration, fits its limit", async (t) => {
+/**
+ * What the final sweep may find of this job: its two machines with the probe's time moving, both
+ * stuck, both already gone, or a third recorded machine (a probe created twice) on top.
+ */
+const finalSweepCases = (moving: Moving) => [
+  {
+    held: [probeMachine(moving), runMachine("stuck")],
+    recorded: [probeMachine(moving), runMachine("stuck")],
+  },
+  {
+    held: [probeMachine("stuck"), runMachine("stuck")],
+    recorded: [probeMachine("stuck"), runMachine("stuck")],
+  },
+  { held: [], recorded: [probeMachine(moving), runMachine(moving)] },
+  {
+    held: [probeMachine(moving), runMachine("stuck"), probeMachine("stuck", "bx_probe0002")],
+    recorded: [probeMachine(moving), runMachine("stuck"), probeMachine("stuck", "bx_probe0002")],
+  },
+];
+
+test("every sweep step's worst case, measured across every delete duration and what this job left, fits its limit", async (t) => {
   for (const [label, limit, withJob] of [
     ["the final sweep", limitMs("stage-2", sweepStepName), true],
     [
@@ -201,25 +242,21 @@ test("every sweep step's worst case, measured across every delete duration, fits
     ["the daily sweep", limitMs("boat-sweep", sweepStepName), false],
   ] as const) {
     let worst = 0;
-    for (const takesMs of durations) {
-      // This job's own machines go first, by id: the probe's is the one whose time moves.
-      const job = withJob
-        ? [
-            machine("bx_probe0001", probeName, "archived", false, { deletes: takesMs }),
-            machine("bx_run00001", runName, "running", true),
-          ]
-        : [];
-      const { ms, clean } = await measureSweep([...job, ...population(takesMs)], job);
-      worst = Math.max(worst, ms);
-      assert.equal(
-        clean,
-        false,
-        `${label}, deletes of ${takesMs} ms: the stuck machines read as left`,
-      );
-    }
-    t.diagnostic(
-      `${label}: ${worst / 1000} s at worst over ${durations.length} delete durations, limit ${limit / 1000} s`,
-    );
+    let runs = 0;
+    for (const moving of durations)
+      for (const { held, recorded } of withJob
+        ? finalSweepCases(moving)
+        : [{ held: [], recorded: [] }]) {
+        const { ms, clean } = await measureSweep([...held, ...population(moving)], recorded);
+        worst = Math.max(worst, ms);
+        runs += 1;
+        assert.equal(
+          clean,
+          false,
+          `${label}, delete ${String(moving)}: the stuck machines read as left`,
+        );
+      }
+    t.diagnostic(`${label}: ${worst / 1000} s at worst over ${runs} runs, limit ${limit / 1000} s`);
     assert.ok(
       worst + stepStartAllowanceMs <= limit,
       `${label}: ${(worst + stepStartAllowanceMs) / 60_000} minutes against ${limit / 60_000}`,
@@ -323,21 +360,26 @@ const accountRows = {
     script(`basalt-production-worker-${index}`),
   ),
 };
-// A tag, its index and its platform manifest, then artifacts to one entry past the pages before the
-// last.
-const artifacts = Array.from({ length: (tagPages - 1) * 5 + 1 - 3 }, (_, index) => ({
+// A tag, its index and its platform manifest, then artifacts to one entry past the full pages; the
+// registry's empty, linked last page makes the last of `tagPages`.
+const artifacts = Array.from({ length: (tagPages - 2) * 5 + 1 - 3 }, (_, index) => ({
   digest: `sha256:${String(index + 1).padStart(64, "0")}`,
   type: "application/vnd.in-toto+json",
 }));
 
-test("the reads around the run step's schedule, every page and request at its cap, fit what the run step's sum allows them", async (t) => {
-  const clock = eventClock();
+/** The stage's account as the run step reads it, slowed to every request's cap on `clock`. */
+function slowAccount(
+  clock: ReturnType<typeof eventClock>,
+  rows: typeof accountRows,
+  registryArtifacts = artifacts,
+) {
   const cloudflare = fakeAccount({
-    live: accountRows,
+    live: rows,
     tags: Object.fromEntries(
       applicationNames("test-route-scratch-2").map((name) => [`acct/${name}`, ["build1"]]),
     ),
-    cloudflare: { pageSize: 5, artifacts },
+    // The registry as it answered on 27-11-2026: five a page, and an empty, linked last page.
+    cloudflare: { pageSize: 5, artifacts: registryArtifacts, emptyEnd: true },
   });
   const slow = (async (url: string | URL | Request, init?: RequestInit) => {
     await clock.wait(REQUEST_TIMEOUT_MS - 1);
@@ -346,18 +388,41 @@ test("the reads around the run step's schedule, every page and request at its ca
     if (!Number.isInteger(page) || page < 1) return response;
     // The shared fake names every list one page long; Cloudflare names the pages the list has, so
     // the inventory reads them all.
-    const body = (await response.json()) as { result_info?: object };
-    body.result_info = { ...body.result_info, page, total_pages: listPages };
+    const body = (await response.json()) as { result?: unknown[]; result_info?: object };
+    const path = new URL(String(url)).pathname;
+    const kind = path.endsWith("/containers/applications")
+      ? "applications"
+      : path.endsWith("/durable_objects/namespaces")
+        ? "namespaces"
+        : "scripts";
+    const pagesOfList = Math.max(1, Math.ceil(cloudflare.live[kind]!.length / 100));
+    body.result_info = { ...body.result_info, page, total_pages: pagesOfList };
     return new Response(JSON.stringify(body), {
       status: response.status,
       headers: response.headers,
     });
   }) as typeof fetch;
-  // The run's own page counter sits where the run puts it, between the account and its fetch.
-  const pages = pageCounter(slow);
-  const fetcher = pages.fetcher;
+  return { cloudflare, slow };
+}
+
+/**
+ * The run step outside its schedule, as the run makes it: operate's run mode against the stage's
+ * account behind the run's own page guard, the deploy standing in as instant (its cut is its own
+ * term), and exitRun's reads of Boat before and after its schedule.
+ */
+async function measureReads(rows: typeof accountRows, registryArtifacts = artifacts) {
+  const clock = eventClock();
+  const { cloudflare, slow } = slowAccount(clock, rows, registryArtifacts);
+  const lines: string[] = [];
+  const log = (line: string) => lines.push(line);
   const account = scratchAccount(
-    { accountId: "acct", token: "cf_test", fetcher, now: clock.now, wait: clock.sleep },
+    {
+      accountId: "acct",
+      token: "cf_test",
+      fetcher: pageGuard(slow, log),
+      now: clock.now,
+      wait: clock.sleep,
+    },
     "test-route-scratch-2",
   );
   const boat = slowBoat(clock, [machine("bx_run00001", runName, "running", true)]);
@@ -367,30 +432,86 @@ test("the reads around the run step's schedule, every page and request at its ca
     now: clock.now,
     sleep: clock.sleep,
   });
-  // In the order operate and exitRun make them: the inventory before the deploy and after it, the
-  // stage's origin, then Boat's find, network policy and, after the checks, the stop time again.
-  const ms = await clock.run(async () => {
+  let ms = 0;
+  let passed: boolean | undefined;
+  await clock.run(async () => {
     const started = clock.now();
-    await account.inventory();
-    await account.inventory();
-    await account.origin();
-    const found = await client.findByName(runName);
-    assert.ok(found);
-    await client.networkPolicy(found.sandboxId);
-    await client.read(found.sandboxId);
-    return clock.now() - started;
+    passed = await operate("test-route-scratch-2", "run", {
+      account,
+      stack: async (action) => {
+        if (action !== "deploy") return;
+        cloudflare.live.scripts!.push(script(workerName("test-route-scratch-2")));
+        for (const name of applicationNames("test-route-scratch-2"))
+          cloudflare.live.applications!.push(application({ id: `app-${name}`, name }));
+      },
+      checks: async () => {
+        const found = await machineBefore(client, runName, log);
+        await stopTimeAfter(client, found.sandboxId, undefined, log);
+        return {};
+      },
+      log,
+    }).catch(() => false);
+    ms = clock.now() - started;
   });
+  return { ms, passed, lines };
+}
+
+test("the run step outside its schedule, every page and request at its cap, fits what its sum allows", async (t) => {
+  const { ms, passed, lines } = await measureReads(accountRows);
   t.diagnostic(
     `the reads around the schedule: ${ms / 1000} s measured, allowed ${accountReadsMs / 1000} s`,
   );
-  t.diagnostic(pages.line());
-  // The population is what this number grows with: the pages it read are the pages it assumed.
-  const read = JSON.parse(pages.line()) as Record<string, number>;
+  assert.equal(passed, true, "the run step reads the assumed account in full");
+  // Each list printed its pages as it ended, and they are the pages assumed.
+  const ended = lines
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((line) => line.fact === "an inventory list's pages");
   for (const kind of ["applications", "namespaces", "scripts"])
-    assert.equal(read[kind], listPages, `${kind}: the assumed account was read`);
-  assert.equal(read.tags, tagPages, "tags: the assumed repositories were read");
+    assert.ok(
+      ended.some((line) => line.list === kind && line.pages === listPages),
+      kind,
+    );
+  assert.ok(
+    ended.some((line) => line.list === "tags" && line.pages === tagPages),
+    "tags",
+  );
   assert.ok(
     ms <= accountReadsMs,
     `The assumed account (${listPages} pages a list, ${tagPages} a tag list) takes ${ms / 1000} s to read, more than the ${accountReadsMs / 1000} s the run step leaves for these reads. A larger run step is a decision, bounded by the machine's lifetime; raise it only with that decision.`,
+  );
+});
+
+test("an account past what the run step was measured for is refused before the page past it, red", async () => {
+  const grown = {
+    ...accountRows,
+    scripts: [
+      ...accountRows.scripts,
+      ...Array.from({ length: 100 }, (_, index) => script(`basalt-production-more-${index}`)),
+    ],
+  };
+  const { passed, lines } = await measureReads(grown);
+  assert.equal(passed, false);
+  assert.ok(
+    lines.includes(
+      JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list: "scripts" }),
+    ),
+  );
+});
+
+test("a repository past what the run step was measured for is refused before the tag page past it, red", async () => {
+  // Five more artifacts than the measurement assumed make one more tag-list page.
+  const more = [
+    ...artifacts,
+    ...Array.from({ length: 5 }, (_, index) => ({
+      digest: `sha256:${String(index + 90).padStart(64, "0")}`,
+      type: "application/vnd.in-toto+json",
+    })),
+  ];
+  const { passed, lines } = await measureReads(accountRows, more);
+  assert.equal(passed, false);
+  assert.ok(
+    lines.includes(
+      JSON.stringify({ inventory: "refused", reason: inventoryOutgrown, list: "tags" }),
+    ),
   );
 });

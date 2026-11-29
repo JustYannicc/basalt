@@ -58,9 +58,10 @@ export async function sweepAndReadBack(
   let deleted = 0;
   for (const id of ids)
     deleted += await attempt(async () => {
-      if (!room(boatTimings.requestMs)) throw new BoatError("boat_sweep_incomplete");
+      // Room for the read, and for the label list that comes after this job's own machines.
+      if (!room(2 * boatTimings.requestMs)) throw new BoatError("boat_sweep_incomplete");
       if ((await boat.ownMachine(id)) === undefined) return 0;
-      if (!room(deleteRoomMs)) throw new BoatError("boat_sweep_incomplete");
+      if (!room(deleteRoomMs + boatTimings.requestMs)) throw new BoatError("boat_sweep_incomplete");
       await boat.remove(id);
       return 1;
     }, 0);

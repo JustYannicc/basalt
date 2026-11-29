@@ -122,7 +122,10 @@ export function slowBoat(
       const { machine, answeredAt, waitEnd } = running;
       const mode = machine.deletes ?? "stuck";
       if (typeof mode === "number") {
-        await clock.wait(slowest);
+        // Each poll answers at its cap, or the moment the deletion is done if that comes first, so
+        // a delete can take any time from instant to the slowest.
+        const toDone = answeredAt + mode - clock.now();
+        await clock.wait(Math.max(0, Math.min(toDone, slowest)));
         const done = clock.now() >= answeredAt + mode;
         if (done) held.delete(machine.id);
         return json(200, {
