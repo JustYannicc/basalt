@@ -19,14 +19,19 @@ export function hasConstraint(source: string) {
   }
 }
 
+/** Data a scheduled renewal rewrites from public sources; it changes no runtime or stack shape. */
+const allowanceSeed = "src/pool/allowances/seed.json";
+
 export function architectureChangeErrors(
   changed: readonly string[],
   present: ReadonlySet<string>,
   constraints: ReadonlyMap<string, string>,
 ) {
   const errors: string[] = [];
-  const boundary = changed.some((file) =>
-    /^(?:src\/|packages\/|containers\/|alchemy\.run\.ts$|upstream\.json$|patches\/)/.test(file),
+  const boundary = changed.some(
+    (file) =>
+      file !== allowanceSeed &&
+      /^(?:src\/|packages\/|containers\/|alchemy\.run\.ts$|upstream\.json$|patches\/)/.test(file),
   );
   if (boundary && !changed.some((file) => /^architecture\/.+\.(?:c4|likec4|md)$/.test(file)))
     errors.push("Runtime or stack changes must update architecture in the same PR");

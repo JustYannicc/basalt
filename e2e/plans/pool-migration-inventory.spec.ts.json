@@ -2,7 +2,7 @@
   "scenarios": {
     "cloudPoolMigrationInventory": {
       "fixtures": "actors",
-      "title": "Cloud pool migration inventory stays private and read-only through the authenticated cron job",
+      "title": "Cloud pool migration inventory job writes only the pool ownership report, read-only, through the authenticated cron job",
       "targets": {
         "cloud": {
           "status": "scheduled",
@@ -10,11 +10,11 @@
         },
         "self-host": {
           "status": "not-applicable",
-          "reason": "The inventory is an internal Cloud job using the Cloud runtime database."
+          "reason": "The job is an internal Cloud job using the Cloud runtime database."
         },
         "local": {
           "status": "not-applicable",
-          "reason": "The inventory is an internal Cloud job using the Cloud runtime database."
+          "reason": "The job is an internal Cloud job using the Cloud runtime database."
         }
       }
     }
@@ -26,7 +26,7 @@
   },
   "inputs": [
     ".upstream/apps/hosted/cloud/src/infrastructure/background-jobs.ts",
-    ".upstream/apps/hosted/cloud/src/infrastructure/pool-inventory.ts",
+    ".upstream/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts",
     ".upstream/apps/hosted/cloud/src/main.ts",
     "apps/pool/**",
     "src/pool/**"
