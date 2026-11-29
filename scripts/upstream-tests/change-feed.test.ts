@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { makeChangeFeed } from "../../.upstream/packages/apps/src/browser/change-feed.ts";
+import { viewReads } from "../../apps/pool/ui/view-reads.ts";
 
 // The real feed and fence; only fetch, the stream body, page activity and clocks are stand-ins.
 const STREAM = "/changes";
@@ -26,6 +27,10 @@ function backend() {
     streamOpens: 0,
     currentReads: 0,
     moving: false,
+    /** A head read answers with the heads as they were when it was asked, this much later. */
+    currentLatency: 0 as number | (() => number),
+    /** Whether the next head read answers 503. */
+    currentFails: () => false,
   };
   const streams: Array<{
     controller: ReadableStreamDefaultController<Uint8Array>;
@@ -54,9 +59,15 @@ function backend() {
     assert.equal(url, CURRENT);
     state.currentReads++;
     if (state.moving) heads.set("accounts", String(Number(heads.get("accounts")) + 1));
+    const asked = revisions();
+    const latency =
+      typeof state.currentLatency === "function" ? state.currentLatency() : state.currentLatency;
+    const fails = state.currentFails();
+    if (latency > 0) await new Promise((resolve) => setTimeout(resolve, latency));
+    if (fails) return new Response(null, { status: 503 });
     return new Response(
       JSON.stringify({
-        revisions: revisions(),
+        revisions: asked,
         ...(state.identity === undefined ? {} : { identity: state.identity }),
         ...(state.validUntil === undefined ? {} : { validUntil: state.validUntil }),
       }),
@@ -293,6 +304,60 @@ test("a reconnect reads once for missed heads and never for unchanged ones", asy
   await flush();
   assert.equal(seen.refreshes, 2, "missed heads: exactly one read");
   assert.equal(seen.applied.at(-1)?.accounts, "2");
+});
+
+test("a request made while the page is hidden reads on the handshake that shows it", async (t) => {
+  const { server, page, seen, watch } = setup(t);
+  await flush();
+  server.handshake();
+  await flush();
+  page.show(false);
+  await flush();
+  watch.request();
+  await flush();
+  assert.equal(seen.refreshes, 1, "a hidden page reads nothing");
+  page.show(true);
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(seen.refreshes, 2, "the request is still owed, though no head moved");
+});
+
+test("a read parked by hiding reads again on the handshake that shows the page", async (t) => {
+  const { server, page, seen, watch } = setup(t);
+  await flush();
+  server.handshake();
+  await flush();
+  // The read starts, and the page is hidden before it reads any data.
+  watch.request();
+  page.show(false);
+  await flush();
+  assert.equal(seen.rejected.length, 1, "parked by hiding");
+  page.show(true);
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(seen.refreshes, 3, "read again, though no head moved");
+  assert.equal(seen.applied.length, 2);
+});
+
+test("a read whose heads could not be read reads again on the next handshake", async (t) => {
+  const { server, seen, watch } = setup(t);
+  await flush();
+  server.handshake();
+  await flush();
+  server.state.currentFails = () => true;
+  watch.request();
+  await flush();
+  assert.equal(seen.rejected.length, 1, "the head route answered 503");
+  server.state.currentFails = () => false;
+  server.drop();
+  await flush();
+  t.mock.timers.tick(1_000);
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(seen.applied.length, 2, "read again, though no head moved");
 });
 
 test("revocation discards the in-flight body and ends the feed", async (t) => {
@@ -768,3 +833,284 @@ for (const repeated of [false, true]) {
     );
   });
 }
+
+test("a settling watch waits only for its settling topics: membership, access and requests read at once", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  server.heads.set("membership", "1");
+  server.heads.set("accounts", "1");
+  let reads = 0;
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () => view.read(async () => ++reads).catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(reads, 1);
+  server.commit("pool-readings", "2");
+  t.mock.timers.tick(100);
+  await flush();
+  assert.equal(reads, 1, "a reading's hint waits for readings to settle");
+  server.commit("membership", "2");
+  await flush();
+  assert.equal(reads, 2, "a membership hint reads at once, the waiting reading with it");
+  server.commit("accounts", "2");
+  await flush();
+  assert.equal(reads, 3, "an accounts hint reads at once too");
+  server.commit("pool-readings", "3");
+  t.mock.timers.tick(100);
+  await flush();
+  assert.equal(reads, 3, "the reading waits to settle");
+  view.request();
+  await flush();
+  assert.equal(reads, 4, "a person's request reads at once");
+  t.mock.timers.tick(2_000);
+  await flush();
+  assert.equal(reads, 4, "the read covered the waiting reading");
+});
+
+test("a settling read accepted behind a hint its head read lagged reads again once, at the longest wait, never back to back", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  const shown: Array<string | undefined> = [];
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => {
+          if (shown.length > 8) throw new Error("the view reads in a loop");
+          return server.heads.get("pool-readings");
+        })
+        .then((value) => void shown.push(value))
+        .catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  assert.deepEqual(shown, ["1"]);
+  // The stream tells of revision 2; the heads a read gets still say 1.
+  server.hint("pool-readings", "2");
+  for (let ms = 0; ms < 14_000; ms += 500) {
+    t.mock.timers.tick(500);
+    await flush();
+  }
+  assert.deepEqual(shown, ["1", "1"], "one read after the hint, accepted behind; no loop");
+  server.heads.set("pool-readings", "2");
+  for (let ms = 0; ms < 4_000; ms += 500) {
+    t.mock.timers.tick(500);
+    await flush();
+  }
+  assert.deepEqual(shown, ["1", "1", "2"], "it read once more, 15 s later, and caught up");
+});
+
+test("a settling read never puts heads older than what it shows on screen", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "2");
+  const shown: Array<string | undefined> = [];
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => server.heads.get("pool-readings"))
+        .then((value) => void shown.push(value))
+        .catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  assert.deepEqual(shown, ["2"]);
+  // A head read that answers from older heads than the page shows, then a newer hint.
+  server.heads.set("pool-readings", "1");
+  server.hint("pool-readings", "3");
+  await flush();
+  t.mock.timers.tick(2_100);
+  await flush();
+  assert.deepEqual(shown, ["2"], "the older read is not shown");
+});
+
+test("the pool view alone paints from one Home read and two head reads while its readings move", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  let homeReads = 0;
+  let shownAt: number | undefined;
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => {
+          homeReads++;
+          await new Promise((resolve) => setTimeout(resolve, 1_400));
+          return undefined;
+        })
+        .then(() => void (shownAt ??= Date.now() - START))
+        .catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  const headsBefore = server.state.currentReads;
+  server.handshake();
+  await flush();
+  let headsAtPaint: number | undefined;
+  for (let ms = 100; ms <= 1_600; ms += 100) {
+    if (ms % 200 === 0) server.commit("pool-readings", String(ms));
+    t.mock.timers.tick(100);
+    await flush();
+    if (headsAtPaint === undefined && shownAt !== undefined)
+      headsAtPaint = server.state.currentReads - headsBefore;
+  }
+  assert.equal(shownAt, 1_400, "on screen as soon as its one body is back");
+  assert.equal(homeReads, 1, "a readings move never repeats the body");
+  assert.equal(headsAtPaint, 2, "one head read before the body and one after");
+});
+
+test("a hint on a key no head read returns reads at most twice, then waits; a change missed while the stream was down reads on reconnect", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  let reads = 0;
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () => view.read(async () => void reads++).catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  assert.equal(reads, 1);
+  // The stream names a resource the head reads never carry.
+  server.send("changed", {
+    kind: "changed",
+    hint: { topic: "pool-readings", resource: "pool-b", revision: "9" },
+  });
+  await flush();
+  for (let ms = 0; ms < 120_000; ms += 1_000) {
+    t.mock.timers.tick(1_000);
+    if (ms % 10_000 === 0) server.heartbeat();
+    await flush();
+  }
+  assert.ok(reads <= 3, `bounded while nothing new arrives: ${reads} reads`);
+  const before = reads;
+  // The stream drops, and a reading changes while no stream can tell of it.
+  server.drop();
+  server.heads.set("pool-readings", "2");
+  await flush();
+  for (let ms = 0; ms < 5_000; ms += 500) {
+    t.mock.timers.tick(500);
+    await flush();
+  }
+  server.handshake();
+  await flush();
+  assert.equal(reads, before + 1, "the reconnect's handshake showed the change and read it once");
+});
+
+test("an urgent hint a read already covered does not make the next readings hint read at once", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  server.heads.set("membership", "1");
+  const starts: number[] = [];
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => {
+          starts.push(Date.now() - START);
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+        })
+        .catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  const tick = async (until: number, at: (ms: number) => void = () => {}) => {
+    for (let ms = Date.now() - START + 100; ms <= until; ms += 100) {
+      at(ms);
+      t.mock.timers.tick(100);
+      await flush();
+    }
+  };
+  // A member is added while the first body runs: that read repeats and covers it.
+  await tick(3_000, (ms) => ms === 200 && server.commit("membership", "2"));
+  assert.deepEqual(starts, [0, 1_000], "the membership move repeated the body at once");
+  server.commit("pool-readings", "2");
+  await flush();
+  await tick(4_900);
+  assert.equal(starts.length, 2, "the readings hint waits, as if no membership hint had come");
+  await tick(5_500);
+  assert.equal(starts.length, 3);
+});
+
+test("a read whose readings moved only during its body reads again once they settle, and shows the move", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  const shown: Array<string | undefined> = [];
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => {
+          // The body reads the reading as it was when the body began.
+          const reading = server.heads.get("pool-readings");
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+          return reading;
+        })
+        .then((value) => void shown.push(value))
+        .catch(() => undefined),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  for (let ms = 100; ms <= 5_000; ms += 100) {
+    if (ms === 300) server.commit("pool-readings", "2");
+    t.mock.timers.tick(100);
+    await flush();
+  }
+  assert.deepEqual(
+    shown,
+    ["1", "2"],
+    "shown with the heads before the move, then read again with it",
+  );
+});
+
+test("a settling watch is not failed by hints on topics it does not follow that land while its head read is in flight", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  server.state.currentLatency = 200;
+  let shown = 0;
+  const failed: unknown[] = [];
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        })
+        .then(() => void shown++)
+        .catch((error) => void failed.push(error)),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  // The pool serves requests all along: a usage hint every 100 ms, which the view does not follow.
+  let usage = 1;
+  for (let ms = 100; ms <= 3_000; ms += 100) {
+    server.commit("pool-usage", String(++usage));
+    t.mock.timers.tick(100);
+    await flush();
+  }
+  assert.deepEqual(failed, [], "no attempt failed for usage it does not show");
+  assert.equal(shown, 1, "it was shown from its first read and not read again");
+});

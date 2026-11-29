@@ -214,7 +214,8 @@ test("invalidation survives restart, is scoped, and fences an in-flight old resu
   const fresh = cache.view("a", true, read);
   pending.resolve(data("Obsolete"));
   assert.equal((await fresh).data.accounts[0]!.label, "After change");
-  assert.equal(reads, 3);
+  // The obsolete read is neither saved nor read again; the fresh read reads once after it.
+  assert.equal(reads, 2);
   const restored = new PoolViewSnapshots(storage, () => {});
   assert.equal((await restored.view("b", false, async () => data())).source, "snapshot");
   await restored.invalidate();
@@ -451,3 +452,427 @@ test("a fresh view reloads group policy changed by another Home writer", async (
     "a committed change's fresh read cannot reuse process-local group metadata",
   );
 });
+
+test("the page's saved-only read never reads Home: a miss answers nothing, a hit starts no revalidation", async () => {
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  const read = async () => {
+    reads++;
+    return data("Live");
+  };
+  assert.equal(await cache.retained("a"), undefined, "nothing saved yet");
+  assert.equal(reads, 0);
+  await cache.view("a", true, read);
+  assert.equal(reads, 1);
+  const jobsBefore = jobs.length;
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Live", "the fresh read saved it");
+  assert.equal(reads, 1, "a hit reads nothing");
+  assert.equal(jobs.length, jobsBefore, "and starts no revalidation");
+});
+
+test("a fresh read during a burst of invalidations reads Home once; the view is saved once they pause, so the next load hits", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  let invalidating = true;
+  const read = async () => {
+    reads++;
+    if (reads > 20) throw new Error(`Home read ${reads} times for one view`);
+    const label = `Read ${reads}`;
+    // A Home write through the pool lands while this read runs.
+    if (invalidating) await cache.invalidate("a");
+    return data(label);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  // The first load answers from its one read, which a write overtook, so it is not saved.
+  const first = await cache.view("a", true, read);
+  assert.equal(first.data.accounts[0]!.label, "Read 1");
+  assert.equal(reads, 1);
+  assert.equal(await cache.retained("a"), undefined);
+  // Writes keep landing every half second for ten seconds: nothing reads meanwhile.
+  for (let ms = 500; ms <= 10_000; ms += 500) {
+    await cache.invalidate("a");
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(reads, 1, "no read while invalidations continue");
+  invalidating = false;
+  // The open page reads again once its readings settle and its hint arrives, 3.5 s after the
+  // last write, after the save would have woken.
+  for (let ms = 0; ms < 3_500; ms += 100) {
+    t.mock.timers.tick(100);
+    await settle();
+  }
+  await cache.view("a", true, read);
+  // Five seconds after the burst the next load's saved-only read is a hit.
+  for (let ms = 0; ms < 1_500; ms += 100) {
+    t.mock.timers.tick(100);
+    await settle();
+  }
+  assert.equal(reads, 2, "the page's read saved the view; the background save read nothing");
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 2");
+  await Promise.all(jobs);
+});
+
+test("with no page open after a burst, the background save saves the view within ten seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  let invalidating = true;
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times for one view`);
+    if (invalidating) await cache.invalidate("a");
+    invalidating = false;
+    return data(`Read ${reads}`);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  // An agent's read, not a page: nothing else will read this view again.
+  await cache.view("a", false, read);
+  for (let ms = 0; ms < 10_000; ms += 100) {
+    t.mock.timers.tick(100);
+    await settle();
+  }
+  assert.equal(reads, 2);
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 2");
+  await Promise.all(jobs);
+});
+
+test("the pool's saved-only view never calls Home, and a saved view shows its reading's age", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  const home = new PoolHome(
+    new HomeClient(async () => {
+      throw Error("Home was called");
+    }),
+    "pool-a",
+  );
+  assert.equal(await home.savedView(true, cache), undefined, "nothing saved: no answer, no Home");
+  await cache.view("pool-a", true, async () => data());
+  const saved = await home.savedView(true, cache);
+  assert.equal(saved?.reading?.source, "snapshot");
+  assert.equal(saved?.accounts[0]!.freshness, "stale", "a saved reading is never shown as fresh");
+  assert.equal(saved?.accounts[0]!.observedAt, observed, "it keeps the reading's own time");
+});
+
+test("an agent's retained read during steady invalidations reads once, and a page's fresh read after it reads once more", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  let reads = 0;
+  const started = gate<void>();
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times`);
+    started.resolve();
+    // Every read is overtaken by a Home write through the pool.
+    await cache.invalidate();
+    return data(`Read ${reads}`);
+  };
+  const agent = cache.view("a", false, read);
+  // The page arrives while the agent's read runs.
+  await started.promise;
+  const page = cache.view("a", true, read);
+  assert.equal((await agent).data.accounts[0]!.label, "Read 1");
+  assert.equal((await page).data.accounts[0]!.label, "Read 2");
+  assert.equal(reads, 2);
+});
+
+test("fresh reads that arrive together share one Home read", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  let reads = 0;
+  const read = async () => {
+    reads++;
+    return data("Live");
+  };
+  await Promise.all(Array.from({ length: 5 }, () => cache.view("a", true, read)));
+  assert.equal(reads, 1);
+});
+
+test("a save waiting for invalidations to pause gives up after two minutes, and pool-wide invalidations count", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  let invalidating = true;
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times for one view`);
+    if (invalidating) await cache.invalidate();
+    return data(`Read ${reads}`);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await cache.view("a", true, read);
+  assert.equal(reads, 1);
+  // Every pool's view is invalidated every second for two minutes.
+  for (let ms = 1_000; ms <= 120_000; ms += 1_000) {
+    await cache.invalidate();
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+  invalidating = false;
+  for (let ms = 0; ms < 10_000; ms += 1_000) {
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+  assert.equal(reads, 1, "it never read while they continued, and gave up");
+  assert.equal(await cache.retained("a"), undefined, "the next fresh read saves it");
+  await Promise.all(jobs);
+});
+
+test("after a write overtakes a read, an open page's read saves the view and the background save reads nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  let invalidating = true;
+  // Each Home read takes two seconds; the first is overtaken by a Home write through the pool.
+  const read = async () => {
+    reads++;
+    if (invalidating) await cache.invalidate();
+    invalidating = false;
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    return data(`Read ${reads}`);
+  };
+  const advance = async (ms: number) => {
+    for (let at = 0; at < ms; at += 100) {
+      t.mock.timers.tick(100);
+      for (let index = 0; index < 20; index++)
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  const first = cache.view("a", true, read);
+  await advance(2_200);
+  await first;
+  // The page sees that write as a membership change and reads again at once, half a second
+  // later; the background save wakes while that read runs.
+  await advance(300);
+  const page = cache.view("a", true, read);
+  await advance(10_000);
+  await page;
+  assert.equal(reads, 2, "the save waited for the page's read and read nothing");
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 2");
+  await Promise.all(jobs);
+});
+
+test("a background save that a write overtakes tries again once writes pause", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const jobs: Promise<void>[] = [];
+  const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+  let reads = 0;
+  // The page's read and the save's first try are both overtaken by a write.
+  const read = async () => {
+    reads++;
+    if (reads > 10) throw new Error(`Home read ${reads} times for one view`);
+    if (reads <= 2) await cache.invalidate("a");
+    return data(`Read ${reads}`);
+  };
+  const settle = async () => {
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await cache.view("a", true, read);
+  for (let ms = 0; ms < 20_000; ms += 500) {
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(reads, 3, "the second try saved it");
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 3");
+  await Promise.all(jobs);
+});
+
+/** A seeded generator, so a red schedule can be run again by its seed. */
+function seeded(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+test("a saved view a write overtook is never handed out as saved", async () => {
+  const cache = new PoolViewSnapshots(new MemoryStorage(), () => {});
+  await cache.view("a", true, async () => data("Read 1"));
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 1");
+  await cache.invalidate("a");
+  assert.equal(await cache.retained("a"), undefined, "a write through this pool");
+  await cache.view("a", true, async () => data("Read 2"));
+  assert.equal((await cache.retained("a"))?.accounts[0]!.label, "Read 2");
+  await cache.invalidate();
+  assert.equal(await cache.retained("a"), undefined, "a write through every pool");
+});
+
+// Tests of 40 seeds each, well inside a test's time limit.
+for (let first = 1; first <= 200; first += 40)
+  test(`generated write bursts with an open page: once writes stop the view is saved, with a bounded number of reads, seeds ${first} to ${first + 39}`, async (t) => {
+    const red: string[] = [];
+    const only = process.env.GEN_SEED === undefined ? undefined : Number(process.env.GEN_SEED);
+    if (only !== undefined && (only < first || only > first + 39)) return;
+    for (let seed = only ?? first; seed <= (only ?? first + 39); seed++) {
+      await t.test(`seed ${seed}`, async (run) => {
+        run.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+        const random = seeded(seed);
+        const between = (low: number, high: number) =>
+          low + Math.floor(random() * (high - low + 1));
+        const jobs: Promise<void>[] = [];
+        const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+        let reads = 0;
+        /** Each read's span, to tell which a write overtook. */
+        const spans: Array<{ start: number; end: number }> = [];
+        const read = async () => {
+          reads++;
+          const span = { start: Date.now(), end: Infinity };
+          spans.push(span);
+          await new Promise((resolve) => setTimeout(resolve, between(5, 30) * 100));
+          span.end = Date.now();
+          return data(`Read ${reads}`);
+        };
+        const settle = async () => {
+          for (let index = 0; index < 30; index++)
+            await new Promise((resolve) => setImmediate(resolve));
+        };
+        // Writes through the pool come in bursts; after each, the open page reads once its own
+        // readings settle. The first page read is the mount's.
+        const period = between(25, 60) * 100;
+        const pageDelay = between(20, 35) * 100;
+        // Half the schedules close the page after a few bursts while the writes go on.
+        const closesAt = random() < 0.5 ? between(1, 4) * period : Infinity;
+        const pageReads: number[] = [0];
+        for (let at = period; at < 30_000; at += period)
+          if (at < closesAt) pageReads.push(at + pageDelay);
+        const writes = new Set<number>();
+        for (let at = period; at < 30_000; at += period)
+          for (let index = 0; index < between(1, 3); index++) writes.add(at + index * 300);
+        const lastPageRead = Math.max(...pageReads);
+        const writeTimes: number[] = [];
+        let readsAfterPage = 0;
+        for (let ms = 0; ms < 60_000; ms += 100) {
+          if (writes.has(ms)) {
+            writeTimes.push(Date.now());
+            void cache.invalidate();
+          }
+          if (pageReads.includes(ms)) void cache.view("a", true, read).catch(() => {});
+          if (ms === lastPageRead) readsAfterPage = reads;
+          run.mock.timers.tick(100);
+          await settle();
+        }
+        // A write during the last read owes a save; a last read no write overtook saved itself.
+        const last = spans.at(-1);
+        const owed =
+          last !== undefined && writeTimes.some((write) => write > last.start && write < last.end);
+        if (owed && (await cache.retained("a")) === undefined)
+          red.push(
+            `seed ${seed}: LIVENESS nothing saved 30 s after the last write (period ${period}, page ${pageDelay}, closes ${closesAt})`,
+          );
+        // After the page's last read, only a save reads, at most its three tries.
+        if (reads - readsAfterPage > 3)
+          red.push(
+            `seed ${seed}: BOUND ${reads - readsAfterPage} reads after the page's last read`,
+          );
+        await Promise.all(jobs);
+      });
+    }
+    assert.deepEqual(red.slice(0, 10), [], `${red.length} schedules red`);
+  });
+
+// Tests of 40 seeds each, well inside a test's time limit.
+for (let first = 1; first <= 240; first += 40)
+  test(`generated steady writes with the page closed: the save keeps its limits and saves while it may, seeds ${first} to ${first + 39}`, async (t) => {
+    const red: string[] = [];
+    const only = process.env.GEN_SEED === undefined ? undefined : Number(process.env.GEN_SEED);
+    if (only !== undefined && (only < first || only > first + 39)) return;
+    for (let seed = only ?? first; seed <= (only ?? first + 39); seed++) {
+      await t.test(`seed ${seed}`, async (run) => {
+        const start = 1_000_000;
+        run.mock.timers.enable({ apis: ["setTimeout", "Date"], now: start });
+        const random = seeded(seed * 7_919);
+        const between = (low: number, high: number) =>
+          low + Math.floor(random() * (high - low + 1));
+        const jobs: Promise<void>[] = [];
+        const cache = new PoolViewSnapshots(new MemoryStorage(), (work) => jobs.push(work));
+        const spans: Array<{ start: number; end: number }> = [];
+        const read = async () => {
+          const span = { start: Date.now(), end: Infinity };
+          spans.push(span);
+          // A write overtakes the mount's read, so the save starts once it ends.
+          if (spans.length === 1) await cache.invalidate();
+          await new Promise((resolve) => setTimeout(resolve, between(1, 6) * 500));
+          span.end = Date.now();
+          return data(`Read ${spans.length}`);
+        };
+        const settle = async () => {
+          for (let index = 0; index < 30; index++)
+            await new Promise((resolve) => setImmediate(resolve));
+        };
+        // Writes through the pool, closer together than the save's 3 s, until they stop for good.
+        // Half the schedules pause now and then for about one of the save's quiet windows (3, 6,
+        // 12, 24 s), so a write lands during the try that follows.
+        const pauses = random() < 0.5;
+        const writes = new Set<number>();
+        const stopsAt = between(40, 400) * 500;
+        for (let at = 500; at < stopsAt;)
+          writes.add(
+            (at +=
+              pauses && random() < 0.2
+                ? [3_000, 6_000, 12_000, 24_000][between(0, 3)]! + between(0, 8) * 500
+                : between(1, 5) * 500),
+          );
+        const last = Math.max(...writes);
+        void cache.view("a", true, read).catch(() => {});
+        let began: number | undefined;
+        let at = { reads: 0, inFlight: false };
+        // Until the writes have stopped 30 s and the save's two minutes are over.
+        for (
+          let ms = 0;
+          ms < last + 30_000 || began === undefined || Date.now() < began + 125_000;
+          ms += 500
+        ) {
+          if (writes.has(ms)) void cache.invalidate();
+          if (began === undefined && (spans[0]?.end ?? Infinity) !== Infinity)
+            began = spans[0]!.end;
+          if (ms === last)
+            at = {
+              reads: spans.length - 1,
+              inFlight: spans.length > 1 && spans.at(-1)!.end === Infinity,
+            };
+          run.mock.timers.tick(500);
+          await settle();
+        }
+        const own = spans.slice(1);
+        const where = `seed ${seed} (writes stop at ${last} ms)`;
+        if (process.env.GEN_TRACE)
+          console.error(
+            `TRACE began ${began! - start} writes ${[...writes].sort((x, y) => x - y).join(",")} reads ${spans.map((span) => `${span.start - start}-${span.end - start}`).join(" ")}`,
+          );
+        // BOUND: at most three reads of its own, none begun two minutes after the save started.
+        if (own.length > 3) red.push(`${where}: BOUND ${own.length} reads of its own`);
+        const late = own.find((span) => span.start - began! > 120_000);
+        if (late) red.push(`${where}: BOUND a read ${late.start - began!} ms after the save began`);
+        // LIVENESS: the save was still owed when writes stopped (the last read before then was
+        // overtaken), with a try left and time for its quiet window, so the view is saved. The
+        // window doubles per try; an open page gets 2 s once. A read still running then saves it.
+        const overtaken = (span: { start: number; end: number }) =>
+          [...writes].some((write) => start + write > span.start && start + write < span.end);
+        const before = spans.filter((span) => span.start <= start + last);
+        const needed = 3_000 * 2 ** at.reads + 2_000 + 1_000;
+        const owed =
+          at.inFlight ||
+          (before.length > 0 &&
+            overtaken(before.at(-1)!) &&
+            at.reads < 3 &&
+            start + last + needed < began! + 120_000);
+        if (owed && (await cache.retained("a")) === undefined)
+          red.push(`${where}: LIVENESS nothing saved (${at.reads} reads of its own by then)`);
+        await Promise.all(jobs);
+      });
+    }
+    assert.deepEqual(red.slice(0, 10), [], `${red.length} schedules red`);
+  });

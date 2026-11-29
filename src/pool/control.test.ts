@@ -1383,3 +1383,27 @@ test("pool view retains closed collection field flags across stored snapshots", 
   const retained = (await (await f.call("/pool?fresh=true")).json()) as PoolView;
   assert.deepEqual(retained.accounts[0]?.collection?.diagnostic, expected);
 });
+
+test("the page's saved-only pool view never calls Home and answers no_saved_view when nothing is saved", async () => {
+  const f = await fixture();
+  await error(await f.call("/pool?saved=only"), "no_saved_view", 404);
+  assert.deepEqual(f.home.calls, [], "nothing saved: Home was not asked");
+  const live = (await (await f.call("/pool?fresh=true")).json()) as PoolView;
+  assert.equal(live.reading?.source, "live");
+  const homeCalls = f.home.calls.length;
+  const saved = (await (await f.call("/pool?saved=only")).json()) as PoolView;
+  assert.equal(saved.reading?.source, "snapshot");
+  assert.equal(f.home.calls.length, homeCalls, "the saved view read nothing from Home");
+});
+
+test("the page's saved-only pool view carries the route row the live one does", async () => {
+  const f = await fixture();
+  const reading = { account: "routed" } as unknown as NonNullable<PoolView["route"]>;
+  Object.assign(f.deps, { route: async () => reading });
+  f.restart();
+  const live = (await (await f.call("/pool?fresh=true")).json()) as PoolView;
+  assert.deepEqual(live.route, reading);
+  const saved = (await (await f.call("/pool?saved=only")).json()) as PoolView;
+  assert.equal(saved.reading?.source, "snapshot");
+  assert.deepEqual(saved.route, live.route);
+});

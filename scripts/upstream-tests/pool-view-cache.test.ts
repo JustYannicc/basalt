@@ -281,3 +281,86 @@ for (const eligible of [false, true]) {
       ));
   }
 }
+
+test("a fill during which only the pool's readings or usage moved answers once, uncached; any other move reads again", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const cache = makePoolViewCache();
+      let readings = 1;
+      let accounts = 1;
+      let reads = 0;
+      let moveDuringRead: "readings" | "accounts" | undefined = "readings";
+      const guard = Effect.sync(() => ({
+        revisions: [
+          { topic: "pool-readings", resource: "app_a", revision: String(readings) },
+          { topic: "accounts", resource: "*", revision: String(accounts) },
+        ],
+      }));
+      const read = Effect.sync(() => {
+        reads++;
+        if (moveDuringRead === "readings") readings++;
+        if (moveDuringRead === "accounts") accounts++;
+        moveDuringRead = undefined;
+        return { windows: [reads] };
+      });
+      assert.deepEqual(yield* cache("caller", guard, read), { windows: [1] });
+      assert.equal(reads, 1, "a readings move during the fill does not read Home again");
+      assert.deepEqual(
+        yield* cache("caller", guard, read),
+        { windows: [2] },
+        "and nothing was stored",
+      );
+      assert.deepEqual(
+        yield* cache("caller", guard, read),
+        { windows: [2] },
+        "a stable fill is reused",
+      );
+      readings++;
+      moveDuringRead = "accounts";
+      assert.deepEqual(yield* cache("caller", guard, read), { windows: [4] });
+      assert.equal(
+        reads,
+        4,
+        "an accounts move during the fill reads once more, so a changed grant decides",
+      );
+    }),
+  ));
+
+test("a fill during which only usage or samples moved answers once, uncached, but not past its deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const cache = makePoolViewCache();
+      const heads = { usage: 1, samples: 1, validUntil: undefined as number | undefined };
+      let reads = 0;
+      let during: (() => void) | undefined;
+      const guard = Effect.sync(() => ({
+        revisions: [
+          { topic: "pool-usage", resource: "app_a", revision: String(heads.usage) },
+          { topic: "pool-samples", resource: "app_a", revision: String(heads.samples) },
+        ],
+        ...(heads.validUntil === undefined ? {} : { validUntil: heads.validUntil }),
+      }));
+      const read = Effect.sync(() => {
+        reads++;
+        during?.();
+        during = undefined;
+        return { windows: [reads] };
+      });
+      during = () => heads.usage++;
+      assert.deepEqual(yield* cache("caller", guard, read), { windows: [1] }, "usage moved: once");
+      during = () => heads.samples++;
+      assert.deepEqual(
+        yield* cache("caller", guard, read),
+        { windows: [2] },
+        "samples moved: once",
+      );
+      // The heads' deadline passes during the fill: the value is not answered past it.
+      heads.validUntil = (yield* Clock.currentTimeMillis) + 1;
+      during = () => {
+        heads.usage++;
+        heads.validUntil = 0;
+      };
+      yield* cache("caller", guard, read).pipe(Effect.result);
+      assert.equal(reads, 4, "a fill past its deadline reads once more");
+    }),
+  ));

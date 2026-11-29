@@ -93,10 +93,13 @@ async function wired() {
     const body = (await (await control.call("/pool")).json()) as PoolView;
     return { body, gate: gateReads - gate, view: viewReads - viewed };
   };
+  /** The page's first read: the saved view only. */
+  const savedView = async () => (await (await control.call("/pool?saved=only")).json()) as PoolView;
   return {
     memberships,
     reserve,
     view,
+    savedView,
     values,
     link: (accounts: string[]) => {
       saved = accounts;
@@ -200,4 +203,21 @@ test("a view whose identity read fails marks every account as a read that failed
   f.fail({});
   f.advance(2_000);
   assert.deepEqual(marks((await f.view()).body), [["saved-account", undefined]]);
+});
+
+test("the saved-only view marks accounts exactly as the live view does", async () => {
+  const f = await wired();
+  await f.reserve();
+  const live = await f.view();
+  const saved = await f.savedView();
+  assert.equal(saved.reading?.source, "snapshot");
+  assert.equal(annotation(saved), annotation(live.body), "the same account binding");
+  assert.equal(annotation(saved), "saved-account");
+  // Nobody can tell whose accounts these are: the saved view says so of each, as the live one.
+  dropMapping(f.values);
+  f.fail({ host: true });
+  f.advance(2_000);
+  const marks = (body: PoolView) =>
+    body.accounts.map((account) => [account.nativeAccountId, account.viewUnavailable]);
+  assert.deepEqual(marks(await f.savedView()), [[null, true]]);
 });
