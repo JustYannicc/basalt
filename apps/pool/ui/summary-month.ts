@@ -96,6 +96,8 @@ export function monthCard(summary: PoolUsageSummaryResult): MonthCard {
   const lines = projectionLines(projection, "cost", {
     gapDays: summary.historyCoverage.gapDays,
     today: zurichDay(summary.to),
+    asOf: forecast.calculatedAt,
+    to: summary.to,
   });
   return {
     kind: "forecast",
