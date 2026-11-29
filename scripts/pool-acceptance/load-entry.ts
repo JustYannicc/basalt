@@ -18,7 +18,8 @@ import {
   type EndedCall,
   type LoadRun,
 } from "./load.ts";
-import { killTime, parseLoadShape } from "./load-shape.ts";
+import { killTime, parseLoadShape, type LoadShape } from "./load-shape.ts";
+import { countedRun, lateByDriver, observedRestart } from "./load-observe.ts";
 import { mockWitness } from "./load-witness.ts";
 import { RuntimeOrdinals } from "./load-runtimes.ts";
 import { isPoolAppId } from "./pool-app.ts";
@@ -53,10 +54,14 @@ function given(env: NodeJS.ProcessEnv, name: string) {
   return value.trim();
 }
 
+/** Observe a restart from the calls themselves instead of a kill time (load-observe.ts). */
+const observeKill = "observe";
+
 /** Where the restart phase's kill time comes from: a fixed time, or a marker file a kill writes. */
 function killSource(env: NodeJS.ProcessEnv) {
   const fixed = given(env, "POOL_LOAD_KILL_AT");
   const marker = given(env, "POOL_LOAD_KILL_MARKER");
+  if (fixed === observeKill) return undefined;
   if (fixed !== undefined) {
     const at = killTime(fixed);
     if (at === undefined)
@@ -99,6 +104,9 @@ function witnessSource(env: NodeJS.ProcessEnv, fetcher?: typeof fetch) {
 }
 
 const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+/** The shape as a run records it: a run that stops, as runs always did, records no new key. */
+const recordedShape = ({ onNonPass, ...shape }: LoadShape) =>
+  onNonPass === "stop" ? shape : { ...shape, onNonPass };
 
 /**
  * The load mode: refuses on a missing GO, a bad shape, kill or witness input, or a device outside
@@ -124,6 +132,7 @@ export async function runLoadFromEnvironment(
     throw new AcceptanceFailure("Load mode needs a go input matching ^coordinator-20YY-");
   const shape = parseLoadShape(env.POOL_LOAD_SHAPE);
   const kill = killSource(env);
+  const observe = given(env, "POOL_LOAD_KILL_AT") === observeKill;
   const witness = witnessSource(env, witnessFetch);
   let credential;
   try {
@@ -155,6 +164,7 @@ export async function runLoadFromEnvironment(
     shape,
     kill: kill?.read,
     killWaitMs: kill?.waitMs,
+    observe,
     stop,
     witness,
     ended: (call) => {
@@ -185,11 +195,22 @@ export async function runLoadFromEnvironment(
   if (!run) {
     const killAt = kill?.read();
     const error = failure ?? (stop ? stopKind(stop) : "unknown");
-    const firstFailure = ended.find((call) => !call.pass)?.call;
+    // A counting run is stopped by no call, so it names none as its stop.
+    const counting = observe || shape.onNonPass === "count";
+    const firstFailure = counting ? undefined : ended.find((call) => !call.pass)?.call;
     run = {
       calls: ended,
       killAt,
-      verdict: verdictOf(ended, firstFailure, { armed: kill !== undefined, at: killAt }, error),
+      verdict: verdictOf(
+        ended,
+        firstFailure,
+        { armed: kill !== undefined, at: killAt },
+        error,
+        undefined,
+        undefined,
+        observe ? observedRestart(ended, lateByDriver(ended)) : undefined,
+        counting && ended.length ? countedRun(ended) : undefined,
+      ),
     };
   }
   const lines = summaryLines(run, shape);
@@ -206,7 +227,7 @@ export async function runLoadFromEnvironment(
   writeLines(join(directory, "witness.jsonl"), run.sends ?? []);
   writeFileSync(
     join(directory, "run.json"),
-    `${JSON.stringify({ shape, killAt: run.killAt, verdict: run.verdict }, null, 2)}\n`,
+    `${JSON.stringify({ shape: recordedShape(shape), killAt: run.killAt, verdict: run.verdict }, null, 2)}\n`,
   );
   writeFileSync(join(directory, "summary.txt"), `${lines.join("\n")}\n`);
   for (const text of lines) log(text);

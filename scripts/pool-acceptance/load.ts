@@ -23,6 +23,14 @@ import {
   type LoadVerdict,
 } from "./load-classes.ts";
 import { kindRotation, workerStartMs, type LoadShape } from "./load-shape.ts";
+import {
+  countedLines,
+  countedRun,
+  lateByDriver,
+  observedRestart,
+  observeLine,
+  type Resend,
+} from "./load-observe.ts";
 
 import { startIoProbe } from "./load-io-probe.ts";
 import { byMarker, driverMissing, witnessed, type MockSend, type Witness } from "./load-witness.ts";
@@ -31,6 +39,7 @@ import { byMarker, driverMissing, witnessed, type MockSend, type Witness } from 
 export type EndedCall = CallRecord & {
   readonly classes: readonly LoadClass[];
   readonly pass: boolean;
+  readonly resend?: Resend;
 };
 
 export interface LoadInput {
@@ -41,6 +50,11 @@ export interface LoadInput {
   readonly kill?: () => number | undefined;
   /** How long to wait for a kill time still unknown when the last call ends. */
   readonly killWaitMs?: number;
+  /**
+   * Observe a restart from the calls themselves: no call stops the run, a call that does not pass is
+   * sent once more like a client would, and the verdict is the observed restart's own word.
+   */
+  readonly observe?: boolean;
   /** Each call as soon as it ends, so a run that is stopped from outside keeps what it sent. */
   readonly ended?: (call: EndedCall) => void;
   /** Aborted from outside (a signal): no call starts after it, and the run cannot pass. */
@@ -95,7 +109,7 @@ export const stopKind = (signal: AbortSignal) =>
  * Workers send back to back from their ramp step until the duration or the call budget ends. The
  * first call that is not a pass, or a worker that throws, stops every worker from starting another;
  * calls in flight finish and are recorded. A call in flight at the kill time is then sent once more,
- * for its own class.
+ * for its own class. A counting run (`onNonPass: count`, or `observe`) is stopped by no call.
  */
 export async function runLoad(input: LoadInput): Promise<LoadRun> {
   const { shape } = input;
@@ -106,8 +120,10 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
     client: input.client,
     credential: input.credential,
     clock,
-    maxAttempts: shape.maxAttempts,
+    // Observed, a call is sent once and, if it does not pass, once more: never retried quietly.
+    maxAttempts: input.observe ? 1 : shape.maxAttempts,
     attemptTimeoutMs: shape.attemptTimeoutMs,
+    ...(input.observe ? { observe: true } : {}),
   };
   const kinds = new Map(shape.mix.map((kind) => [kind.name, kind]));
   const next = kindRotation(shape.mix);
@@ -119,6 +135,9 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
   // Aborted by the first non-pass, a worker's error or the budget's last call: no worker starts another.
   const halt = new AbortController();
   const records: CallRecord[] = [];
+  const resends = new Map<number, Resend>();
+  // A counting run, observe included, runs its whole length: no call that does not pass stops it.
+  const counting = input.observe === true || shape.onNonPass === "count";
   let sent = 0;
   let firstFailure: number | undefined;
   let error: string | undefined;
@@ -137,10 +156,20 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
       if (call === shape.calls) halt.abort();
       const record = await sendCall(context, kind, call, index);
       records.push(record);
-      // Whether a call passes never depends on the kill time, so the first non-pass stops the run.
+      // Whether a call passes never depends on the kill time, so the first non-pass stops a run
+      // that does not count.
       const classes = barClasses(record, kind);
+      // Recorded before its resend, so a stopped run keeps the call that did not pass.
       input.ended?.({ ...record, classes, pass: classes.length === 0 });
-      if (classes.length && firstFailure === undefined) {
+      if (input.observe && classes.length && !input.stop?.aborted) {
+        const again = await sendAttempt(context, kind, record.traceId, record.attempts.length + 1);
+        // The driver's view only; the mock's record of it is read after the run, as for any send.
+        resends.set(record.call, {
+          ...again,
+          passed: servedClean(again) && again.boot !== undefined && !delayed(again, kind),
+        });
+      }
+      if (classes.length && firstFailure === undefined && !counting) {
         firstFailure = record.call;
         halt.abort();
       }
@@ -190,9 +219,31 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
   // body ends, which is before the driver read that end.
   const sends = await input.witness?.read(run).catch(() => undefined);
   const marked = sends && byMarker(sends);
-  const calls = judged.map((call) =>
-    witnessed(call, kinds.get(call.kind)!, run, marked, loadClasses),
-  );
+  const calls = judged
+    .map((call) => witnessed(call, kinds.get(call.kind)!, run, marked, loadClasses))
+    .map((call) => {
+      const resend = resends.get(call.call);
+      if (!resend) return call;
+      // A resend is served only as both witnesses see it, as the same send would be in its own call.
+      const alone = witnessed(
+        {
+          call: call.call,
+          worker: call.worker,
+          kind: call.kind,
+          traceId: call.traceId,
+          startedAt: resend.startedAt,
+          endedAt: resend.endedAt,
+          attempts: [resend],
+          classes: [],
+          pass: true,
+        },
+        kinds.get(call.kind)!,
+        run,
+        marked,
+        loadClasses,
+      );
+      return { ...call, resend: { ...resend, passed: resend.passed && alone.pass } };
+    });
   input.stop?.removeEventListener("abort", stopped);
   if (signalled()) error ??= stopKind(input.stop!);
   return {
@@ -210,6 +261,14 @@ export async function runLoad(input: LoadInput): Promise<LoadRun> {
         sends: sends?.length ?? 0,
         driverMissing: marked ? driverMissing(run, calls, marked) : 0,
       },
+      input.observe
+        ? observedRestart(
+            calls,
+            // The driver's own late, which a witness's mock_cut would otherwise hide.
+            lateByDriver(judged),
+          )
+        : undefined,
+      counting && calls.length ? countedRun(calls) : undefined,
     ),
   };
 }
@@ -219,11 +278,25 @@ const percentile = (sorted: readonly number[], share: number) =>
     ? Math.round(sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))]!)
     : 0;
 
+/**
+ * The run's own status word. Observed, its word, but "failed" when the run is red for any other
+ * reason (a stop, the witness, the loop's lag); counted, always "counted"; else passed or failed.
+ */
+function statusWord(verdict: LoadVerdict) {
+  if (verdict.observe)
+    return verdict.observe.word === "restart_served" && !verdict.passed
+      ? "failed"
+      : `observe_${verdict.observe.word}`;
+  if (verdict.counted) return "counted";
+  return verdict.passed ? "passed" : "failed";
+}
+
 /** The run's public lines: counts and the shape. No boot, request id, trace id, host or account. */
 export function summaryLines(run: LoadRun, shape: LoadShape): string[] {
   const { verdict } = run;
   const lines = [
-    `load status=${verdict.passed ? "passed" : "failed"} calls=${verdict.calls} passes=${verdict.passes} attempts=${verdict.attempts}`,
+    // Observed, the run's status is its own word: never the bar's or the restart phase's "passed".
+    `load status=${statusWord(verdict)} calls=${verdict.calls} passes=${verdict.passes} attempts=${verdict.attempts}`,
     `load classes ${loadOutcomes.map((name) => `${name}=${verdict.counts[name]}`).join(" ")}`,
     verdict.witness.read
       ? `load witness=read sends=${verdict.witness.sends}`
@@ -255,6 +328,8 @@ export function summaryLines(run: LoadRun, shape: LoadShape): string[] {
     "load runtime=not_visible_to_callers join_on=requestId,traceId",
     ...phaseLines(phaseCounts(run.calls, shape, run.killAt)),
   );
+  if (verdict.counted) lines.push(...countedLines(verdict.counted));
+  if (verdict.observe) lines.push(observeLine(verdict.observe));
   if (verdict.restart) {
     const { kill, inFlight, resendPassed, newBoots, goneBoots, passed } = verdict.restart;
     lines.push(
@@ -265,7 +340,7 @@ export function summaryLines(run: LoadRun, shape: LoadShape): string[] {
     ? `${shape.ramp.from}+${shape.ramp.step}/${shape.ramp.intervalMs / 1_000}s`
     : "none";
   lines.push(
-    `load shape concurrency=${shape.concurrency} think_s=${shape.thinkMs / 1_000} duration_s=${shape.durationMs / 1_000} ramp=${ramp} calls=${shape.calls ?? "unbounded"} mix=${shape.mix.map((kind) => `${kind.name}:${kind.weight}`).join(",")}`,
+    `load shape concurrency=${shape.concurrency} think_s=${shape.thinkMs / 1_000} duration_s=${shape.durationMs / 1_000} ramp=${ramp} calls=${shape.calls ?? "unbounded"} mix=${shape.mix.map((kind) => `${kind.name}:${kind.weight}`).join(",")}${shape.onNonPass === "count" ? " on_non_pass=count" : ""}`,
   );
   return lines;
 }

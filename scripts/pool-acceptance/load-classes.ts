@@ -1,5 +1,6 @@
 import { servedClean, type Attempt, type CallRecord } from "./load-call.ts";
 import { delayBarMs, type LoadKind } from "./load-shape.ts";
+import type { CountedRun, ObservedRestart, Resend } from "./load-observe.ts";
 import type { WitnessRead } from "./load-witness.ts";
 
 /**
@@ -81,6 +82,8 @@ export interface JudgedCall extends CallRecord {
   readonly classes: readonly LoadClass[];
   readonly pass: boolean;
   readonly inFlight?: InFlight;
+  /** Observe mode only: the one resend of a call that did not pass, apart from its own sends. */
+  readonly resend?: Resend;
 }
 
 export const inFlightAt = (call: CallRecord, killAt: number | undefined) =>
@@ -133,6 +136,10 @@ export interface LoadVerdict {
   /** Answers per distinct boot, largest first; the boots themselves stay in the artifact. */
   readonly boots: readonly number[];
   readonly restart: Restart | undefined;
+  /** Observe mode only: the restart as the calls show it, with its own closed word. */
+  readonly observe?: ObservedRestart;
+  /** A run that counted instead of stopping (observe included): it never passes by the bar. */
+  readonly counted?: CountedRun;
   /** The kind of error that ended the run early, when one did. */
   readonly error: string | undefined;
   /** The longest an answer could have waited on the driver's own loop; undefined when unmeasured. */
@@ -196,6 +203,8 @@ export function verdictOf(
   error?: string,
   ioLagMaxMs?: number,
   witness: WitnessRead & { readonly driverMissing?: number } = { read: false, sends: 0 },
+  observe?: ObservedRestart,
+  counted?: CountedRun,
 ): LoadVerdict {
   const counts = Object.fromEntries(loadOutcomes.map((name) => [name, 0])) as Record<
     LoadOutcome,
@@ -213,16 +222,20 @@ export function verdictOf(
       if (attempt.boot) served.set(attempt.boot, (served.get(attempt.boot) ?? 0) + 1);
   }
   const restart = kill.armed ? restartOf(calls, kill.at, counts.in_flight_cut) : undefined;
+  const healthy =
+    error === undefined &&
+    calls.length > 0 &&
+    ioLagMaxMs !== undefined &&
+    ioLagMaxMs < ioLagLimitMs &&
+    witness.read &&
+    counts.driver_missing === 0;
   return {
-    passed:
-      error === undefined &&
-      calls.length > 0 &&
-      passes === calls.length &&
-      (restart?.passed ?? true) &&
-      ioLagMaxMs !== undefined &&
-      ioLagMaxMs < ioLagLimitMs &&
-      witness.read &&
-      counts.driver_missing === 0,
+    // Observe mode is judged by its own word alone; every other run by the bar, as before.
+    passed: observe
+      ? healthy && observe.word === "restart_served"
+      : counted
+        ? false
+        : healthy && passes === calls.length && (restart?.passed ?? true),
     calls: calls.length,
     passes,
     attempts,
@@ -230,6 +243,8 @@ export function verdictOf(
     firstFailure,
     boots: [...served.values()].sort((a, b) => b - a),
     restart,
+    ...(observe ? { observe } : {}),
+    ...(counted ? { counted } : {}),
     error,
     ioLagMaxMs,
     witness: { read: witness.read, sends: witness.sends },
