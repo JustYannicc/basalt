@@ -88,36 +88,49 @@ test("interface names reach the log only as a closed set of kinds", () => {
     ["enp0s3", "uplink"],
     ["veth1a2b3c4", "other"],
     ["br-0123456789ab", "other"],
-    ["unknown", "other"],
+    ["unknown", "unknown"],
+    ["unknown0", "other"],
   ] as const)
     assert.equal(interfaceKind(name), kind, name);
 });
 
+const ssStandIns = {
+  answers: [
+    'case "$*" in',
+    "  *-Hltn*) echo 'LISTEN 0 4096 *:8911 *:*' ;;",
+    "  *established*) echo '0 0 [::ffff:192.0.2.5]:8911 [::ffff:10.200.0.1]:40000' ;;",
+    "esac",
+  ].join("\n"),
+  fails: "echo 'ss: broken' >&2; exit 1",
+  connectionsFail: [
+    'case "$*" in',
+    "  *established*) echo 'ss: broken' >&2; exit 1 ;;",
+    "  *) echo 'LISTEN 0 4096 *:8911 *:*' ;;",
+    "esac",
+  ].join("\n"),
+  silent: "exit 0",
+};
+
+// Which shell Boat's command API uses isn't documented, so every shell present here runs it.
+const shells = ["sh", "dash", "bash"].filter(
+  (shell) => spawnSync(shell, ["-c", "true"]).status === 0,
+);
+
 /** Runs the real command in a shell whose `ss` and `ip` are stand-ins. */
-function runAgentCommand(options: { ssFails?: boolean }) {
+function runAgentCommand(ss: keyof typeof ssStandIns, shell: string) {
   const dir = mkdtempSync(join(tmpdir(), "route-scratch-agent-"));
   try {
     const script = (name: string, body: string) => {
       writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`);
       chmodSync(join(dir, name), 0o755);
     };
-    script(
-      "ss",
-      options.ssFails
-        ? "echo 'ss: broken' >&2; exit 1"
-        : [
-            'case "$*" in',
-            "  *-Hltn*) echo 'LISTEN 0 4096 *:8911 *:*' ;;",
-            "  *established*) echo '0 0 [::ffff:192.0.2.5]:8911 [::ffff:10.200.0.1]:40000' ;;",
-            "esac",
-          ].join("\n"),
-    );
+    script("ss", ssStandIns[ss]);
     // Only the plain IPv4 is routed through the tunnel; the mapped form would be the IPv6 table.
     script(
       "ip",
       'if [ "$3" = "10.200.0.1" ]; then echo "10.200.0.1 dev wg0 src 10.200.0.2"; else echo "$3 dev eth9"; fi',
     );
-    return spawnSync("sh", ["-c", agentCommand], {
+    return spawnSync(shell, ["-c", agentCommand], {
       encoding: "utf8",
       env: { PATH: `${dir}:/usr/bin:/bin` },
     });
@@ -127,16 +140,30 @@ function runAgentCommand(options: { ssFails?: boolean }) {
 }
 
 test("a failing ss fails the whole read, rather than reading as no connections", () => {
-  const failed = runAgentCommand({ ssFails: true });
-  assert.notEqual(failed.status, 0);
-  assert.doesNotMatch(failed.stdout, /--- listening/u);
+  for (const shell of shells)
+    for (const ss of ["fails", "connectionsFail"] as const) {
+      const failed = runAgentCommand(ss, shell);
+      assert.notEqual(failed.status, 0, `${shell} ${ss}`);
+      assert.doesNotMatch(failed.stdout, /--- listening/u, `${shell} ${ss}`);
+    }
+});
+
+test("an ss that answers with nothing reads as no connections", () => {
+  for (const shell of shells) {
+    const read = runAgentCommand("silent", shell);
+    assert.equal(read.status, 0, `${shell}: ${read.stderr}`);
+    assert.deepEqual(parseAgentPaths(read.stdout), { listening: [], connections: [] }, shell);
+  }
 });
 
 test("a dual-stack listener's IPv4 peer is routed as plain IPv4, through the tunnel", () => {
-  const read = runAgentCommand({});
-  assert.equal(read.status, 0, read.stderr);
-  assert.deepEqual(parseAgentPaths(read.stdout), {
-    listening: ["any"],
-    connections: [{ via: "wg0", source: "private" }],
-  });
+  for (const shell of shells) {
+    const read = runAgentCommand("answers", shell);
+    assert.equal(read.status, 0, `${shell}: ${read.stderr}`);
+    assert.deepEqual(
+      parseAgentPaths(read.stdout),
+      { listening: ["any"], connections: [{ via: "wg0", source: "private" }] },
+      shell,
+    );
+  }
 });

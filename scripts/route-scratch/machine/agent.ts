@@ -15,19 +15,20 @@ export interface AgentPaths {
   readonly connections: ReadonlyArray<{ readonly via: string; readonly source: AddressClass }>;
 }
 
-// Each ss runs alone first, so a missing or failing ss fails the whole read (set -e sees it), never
-// reads as "no connections". The last field of a listening line is its peer (`*:*`), the one
-// before it the local address; an established line's last field is its peer, whether or not ss
-// prints a state column. A dual-stack socket shows IPv4 peers as ::ffff:a.b.c.d; the route is
-// looked up for the plain IPv4, or the IPv6 table would answer.
+// Each ss runs alone first and exits on failure, so a missing or failing ss fails the whole read,
+// never reads as "no connections", even if the caller's wrapper switches off set -e. The last field
+// of a listening line is its peer (`*:*`), the one before it the local address; an established
+// line's last field is its peer, whether or not ss prints a state column. A dual-stack socket
+// shows IPv4 peers as ::ffff:a.b.c.d; the route is looked up for the plain IPv4, or the IPv6 table
+// would answer. The `[` is escaped: some shells read an unmatched one as a bracket expression.
 export const agentCommand = `set -eu
-listening=$(ss -Hltn '( sport = :${boatAgentPort} )')
-connected=$(ss -Htn state established '( sport = :${boatAgentPort} )')
+listening=$(ss -Hltn '( sport = :${boatAgentPort} )') || exit 1
+connected=$(ss -Htn state established '( sport = :${boatAgentPort} )') || exit 1
 echo '--- listening'
 printf '%s\\n' "$listening" | awk 'NF {print $(NF-1)}'
 echo '--- connected'
 printf '%s\\n' "$connected" | awk 'NF {print $NF}' | while read -r peer; do
-  address=\${peer%:*}; address=\${address#[}; address=\${address%]}
+  address=\${peer%:*}; address=\${address#\\[}; address=\${address%]}
   case "$address" in ::ffff:*.*.*.*) address=\${address#::ffff:} ;; esac
   via=$(ip route get "$address" 2>/dev/null | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1)
   echo "\${via:-unknown} $address"
@@ -35,10 +36,11 @@ done`;
 
 /**
  * The interfaces this machine has, by kind; any other name reads as "other", so no name that
- * could carry an identifier (a MAC or a container id) reaches the log.
+ * could carry an identifier (a MAC or a container id) reaches the log. "unknown" is a failed route
+ * lookup, kept apart from "other". "uplink" is any NIC-shaped name, not proof of the default route.
  */
 export function interfaceKind(name: string) {
-  if (["lo", "wg0", "docker0", "rs-exit0"].includes(name)) return name;
+  if (["lo", "wg0", "docker0", "rs-exit0", "unknown"].includes(name)) return name;
   if (/^(?:eth|ens|eno|enp)\d[a-z0-9]{0,10}$/u.test(name)) return "uplink";
   return "other";
 }
