@@ -4,6 +4,15 @@ import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 
 export const topics = ["accounts", "apps", "membership", "session", "pool-usage", "pool-prices"];
 export const capacityTopics = [...topics, "pool-readings", "pool-samples"];
+/**
+ * Usage and capacity move with every request the pool serves and every reading it collects, so
+ * both accept a read whose heads moved and catch up once they settle (see `viewReads`).
+ */
+export const summaryReads = { topics, settle: ["pool-usage"] } as const;
+export const capacityReads = {
+  topics: capacityTopics,
+  settle: ["pool-usage", "pool-readings", "pool-samples"],
+} as const;
 export const versionOf = (receipt: ChangeReceipt) =>
   receipt.revisions
     .filter((hint) => topics.includes(hint.topic))
