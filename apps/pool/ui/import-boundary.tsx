@@ -2,8 +2,9 @@ import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalSt
 import { ChangeReadRetry, type ChangeWatch } from "apps/client";
 import type { PoolApi } from "./api.ts";
 import { Button, Problem } from "./controls.tsx";
-import { ImportSession, type ImportProgress } from "./import-session.ts";
+import { ImportSession, importLine, type ImportProgress } from "./import-session.ts";
 import { ImportView } from "./import-view.tsx";
+import { pageWidth } from "./app.tsx";
 
 function checkpointKey() {
   return `pool-usage-import:${location.pathname}`;
@@ -83,7 +84,14 @@ export function ImportBoundary({
       } else setAccessError(result.message);
       return result;
     };
-    return { ...api, changes, summary };
+    // History reads no summary; its own usage read answers the same management check.
+    const series: PoolApi["series"] = async (input) => {
+      const result = await api.series(input);
+      if (result.ok) setManager(true);
+      else if (result.error === "unauthorized") setManager(false);
+      return result;
+    };
+    return { ...api, changes, summary, series };
   }, [api, session]);
   const retryAccess = () => {
     api.changes().reconnect();
@@ -112,7 +120,9 @@ export function ImportBoundary({
     location.hash = previousHash.current;
   };
   const open = hash === "#usage-import";
-  const active = ["previewing", "importing", "paused", "error"].includes(progress.phase);
+  const history = location.pathname === "/history";
+  const line = importLine(progress.phase, history ? "history" : "app");
+  const active = line === "progress";
   return (
     <>
       {open &&
@@ -147,8 +157,11 @@ export function ImportBoundary({
           </div>
         ))}
       <div hidden={open}>
-        {manager && (
-          <div className="mx-auto w-full max-w-[56rem] px-6 max-[540px]:px-4">
+        {/* The App tab shows import only while one runs; History, where imported records land, always offers it. */}
+        {manager && line !== null && (
+          <div
+            className={history ? "mx-auto w-full max-w-[56rem] px-6 max-[540px]:px-4" : pageWidth}
+          >
             <section
               className="flex flex-wrap items-center justify-between gap-3 border-b border-border py-4"
               aria-label="Import usage"

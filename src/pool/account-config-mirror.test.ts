@@ -240,3 +240,137 @@ test("a routed custom endpoint key is written with its route like any other key;
     proxy: route,
   });
 });
+
+// Home eca75d6 answers an openai-compatibility read from its auth records, not from what was
+// stored: watcher/synthesizer/config.go:602-617 gives a model with no thinking (and no image) the
+// default levels, and cluster/credential_export.go:450 exports each model as name, alias and
+// thinking only.
+function homeCompatFixture(changed?: Record<string, unknown>) {
+  let groups: Record<string, unknown>[] = [];
+  let writes = 0;
+  const home = new HomeClient(async (path, init) => {
+    assert.equal(path, "/v8/management/config/api-keys/openai-compatibility");
+    if (init?.method === "PUT") {
+      writes++;
+      groups = JSON.parse(String(init.body));
+      return Response.json({ status: "ok", "config-version": 8 });
+    }
+    return Response.json(
+      groups.map((group) => ({
+        ...group,
+        models: (group.models as Record<string, unknown>[]).map((model) => ({
+          name: model.name,
+          alias: model.alias || model.name,
+          ...(model.thinking
+            ? { thinking: model.thinking }
+            : model.image
+              ? {}
+              : { thinking: { levels: ["low", "medium", "high"] } }),
+        })),
+        ...changed,
+      })),
+    );
+  });
+  // The host's custom endpoint account, as patches/0778 writes it.
+  const config = {
+    type: "config",
+    family: "openai-compatibility",
+    token: "synthetic-key",
+    group: {
+      name: `basalt-custom-${first}`,
+      "base-url": "https://gateway.example.test/v1",
+      models: [{ name: "emulated-model", alias: "emulated-model" }],
+    },
+  };
+  return { home, config, writes: () => writes };
+}
+
+test("a custom endpoint account mirrors through Home's defaulted model readback, and a retry writes nothing", async () => {
+  const f = homeCompatFixture();
+  assert.equal((await invoke(f.home, first, "upsert", f.config)).status, 200);
+  assert.equal((await invoke(f.home, first, "upsert", f.config)).status, 200);
+  assert.equal(f.writes(), 1);
+  const unaliased = { ...f.config.group, models: [{ name: "emulated-model" }] };
+  assert.equal(
+    (await invoke(f.home, second, "upsert", { ...f.config, group: unaliased })).status,
+    200,
+  );
+  assert.equal((await invoke(f.home, first, "remove", f.config)).status, 200);
+  assert.equal((await invoke(f.home, first, "remove", f.config)).status, 200);
+  assert.equal(f.writes(), 3);
+  // Per-model fields are Home's own: one it drops or changes doesn't decide what the address answers.
+  const described = {
+    ...f.config.group,
+    models: [{ name: "emulated-model", alias: "emulated-model", "display-name": "Emulated" }],
+  };
+  assert.equal(
+    (await invoke(f.home, first, "upsert", { ...f.config, group: described })).status,
+    200,
+  );
+});
+
+test("a custom endpoint readback that adds, drops or renames a model, or moves the address, is refused and logged", async (t) => {
+  const model = { name: "emulated-model", alias: "emulated-model" };
+  for (const changed of [
+    { models: [model, { name: "other-model", alias: "other-model" }] },
+    { models: [] },
+    { models: [{ ...model, alias: "renamed" }] },
+    { models: [{ ...model, name: "other-upstream" }] },
+    { "base-url": "https://different.example.test/v1" },
+    { name: "different" },
+  ]) {
+    const f = homeCompatFixture(changed);
+    const lines: unknown[][] = [];
+    const errors = t.mock.method(console, "error", (...args: unknown[]) => void lines.push(args));
+    try {
+      assert.equal((await invoke(f.home, first, "upsert", f.config)).status, 503);
+    } finally {
+      errors.mock.restore();
+    }
+    const failed = lines.find(([tag]) => tag === "POOL_ACCOUNT_MIRROR_FAILED");
+    assert.deepEqual(JSON.parse(String(failed?.[1])), {
+      step: "home",
+      failure: "readback_mismatch",
+      ms: 0,
+    });
+  }
+});
+
+test("models Home would fold into one are refused before anything is written", async () => {
+  const f = homeCompatFixture();
+  const folded = {
+    ...f.config.group,
+    models: [
+      { name: "GPT-Model", alias: "GPT-Model" },
+      { name: "gpt-model", alias: "gpt-model" },
+    ],
+  };
+  assert.equal((await invoke(f.home, first, "upsert", { ...f.config, group: folded })).status, 503);
+  assert.equal(f.writes(), 0);
+});
+
+test("a Home write or read that fails logs Home's own status, not a mismatch", async (t) => {
+  for (const [method, status] of [
+    ["PUT", 409],
+    ["GET", 500],
+  ] as const) {
+    const home = new HomeClient(async (_path, init) =>
+      (init?.method ?? "GET") === method
+        ? Response.json({ error: "synthetic" }, { status })
+        : Response.json([]),
+    );
+    const lines: unknown[][] = [];
+    const errors = t.mock.method(console, "error", (...args: unknown[]) => void lines.push(args));
+    try {
+      assert.equal((await invoke(home, first, "upsert")).status, 503);
+    } finally {
+      errors.mock.restore();
+    }
+    const failed = lines.find(([tag]) => tag === "POOL_ACCOUNT_MIRROR_FAILED");
+    assert.deepEqual(JSON.parse(String(failed?.[1])), {
+      step: "home",
+      failure: `status_${status}`,
+      ms: 0,
+    });
+  }
+});
