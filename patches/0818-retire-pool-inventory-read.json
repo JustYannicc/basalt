@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-retire-pool-inventory-read",
+  "file": "0818-retire-pool-inventory-read.patch",
+  "content_sha256": "37749012677ec6cc1bd5d1391d02e78a705b8374de85d8adc1432e3d89fca347",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}

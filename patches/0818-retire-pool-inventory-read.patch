@@ -1,0 +1,633 @@
+diff --git a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts b/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
+deleted file mode 100644
+--- a/apps/hosted/cloud/src/infrastructure/pool-inventory.ts
++++ /dev/null
+@@ -1,218 +0,0 @@
+-import { GroupDatabase } from "@executor-js/hosted-server/groups";
+-import { Cause, Console, Effect, Exit, Option, Schema } from "effect";
+-import { createHash, randomUUID } from "node:crypto";
+-import { poolOwnershipLine, readPoolPopulationAlone } from "./pool-ownership-report.ts";
+-
+-// No caller supplies SQL or a selector. JSON projections stop at known identifier leaves.
+-const queries = {
+-  accounts: "select id, owner, provider, method from executor_accounts order by id limit 1001",
+-  accountAccess: `select account_id, organization_id, creator_id, personal_user_id, kind, audience, revision
+-    from hosted_account_access order by account_id limit 1001`,
+-  accountGroups: `select organization_id, account_id, group_id from hosted_account_groups
+-    order by account_id, group_id limit 1001`,
+-  appAccess: `select id, organization_id, creator_id, audience, revision
+-    from hosted_app_access order by id limit 1001`,
+-  appGroups: `select organization_id, app_id, group_id from hosted_app_groups
+-    order by app_id, group_id limit 1001`,
+-  groups: "select id, organization_id, revision from hosted_groups order by id limit 1001",
+-  groupMembers:
+-    "select group_id, member_id from hosted_group_members order by group_id, member_id limit 1001",
+-  members: `select id, "organizationId", "userId", role from member order by id limit 1001`,
+-  links: `select app, requirement, subject, account, linked_by from hosted_app_account_links
+-    order by app, requirement, subject nulls first, account limit 1001`,
+-  connections: `select id, owner, provider, reconnect_account, revision,
+-    state ->> 'status' as status, state #>> '{account,id}' as account,
+-    state #>> '{interactive,method}' as acquisition_method,
+-    state #>> '{interactive,app}' as acquisition_app,
+-    state #>> '{interactive,version}' as acquisition_version,
+-    state #>> '{interactive,ref}' as acquisition_ref,
+-    target ->> 'app' as target_app, target ->> 'requirement' as target_requirement,
+-    target ->> 'scope' as target_scope
+-    from executor_account_connections order by id limit 1001`,
+-  connectionAccess: `select connection_id, organization_id, creator_id,
+-    destination ->> 'kind' as kind, destination #>> '{audience,kind}' as audience,
+-    target ->> 'app' as target_app, target ->> 'requirement' as target_requirement,
+-    target ->> 'scope' as target_scope
+-    from hosted_connection_access order by connection_id limit 1001`,
+-  connectionGroups: `select c.connection_id, g.value as group_id
+-    from hosted_connection_access c cross join lateral
+-      jsonb_array_elements_text(coalesce(c.destination #> '{audience,groups}', '[]'::jsonb)) g
+-    order by c.connection_id, g.value limit 1001`,
+-  workflowAccounts:
+-    "select id, account, run from executor_workflow_accounts order by id limit 1001",
+-  webhookAccounts:
+-    "select id, account, subscription from executor_webhook_accounts order by id limit 1001",
+-  webhooks:
+-    "select id, app, owner, source_account, revision from executor_webhooks order by id limit 1001",
+-  defaults: `select o.id as organization, p.key as person, p.value #>> '{}' as account
+-    from organization o cross join lateral jsonb_each(coalesce(o.metadata::jsonb -> 'executorKeyAccounts', '{}'::jsonb)) p
+-    order by o.id, p.key limit 1001`,
+-  pools: `select o.id as organization, coalesce(p.value ->> 'owner', p.key) as person, p.value ->> 'app' as app,
+-    p.value ->> 'version' as version, p.value ->> 'account' as account
+-    from organization o cross join lateral jsonb_each(coalesce(o.metadata::jsonb -> 'basaltPools', '{}'::jsonb)) p
+-    order by o.id, p.key limit 1001`,
+-} as const;
+-
+-const Rows = Schema.Array(Schema.Record(Schema.String, Schema.NullOr(Schema.String)));
+-type Section = keyof typeof queries;
+-/** Why the inventory's own read ended without its report: a closed set, never a value. */
+-type Failure =
+-  | "row_cap"
+-  | "value_cap"
+-  | "bytes_cap"
+-  | "not_read_only"
+-  | "statement_timeout"
+-  | "lock_timeout"
+-  | "sql_error"
+-  | "connection"
+-  | "unknown";
+-class InventoryUnavailable extends Schema.TaggedError<InventoryUnavailable>()(
+-  "InventoryUnavailable",
+-  {
+-    failure: Schema.Literals(["row_cap", "value_cap", "bytes_cap", "not_read_only"]),
+-  },
+-) {}
+-
+-const isRecord = (value: unknown): value is Record<string, unknown> =>
+-  typeof value === "object" && value !== null;
+-/** The closed cause of a failed read: its own cap, or the database's own error class. */
+-const failureOf = (cause: Cause.Cause<unknown>, connected: boolean): Failure => {
+-  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+-  if (error instanceof InventoryUnavailable) return error.failure;
+-  if (!connected) return "connection";
+-  const reason = isRecord(error) && isRecord(error.reason) ? error.reason._tag : undefined;
+-  if (reason === "StatementTimeoutError") return "statement_timeout";
+-  if (reason === "LockTimeoutError") return "lock_timeout";
+-  // The pool opens its connection at the first statement, so a refused one arrives as its error.
+-  if (reason === "ConnectionError" || reason === "AuthenticationError") return "connection";
+-  return isRecord(error) ? "sql_error" : "unknown";
+-};
+-
+-/** A separate internal job never initializes the SDK or enters mutating data steps. */
+-export const reportHostPoolInventory = Effect.gen(function* () {
+-  const run = randomUUID();
+-  // Where the read had got to when it ended: a fixed key of `queries`, never a value.
+-  let connected = false;
+-  let section: Section | undefined;
+-  const report = yield* Effect.gen(function* () {
+-    const sql = yield* Effect.flatten(GroupDatabase);
+-    connected = true;
+-    return yield* sql.withTransaction(
+-      Effect.gen(function* () {
+-        yield* sql`set transaction isolation level repeatable read read only`;
+-        yield* sql`set local statement_timeout = '3s'`;
+-        yield* sql`set local lock_timeout = '500ms'`;
+-        yield* sql`set local idle_in_transaction_session_timeout = '5s'`;
+-        const identity =
+-          yield* sql`select current_setting('transaction_read_only') as read_only, transaction_timestamp()::text as snapshot`;
+-        if (identity[0]?.read_only !== "on" || typeof identity[0]?.snapshot !== "string") {
+-          return yield* new InventoryUnavailable({ failure: "not_read_only" });
+-        }
+-        const sections: Record<string, typeof Rows.Type> = {};
+-        for (const [name, query] of Object.entries(queries) as Array<[Section, string]>) {
+-          section = name;
+-          const rows = yield* sql
+-            .unsafe(query)
+-            .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Rows)));
+-          if (rows.length > 1_000) return yield* new InventoryUnavailable({ failure: "row_cap" });
+-          if (
+-            rows.some((row) =>
+-              Object.values(row).some((value) => value !== null && value.length > 512),
+-            )
+-          )
+-            return yield* new InventoryUnavailable({ failure: "value_cap" });
+-          sections[name] = rows;
+-        }
+-        section = undefined;
+-        const report = { snapshot: identity[0].snapshot, sections };
+-        if (Buffer.byteLength(JSON.stringify(report)) > 120_000)
+-          return yield* new InventoryUnavailable({ failure: "bytes_cap" });
+-        return report;
+-      }),
+-    );
+-  }).pipe(
+-    Effect.map((report) => ({ ok: true as const, report })),
+-    Effect.catchCause((cause) =>
+-      Effect.succeed({ ok: false as const, failure: failureOf(cause, connected) }),
+-    ),
+-  );
+-  if (!report.ok) {
+-    yield* Console.info(
+-      JSON.stringify({
+-        inventory: "host-v1",
+-        run,
+-        event: "end",
+-        complete: false,
+-        reason: "query_failed",
+-        // What ended it, from a closed set, and where: a fixed section key, never a value.
+-        failure: report.failure,
+-        ...(section === undefined ? {} : { section }),
+-        migrationGo: false,
+-      }),
+-    );
+-    yield* populationLine(run);
+-    return;
+-  }
+-  const json = JSON.stringify(report.report);
+-  const sha256 = createHash("sha256").update(json).digest("hex");
+-  const chunks = Math.ceil(json.length / 8_000);
+-  for (let index = 0; index < chunks; index++) {
+-    yield* Console.info(
+-      JSON.stringify({
+-        inventory: "host-v1",
+-        run,
+-        event: "part",
+-        index,
+-        data: json.slice(index * 8_000, (index + 1) * 8_000),
+-      }),
+-    );
+-  }
+-  yield* Console.info(
+-    JSON.stringify({
+-      inventory: "host-v1",
+-      run,
+-      event: "end",
+-      complete: true,
+-      sha256,
+-      chunks,
+-      bytes: Buffer.byteLength(json),
+-      coverage: Object.keys(queries),
+-      excluded: ["home-state", "durable-object-state"],
+-      migrationGo: false,
+-    }),
+-  );
+-  yield* populationLine(run);
+-}).pipe(Effect.withTracerEnabled(false));
+-
+-/**
+- * The pool ownership report's one line, after the inventory's own lines, whatever the inventory's
+- * read did: the report reads in its own read-only transaction and bound, so its line never waits on
+- * the inventory, and the inventory's outcome stays the inventory's own.
+- */
+-const populationLine = (run: string) =>
+-  Effect.gen(function* () {
+-    const read = yield* Effect.exit(
+-      Effect.flatten(GroupDatabase).pipe(Effect.flatMap(readPoolPopulationAlone)),
+-    );
+-    const snapshot = Exit.isSuccess(read) ? read.value.snapshot : undefined;
+-    yield* Console.info(
+-      yield* Effect.try(() =>
+-        poolOwnershipLine(
+-          Exit.map(read, (alone) => alone.facts),
+-          run,
+-          snapshot,
+-        ),
+-      ).pipe(
+-        Effect.orElseSucceed(() =>
+-          JSON.stringify({
+-            inventory: "pool-ownership-v1",
+-            run,
+-            snapshot: snapshot ?? null,
+-            complete: false,
+-            reason: "report_failed",
+-            migrationGo: false,
+-          }),
+-        ),
+-      ),
+-    );
+-  });
+diff --git a/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts b/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
+--- a/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
++++ b/apps/hosted/cloud/src/infrastructure/pool-ownership-report.ts
+@@ -1,13 +1,15 @@
+ import type { AppId } from "@executor-js/sdk/core";
+ import type { OrganizationId } from "@executor-js/hosted-server/organization";
+ import { poolSource } from "@executor-js/hosted-server/pool-defaults";
++import { GroupDatabase } from "@executor-js/hosted-server/groups";
+ import { Facts, type Refusal, shapeOf } from "@executor-js/hosted-server/pool-organization";
+-import { Effect, Exit, Schema } from "effect";
++import { Console, Effect, Exit, Schema } from "effect";
+ import type { SqlClient } from "effect/sql";
++import { randomUUID } from "node:crypto";
+ 
+ /**
+- * The pool ownership population, read by the hourly inventory job in a read-only transaction of
+- * its own: every pair a pool token can name. That is each record in an organization's `basaltPools`, each recorded
++ * The pool ownership population, read by the hourly `pool-migration-inventory` job in a read-only
++ * transaction of its own: every pair a pool token can name. That is each record in an organization's `basaltPools`, each recorded
+  * app with the organization that owns it, and each pool app with its owner, recorded or not. A pool
+  * app is a copy whose origin is the pool app's source, whatever name it was given: the catalog
+  * names it `basalt-pool`, a person's default pool `<brand> pool`. Per pair it reads the facts the
+@@ -96,8 +98,8 @@ export const readPoolPopulation = (sql: SqlClient.SqlClient) =>
+   );
+ 
+ /**
+- * The population read in its own read-only, repeatable-read transaction, with the inventory's own
+- * bounds, and the snapshot it read. It runs whether or not the inventory's own read succeeded.
++ * The population read in its own read-only, repeatable-read transaction, bounded so a held lock or
++ * a slow statement ends the read rather than the job, and the snapshot it read.
+  */
+ export const readPoolPopulationAlone = (sql: SqlClient.SqlClient) =>
+   sql.withTransaction(
+@@ -125,9 +127,9 @@ const listed = 50;
+ const covered = 1_000;
+ 
+ /**
+- * The report's one line. It is always written, after the inventory's own lines: `complete: false`
+- * with a reason whenever the read could not cover every pair, so a missing line and an incomplete
+- * one never look alike. Pool ids only, never organization metadata.
++ * The report's one line. It is always written: `complete: false` with a reason whenever the read
++ * could not cover every pair, so a missing line and an incomplete one never look alike. Pool ids
++ * only, never organization metadata.
+  */
+ export function poolOwnershipLine(
+   read: Exit.Exit<PopulationFacts, unknown>,
+@@ -204,3 +206,36 @@ export function poolOwnershipLine(
+     migrationGo: false,
+   });
+ }
++
++/**
++ * The hourly job: the pool ownership report's one line, and nothing else. It never initializes the
++ * SDK or enters mutating data steps. The job keeps the retired migration inventory's name and
++ * schedule, so the hour's `:13` run is still where its line is found.
++ */
++export const reportPoolOwnership = Effect.gen(function* () {
++  const run = randomUUID();
++  const read = yield* Effect.exit(
++    Effect.flatten(GroupDatabase).pipe(Effect.flatMap(readPoolPopulationAlone)),
++  );
++  const snapshot = Exit.isSuccess(read) ? read.value.snapshot : undefined;
++  yield* Console.info(
++    yield* Effect.try(() =>
++      poolOwnershipLine(
++        Exit.map(read, (alone) => alone.facts),
++        run,
++        snapshot,
++      ),
++    ).pipe(
++      Effect.orElseSucceed(() =>
++        JSON.stringify({
++          inventory: "pool-ownership-v1",
++          run,
++          snapshot: snapshot ?? null,
++          complete: false,
++          reason: "report_failed",
++          migrationGo: false,
++        }),
++      ),
++    ),
++  );
++}).pipe(Effect.withTracerEnabled(false));
+diff --git a/apps/hosted/cloud/src/main.ts b/apps/hosted/cloud/src/main.ts
+--- a/apps/hosted/cloud/src/main.ts
++++ b/apps/hosted/cloud/src/main.ts
+@@ -50,7 +50,7 @@ import {
+ } from "@executor-js/sdk/core";
+ import { AppWorkflows } from "./infrastructure/workflows.ts";
+ import { cloudDataSteps } from "./infrastructure/data-steps.ts";
+-import { reportHostPoolInventory } from "./infrastructure/pool-inventory.ts";
++import { reportPoolOwnership } from "./infrastructure/pool-ownership-report.ts";
+ import { cloudProductionOps, productionOpsPath } from "./infrastructure/production-ops/http.ts";
+ import {
+   acceptanceUpstreamBinding,
+@@ -590,7 +590,7 @@ export default Api.make(
+       "agent-grant-expiry": agentGrantExpiry,
+       "native-cleanups": nativeDeviceCleanups,
+       "connection-retention": connectionRetention,
+-      "pool-migration-inventory": reportHostPoolInventory.pipe(Effect.provide(executor)),
++      "pool-migration-inventory": reportPoolOwnership.pipe(Effect.provide(executor)),
+       "personal-data-reporting": personalDataReporting,
+       "account-health-rechecks": accountRechecks,
+     } satisfies Record<BackgroundJob, unknown>;
+diff --git a/e2e/test-plan.ts b/e2e/test-plan.ts
+--- a/e2e/test-plan.ts
++++ b/e2e/test-plan.ts
+@@ -3033,11 +3033,11 @@ export const scenarios = plan({
+     fixtures: "actors",
+     file: "pool-migration-inventory.spec.ts",
+     title:
+-      "Cloud pool migration inventory stays private and read-only through the authenticated cron job",
++      "Cloud pool migration inventory job writes only the pool ownership report, read-only, through the authenticated cron job",
+     targets: {
+       cloud: managedCloud,
+-      "self-host": na("The inventory is an internal Cloud job using the Cloud runtime database."),
+-      local: na("The inventory is an internal Cloud job using the Cloud runtime database."),
++      "self-host": na("The job is an internal Cloud job using the Cloud runtime database."),
++      local: na("The job is an internal Cloud job using the Cloud runtime database."),
+     },
+   },
+   cloudRetiredPoolTokenDryRun: {
+diff --git a/e2e/tests/pool-migration-inventory.spec.ts b/e2e/tests/pool-migration-inventory.spec.ts
+--- a/e2e/tests/pool-migration-inventory.spec.ts
++++ b/e2e/tests/pool-migration-inventory.spec.ts
+@@ -1,83 +1,46 @@
+ import { expect, layer } from "@effect/vitest";
+ import { Effect, Option, Schedule, Schema } from "effect";
+ import { HttpClient } from "effect/http";
+-import { createHash, randomUUID } from "node:crypto";
+ import { scenarios } from "../test-plan.ts";
+-import { Actors } from "../support/actors.ts";
+-import { Api, body } from "../support/api.ts";
++import { Api } from "../support/api.ts";
+ import { HostedLive, withHostedCase } from "../support/case.ts";
+-import { Resource } from "../support/contracts.ts";
+ import { Evidence } from "../support/evidence.ts";
+ import { Target } from "../support/platform.ts";
+-import { appsManifest } from "../support/apps-release.ts";
+-import { provisionedSource } from "../support/provisioned-source.ts";
+ import { logText } from "../support/data-steps.ts";
+ import { hostedRecords, noReport } from "../support/hosted-log.ts";
+-import { writeRows } from "../support/cloud-rows.ts";
+ 
+-const common = { inventory: Schema.Literal("host-v1"), run: Schema.String };
+-const InventoryRecord = Schema.Union([
+-  Schema.Struct({
+-    ...common,
+-    event: Schema.Literal("part"),
+-    index: Schema.Int,
+-    data: Schema.String,
+-  }),
+-  Schema.Struct({
+-    ...common,
+-    event: Schema.Literal("end"),
+-    complete: Schema.Literal(true),
+-    chunks: Schema.Int,
+-    bytes: Schema.Int,
+-    sha256: Schema.String,
+-    coverage: Schema.Array(Schema.String),
+-    migrationGo: Schema.Literal(false),
+-  }),
+-  Schema.Struct({
+-    ...common,
+-    event: Schema.Literal("end"),
+-    complete: Schema.Literal(false),
+-    reason: Schema.String,
+-    migrationGo: Schema.Literal(false),
+-  }),
+-]);
+-const Snapshot = Schema.fromJsonString(
+-  Schema.Struct({
+-    snapshot: Schema.String,
+-    sections: Schema.Record(
+-      Schema.String,
+-      Schema.Array(Schema.Record(Schema.String, Schema.NullOr(Schema.String))),
+-    ),
+-  }),
+-);
+-const App = Schema.Struct({
+-  id: Schema.String,
+-  requirements: Schema.Struct({
+-    accounts: Schema.Struct({ service: Schema.Struct({ provider: Schema.String }) }),
+-  }),
++// The job keeps the retired migration inventory's name and schedule; its one line is the pool
++// ownership report's.
++const OwnershipLine = Schema.Struct({
++  inventory: Schema.Literal("pool-ownership-v1"),
++  run: Schema.String,
++  snapshot: Schema.NullOr(Schema.String),
++  complete: Schema.Boolean,
++  migrationGo: Schema.Literal(false),
+ });
++/** The retired inventory's own lines, which no run may write any more. */
++const retiredInventory = '"inventory":"host-v1"';
+ 
+ class ReportPending extends Schema.TaggedError<ReportPending>()("ReportPending", {
+   message: Schema.String,
+ }) {}
+ 
+-const recordsIn = (text: string) =>
++const linesIn = (text: string) =>
+   hostedRecords(text).flatMap((value) =>
+-    Option.toArray(Schema.decodeUnknownOption(InventoryRecord)(value)),
++    Option.toArray(Schema.decodeUnknownOption(OwnershipLine)(value)),
+   );
+-const records = (log: string) => logText(log).pipe(Effect.map(recordsIn));
+-const nextReport = (log: string, seen: ReadonlySet<string>) =>
++const nextLine = (log: string, seen: ReadonlySet<string>) =>
+   logText(log).pipe(
+     Effect.flatMap((text) => {
+-      const entries = recordsIn(text);
+-      const end = entries.filter((entry) => entry.event === "end" && !seen.has(entry.run)).at(-1);
+-      return end === undefined
++      const lines = linesIn(text);
++      const line = lines.filter((entry) => !seen.has(entry.run)).at(-1);
++      return line === undefined
+         ? Effect.fail(
+             new ReportPending({
+-              message: noReport("inventory report", text, "host-v1", entries.length),
++              message: noReport("pool ownership report", text, "pool-ownership-v1", lines.length),
+             }),
+           )
+-        : Effect.succeed({ end, entries });
++        : Effect.succeed({ line, text });
+     }),
+     Effect.retry({
+       while: (error) => Schema.is(ReportPending)(error),
+@@ -86,56 +49,19 @@ const nextReport = (log: string, seen: ReadonlySet<string>) =>
+     }),
+   );
+ 
+-layer(HostedLive, { excludeTestServices: true })("Pool migration inventory", (it) => {
++layer(HostedLive, { excludeTestServices: true })("Pool migration inventory job", (it) => {
+   it.effect(scenarios.cloudPoolMigrationInventory.title, (context) =>
+     withHostedCase(
+       context,
+       Effect.gen(function* () {
+         const api = yield* Api,
+-          actors = yield* Actors,
+           target = yield* Target,
+           evidence = yield* Evidence,
+           http = yield* HttpClient.HttpClient;
+-        const prefix = `/api/organizations/${actors.organization.id}`;
+         const log = `${target.directory}/cloud.log`;
+-        const deployed = yield* api.request(actors.owner, "POST", `${prefix}/apps/deploy`, {
+-          name: "Inventory fixture",
+-          files: [{ path: "index.ts", content: provisionedSource(false) }, appsManifest],
+-        });
+-        expect(deployed.status).toBe(200);
+-        const app = yield* body(App, deployed),
+-          appPath = `${prefix}/apps/${app.id}`;
+-        yield* Effect.addFinalizer(() =>
+-          api.request(actors.owner, "DELETE", appPath).pipe(Effect.orDie),
+-        );
+-        const connection = yield* body(
+-          Resource,
+-          yield* api.request(
+-            actors.owner,
+-            "POST",
+-            `${appPath}/accounts/user/service/connections`,
+-            {},
+-          ),
+-        );
+-        const label = `inventory-label-${randomUUID()}`;
+-        const saved = yield* api.request(
+-          actors.owner,
+-          "POST",
+-          `${prefix}/connections/${connection.id}/submit`,
+-          {
+-            method: "key",
+-            label,
+-            fields: { token: "fixture-host-key" },
+-          },
+-        );
+-        expect(saved.status).toBe(200);
+-        const account = (yield* body(Resource, saved)).id;
+-        yield* Effect.addFinalizer(() =>
+-          api.request(actors.owner, "DELETE", `${prefix}/accounts/${account}`).pipe(Effect.orDie),
+-        );
+ 
+         yield* evidence.step(
+-          "The report route refuses anonymous callers and wrong dispatch keys",
++          "The job's route refuses anonymous callers and wrong dispatch keys",
+           Effect.gen(function* () {
+             const anonymous = yield* api.session();
+             for (const headers of [{}, { authorization: "Bearer synthetic-wrong-key" }]) {
+@@ -152,7 +78,7 @@ layer(HostedLive, { excludeTestServices: true })("Pool migration inventory", (it
+         );
+ 
+         const trigger = Effect.gen(function* () {
+-          const seen = new Set((yield* records(log)).map((entry) => entry.run));
++          const seen = new Set(linesIn(yield* logText(log)).map((line) => line.run));
+           yield* Effect.scoped(
+             http
+               .get(
+@@ -165,102 +91,21 @@ layer(HostedLive, { excludeTestServices: true })("Pool migration inventory", (it
+                 }),
+               ),
+           );
+-          return yield* nextReport(log, seen);
+-        });
+-        const complete = Effect.gen(function* () {
+-          const { end, entries } = yield* trigger;
+-          expect(end.event).toBe("end");
+-          if (end.event !== "end") return yield* Effect.die("Missing inventory terminal record");
+-          expect(end.complete, "The real cron must produce a complete read-only snapshot").toBe(
++          const { line, text } = yield* nextLine(log, seen);
++          expect(line.complete, "The real cron must produce a complete read-only report").toBe(
+             true,
+           );
+-          if (!end.complete) return yield* Effect.die("Inventory did not complete");
+-          const parts = entries
+-            .filter((entry) => entry.event === "part")
+-            .filter((entry) => entry.run === end.run)
+-            .sort((left, right) => left.index - right.index);
+-          expect(parts.map((part) => part.index)).toEqual(
+-            Array.from({ length: end.chunks }, (_, index) => index),
+-          );
+-          const json = parts.map((part) => part.data).join("");
+-          expect(Buffer.byteLength(json)).toBe(end.bytes);
+-          expect(createHash("sha256").update(json).digest("hex")).toBe(end.sha256);
+-          expect(json).not.toContain("fixture-host-key");
+-          expect(json).not.toContain(label);
+-          const snapshot = yield* Schema.decodeUnknownEffect(Snapshot)(json);
+-          expect(snapshot.sections.accounts).toContainEqual(
+-            expect.objectContaining({
+-              id: account,
+-              provider: app.requirements.accounts.service.provider,
+-              method: "key",
+-            }),
+-          );
+-          expect(snapshot.sections.connections).toContainEqual(
+-            expect.objectContaining({
+-              id: connection.id,
+-              status: "completed",
+-              account,
+-              target_app: app.id,
+-            }),
+-          );
+-          expect(snapshot.sections.links).toContainEqual(
+-            expect.objectContaining({ account, app: app.id, requirement: "service" }),
+-          );
+-          expect(end.coverage).toContain("connectionAccess");
+-          expect(end.migrationGo).toBe(false);
+-          yield* evidence.json("inventory-delivery.json", {
+-            run: end.run,
+-            chunks: end.chunks,
+-            sha256: end.sha256,
+-          });
++          expect(typeof line.snapshot).toBe("string");
++          expect(text, "The retired inventory writes no line").not.toContain(retiredInventory);
++          return line;
+         });
+-        yield* evidence.step(
+-          "The authenticated cron delivers only identifiers and policies with an intact terminal hash",
+-          complete,
+-        );
+-
+-        const malformed = `synthetic-private-method-${"x".repeat(520)}`;
+-        yield* evidence.step(
+-          "Malformed stored metadata produces only a closed failure record",
+-          writeRows("sso-database.json", [
+-            {
+-              sql: "update executor_accounts set method = $1 where id = $2",
+-              params: [malformed, account],
+-            },
+-          ]).pipe(
+-            Effect.andThen(
+-              Effect.gen(function* () {
+-                const { end, entries } = yield* trigger;
+-                expect(end.event).toBe("end");
+-                expect(end).toMatchObject({
+-                  event: "end",
+-                  complete: false,
+-                  reason: "query_failed",
+-                  migrationGo: false,
+-                });
+-                expect(
+-                  entries.filter((entry) => entry.run === end.run && entry.event === "part"),
+-                ).toEqual([]);
+-                expect(JSON.stringify(end)).not.toContain(malformed);
+-              }),
+-            ),
+-            Effect.ensuring(
+-              writeRows("sso-database.json", [
+-                {
+-                  sql: "update executor_accounts set method = $1 where id = $2",
+-                  params: ["key", account],
+-                },
+-              ]).pipe(Effect.orDie),
+-            ),
+-          ),
+-        );
+-        yield* evidence.step(
+-          "Restoring the retained account permits another complete report",
+-          complete,
++        const first = yield* evidence.step(
++          "The authenticated cron writes the pool ownership report's line, complete, and no inventory line",
++          trigger,
+         );
+-        expect(
+-          (yield* api.request(actors.owner, "GET", `${prefix}/accounts/${account}`)).status,
+-        ).toBe(200);
++        const second = yield* evidence.step("Each run of the job writes its own report", trigger);
++        expect(second.run).not.toBe(first.run);
++        yield* evidence.json("pool-ownership-runs.json", { runs: [first.run, second.run] });
+       }),
+     ),
+   );

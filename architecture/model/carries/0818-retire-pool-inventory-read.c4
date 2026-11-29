@@ -1,0 +1,7 @@
+model {
+  extend basalt.toolsGateway.poolMembership {
+    metadata {
+      constraint "The hourly pool-migration-inventory job runs only the pool ownership report. It keeps its name and its 13 * * * * schedule, writes the report's one line each run, and writes no migration inventory line: the retired inventory's reads, report parts, caps and failure names are gone, and nothing reads its report."
+    }
+  }
+}
