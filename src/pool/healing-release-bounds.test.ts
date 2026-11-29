@@ -4,8 +4,12 @@ import * as timing from "./runtime-slots/forced-restart-timing.ts";
 import { readinessCommandSeconds, readinessWaitMs } from "./readiness-budget.ts";
 import { poolLifecycle } from "./lifecycle.ts";
 import { policyHealthLeaseMs } from "./runtime-health.ts";
-import { probeBudgetMs } from "./availability.ts";
-import { legacyRestartReplyMs, recoveryReplyMarginMs } from "./runtime-recovery.ts";
+import {
+  legacyRestartReplyMs,
+  recoveryApprovalLifeMs,
+  recoveryApprovalSkewMs,
+  recoveryReplyMarginMs,
+} from "./runtime-recovery.ts";
 
 test("a healing release's two bounds follow every part they are made of", () => {
   // Recomputed from the parts, so a part that grows while a bound stays put fails here.
@@ -49,14 +53,13 @@ test("the legacy recovery workflow's reply budget is the sum of its path's waits
   // recovery reply test walks the real path at these limits, so a wait the sum misses fails there.
   assert.equal(
     legacyRestartReplyMs,
-    probeBudgetMs +
-      policyHealthLeaseMs +
-      policyHealthLeaseMs +
+    recoveryApprovalSkewMs +
+      recoveryApprovalLifeMs +
       timing.forcedStopGraceMs +
       poolLifecycle.startupTimeoutMs +
       policyHealthLeaseMs +
       poolLifecycle.readinessRetryMs +
       recoveryReplyMarginMs,
   );
-  assert.equal(legacyRestartReplyMs, 295_500);
+  assert.equal(legacyRestartReplyMs, 337_500);
 });
