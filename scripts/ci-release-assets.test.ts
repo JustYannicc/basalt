@@ -18,12 +18,13 @@ import { test } from "node:test";
 import {
   checkRuntimeEnvironment,
   omitReleaseLifecycles,
+  omitsReleaseDownloads,
   releaseOnlyDependencies,
 } from "./ci/dependency-lifecycles.ts";
 import { desktopAssetKey, electronBuilderConfig } from "./ci/desktop-release-assets.ts";
 import { installUpstreamDependencies } from "./upstream-dependencies.ts";
 
-test("Check and release preparations reuse only their own dependency generations", async () => {
+test("an opted-in preparation and the default reuse only their own dependency generations", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "basalt-release-policy-"));
   const names = ["BASALT_UPSTREAM_CACHE", "BASALT_CI_OMIT_RELEASE_DOWNLOADS"];
   const previous = names.map((name) => process.env[name]);
@@ -145,23 +146,83 @@ test("desktop asset versions survive unrelated dependency changes and separate p
   assert.throws(() => desktopAssetKey("{}", "linux-x64"), /locked electron version/);
 });
 
-test("Check does not invoke upstream release packaging that requires the omitted runtimes", () => {
+test("preparation omits the release runtimes unless a run opts in with false", () => {
+  const previous = process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS;
+  try {
+    for (const [value, omits] of [
+      [undefined, true],
+      ["true", true],
+      ["", true],
+      ["false", false],
+    ] as const) {
+      if (value === undefined) delete process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS;
+      else process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS = value;
+      assert.equal(omitsReleaseDownloads(), omits, String(value));
+    }
+    // A misspelt opt-in must not silently omit.
+    for (const value of ["0", "FALSE", "no"]) {
+      process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS = value;
+      assert.throws(omitsReleaseDownloads, /must be true or false/, value);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS;
+    else process.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS = previous;
+  }
+});
+
+test("a misspelt download flag stops preparation before it touches the tree", () => {
+  const fixture = mkdtempSync(join(tmpdir(), "basalt-release-flag-"));
+  try {
+    // No upstream.json or patches: a check placed any later fails on those instead.
+    mkdirSync(join(fixture, ".upstream"));
+    writeFileSync(join(fixture, ".upstream/kept"), "prepared earlier");
+    const result = spawnSync(
+      process.execPath,
+      [new URL("./prepare-upstream.ts", import.meta.url).pathname, "--root", fixture],
+      { env: { ...process.env, BASALT_CI_OMIT_RELEASE_DOWNLOADS: "0" }, encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /BASALT_CI_OMIT_RELEASE_DOWNLOADS must be true or false/);
+    assert.deepEqual(readdirSync(join(fixture, ".upstream")), ["kept"]);
+    assert.equal(readFileSync(join(fixture, ".upstream/kept"), "utf8"), "prepared earlier");
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("no workflow that prepares the upstream tree installs or runs the omitted runtimes", () => {
   const { parse } = createRequire(new URL("./architecture/package.json", import.meta.url))("yaml");
-  const workflow = parse(
-    readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
-  );
-  assert.equal(workflow.env.BASALT_CI_OMIT_RELEASE_DOWNLOADS, "true");
   const releaseRuntimeCommand =
     /(?:scripts\/releases\/|apps\/local\/desktop\/|\bdugite\b|bun run releases?:|bun run desktop:|bunx electron|electron\/cli\.js|e2e:desktop)/;
-  const checkJob = (steps: { run?: string }[], id: string) => {
+  type Job = { steps?: Step[] };
+  const prepares = (step: Step) =>
+    /\bprepare:upstream\b/.test(step.run ?? "") ||
+    (step.uses === "./.github/actions/setup-browser" &&
+      String(step.with?.["prepare-upstream"]) === "true");
+  const checkJob = (steps: Step[], id: string) => {
     for (const step of steps) assert.doesNotMatch(step.run ?? "", releaseRuntimeCommand, id);
   };
-  for (const [id, job] of Object.entries(workflow.jobs) as [
-    string,
-    { steps: { run?: string }[] },
-  ][]) {
-    checkJob(job.steps, id);
+  const directory = new URL("../.github/workflows/", import.meta.url);
+  let preparingJobs = 0;
+  for (const name of readdirSync(directory).filter((file) => /\.ya?ml$/.test(file))) {
+    const source = readFileSync(new URL(name, directory), "utf8");
+    // The default lives in code; a workflow setting the flag would make its own copy of it.
+    assert.doesNotMatch(source, /BASALT_CI_OMIT_RELEASE_DOWNLOADS/, name);
+    const workflow = parse(source) as { jobs?: Record<string, Job> };
+    for (const [id, job] of Object.entries(workflow.jobs ?? {})) {
+      if (!(job.steps ?? []).some(prepares)) continue;
+      preparingJobs += 1;
+      checkJob(job.steps ?? [], `${name} ${id}`);
+    }
   }
+  // Check, the release, production and the pool lanes all prepare; an empty scan proves nothing.
+  assert.ok(preparingJobs > 40, String(preparingJobs));
+  for (const action of readdirSync(new URL("../.github/actions/", import.meta.url)))
+    for (const file of ["action.yml", "action.yaml"]) {
+      const path = new URL(`../.github/actions/${action}/${file}`, import.meta.url);
+      if (existsSync(path))
+        assert.doesNotMatch(readFileSync(path, "utf8"), /BASALT_CI_OMIT_RELEASE_DOWNLOADS/, action);
+    }
   for (const command of [
     "node .upstream/apps/local/desktop/scripts/launcher.mjs",
     "bun run desktop:start",
@@ -243,7 +304,13 @@ test("the electron-builder config is package.json's build plus only the Electron
   }
 });
 
-type Step = { name?: string; shell?: string; run?: string };
+type Step = {
+  name?: string;
+  shell?: string;
+  run?: string;
+  uses?: string;
+  with?: Record<string, unknown>;
+};
 const workflowSteps = (workflow: string, job: string): Step[] => {
   const { parse } = createRequire(new URL("./architecture/package.json", import.meta.url))("yaml");
   const path = new URL("../.github/workflows/" + workflow, import.meta.url);
