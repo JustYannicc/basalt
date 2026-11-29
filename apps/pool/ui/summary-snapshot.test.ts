@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { authorityOf, catchUp, combinable } from "./summary-snapshot.ts";
+import { authorityOf, capacityOnly, catchUp, combinable } from "./summary-snapshot.ts";
 
 const version = (membership: string, usage: string) =>
   [`membership:*=${membership}`, `pool-usage:app_a=${usage}`, "session:*=1"].join("\n");
@@ -21,4 +21,16 @@ test("capacity is shown beside a summary only when both saw the same members and
   assert.equal(combinable(version("1", "4"), version("1", "9")), true, "usage alone differs");
   assert.equal(combinable(version("1", "4"), version("2", "4")), false, "a member was added");
   assert.equal(combinable(undefined, version("2", "4")), true, "nothing to compare yet");
+});
+
+test("capacity is read on its own only beside the summary on screen, at the heads it was read at, with no load running", () => {
+  assert.equal(capacityOnly(version("1", "4"), version("1", "4"), false), true);
+  assert.equal(capacityOnly(version("1", "4"), version("2", "4"), false), false, "members moved");
+  assert.equal(capacityOnly(version("1", "4"), version("1", "9"), false), false, "usage moved");
+  assert.equal(capacityOnly(undefined, version("1", "4"), false), false, "no summary on screen");
+  assert.equal(
+    capacityOnly(version("1", "4"), version("1", "4"), true),
+    false,
+    "a load is running",
+  );
 });

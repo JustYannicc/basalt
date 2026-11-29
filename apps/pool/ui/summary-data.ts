@@ -1,5 +1,6 @@
 import { ChangeReadRetry, type ChangeWatch, type ChangeReceipt } from "apps/client";
 import {
+  capacityOnly,
   capacityReads,
   catchUp,
   combinable,
@@ -56,6 +57,9 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
   const capacityNeedsRead = useRef(false);
   const [reading, setReading] = useState<object>();
   const [failed, setFailed] = useState<{ query: typeof query; message: string }>();
+  /** The version of the summary on screen, and the load still running, if any. */
+  const shownSummary = useRef<string | undefined>(undefined);
+  const loading = useRef<number | undefined>(undefined);
   const kept = useRef<{
     api: PoolApi;
     key: string;
@@ -80,6 +84,8 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
       if (current === undefined || currentCapacity === undefined) return;
       const pending = latest.current;
       const id = ++pending.id;
+      // A newer load takes over an older one's capacity read, so only the latest one counts.
+      loading.current = id;
       const marker = {};
       setReading(marker);
       setFailed(undefined);
@@ -101,6 +107,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
       let remaining = reuse ? 1 : 2;
       const finish = () => {
         if (--remaining !== 0) return;
+        if (loading.current === id) loading.current = undefined;
         setReading((value) => (value === marker ? undefined : value));
         if (id !== pending.id) return;
         // Parts read at different heads catch up: at once across a member or account change,
@@ -116,6 +123,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
           versions.set(part, version);
         const { summary } = pieces;
         if (summary === undefined) return;
+        shownSummary.current = versions.get("summary");
         // Capacity read under other members or accounts than the summary is never combined with
         // it; it shows again once both are read under the same ones.
         const capacity = combinable(versions.get("summary"), versions.get("capacity"))
@@ -234,8 +242,11 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
         if (
           !previous ||
           !receipt ||
-          versionOf(receipt) !== previous.version ||
-          capacityRead.current
+          !capacityOnly(
+            shownSummary.current,
+            versionOf(receipt),
+            loading.current !== undefined || capacityRead.current !== undefined,
+          )
         )
           return;
         const id = pending.id;
@@ -252,7 +263,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
             if (id !== pending.id) return;
             // Read under other members or accounts than the summary on screen: it is not shown
             // beside that summary; both are read again at once.
-            if (!combinable(previous.version, version)) {
+            if (!combinable(shownSummary.current, version)) {
               watch.current?.request();
               return;
             }
@@ -270,7 +281,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
                               value: withRequests(value.value, snapshot.value.summary.value),
                             }
                           : value,
-                      coherent: snapshot.value.coherent && version === previous.version,
+                      coherent: snapshot.value.coherent && version === shownSummary.current,
                     },
                   }
                 : snapshot,
@@ -301,6 +312,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
       },
       revoked: () => {
         kept.current = undefined;
+        shownSummary.current = undefined;
         setSnapshot(undefined);
       },
     });
@@ -317,6 +329,7 @@ export function useSummary(api: PoolApi, range: RangeChoice, by: Breakdown) {
         kept.current = undefined;
         capacityRead.current?.controller.abort();
         capacityRead.current = undefined;
+        shownSummary.current = undefined;
         setSnapshot(undefined);
       },
     });

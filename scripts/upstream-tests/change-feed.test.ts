@@ -28,6 +28,8 @@ function backend() {
     streamOpens: 0,
     currentReads: 0,
     moving: false,
+    /** A head read answers with the heads as they were when it was asked, this much later. */
+    currentLatency: 0,
   };
   const streams: Array<{
     controller: ReadableStreamDefaultController<Uint8Array>;
@@ -56,9 +58,12 @@ function backend() {
     assert.equal(url, CURRENT);
     state.currentReads++;
     if (state.moving) heads.set("accounts", String(Number(heads.get("accounts")) + 1));
+    const asked = revisions();
+    if (state.currentLatency > 0)
+      await new Promise((resolve) => setTimeout(resolve, state.currentLatency));
     return new Response(
       JSON.stringify({
-        revisions: revisions(),
+        revisions: asked,
         ...(state.identity === undefined ? {} : { identity: state.identity }),
         ...(state.validUntil === undefined ? {} : { validUntil: state.validUntil }),
       }),
@@ -1236,4 +1241,36 @@ test("a read whose readings moved only during its body reads again once they set
     ["1", "2"],
     "shown with the heads before the move, then read again with it",
   );
+});
+
+test("a settling watch is not failed by hints on topics it does not follow that land while its head read is in flight", async (t) => {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  server.heads.set("pool-readings", "1");
+  server.state.currentLatency = 200;
+  let shown = 0;
+  const failed: unknown[] = [];
+  const view = feed.watch({
+    ...viewReads,
+    refresh: () =>
+      view
+        .read(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        })
+        .then(() => void shown++)
+        .catch((error) => void failed.push(error)),
+  });
+  t.after(() => view.stop());
+  await flush();
+  server.handshake();
+  await flush();
+  // The pool serves requests all along: a usage hint every 100 ms, which the view does not follow.
+  let usage = 1;
+  for (let ms = 100; ms <= 3_000; ms += 100) {
+    server.commit("pool-usage", String(++usage));
+    t.mock.timers.tick(100);
+    await flush();
+  }
+  assert.deepEqual(failed, [], "no attempt failed for usage it does not show");
+  assert.equal(shown, 1, "it was shown from its first read and not read again");
 });

@@ -19,6 +19,12 @@ export const authorityOf = (version: string) =>
     .split("\n")
     .filter((line) => !summaryReads.settle.some((topic) => line.startsWith(`${topic}:`)))
     .join("\n");
+/**
+ * Capacity may be read again on its own, beside the summary on screen, only while no load runs and
+ * the heads it would be read at are the ones that summary was read at.
+ */
+export const capacityOnly = (shown: string | undefined, version: string, busy: boolean) =>
+  !busy && shown !== undefined && shown === version;
 /** Two parts may be shown together only when they saw the same members and accounts. */
 export const combinable = (a: string | undefined, b: string | undefined) =>
   a === undefined || b === undefined || authorityOf(a) === authorityOf(b);

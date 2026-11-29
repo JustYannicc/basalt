@@ -41,6 +41,7 @@ export class PoolViewSnapshots {
   /** When each pool's view, or every view (`*`), was last invalidated in this process. */
   private invalidatedAt = new Map<string, number>();
   private saving = new Set<string>();
+  private saveAgain = new Set<string>();
   /** When a read of each pool's view last started, and when a fresh one was last asked for. */
   private readStartedAt = new Map<string, number>();
   private freshAt = new Map<string, number>();
@@ -136,13 +137,18 @@ export class PoolViewSnapshots {
    * they pause, one read saves the view; it never reads while they continue.
    */
   private saveWhenQuiet(pool: string, read: () => Promise<HomeViewData>) {
-    if (this.saving.has(pool)) return;
+    // A read overtaken while a save runs asks again once that save ends.
+    if (this.saving.has(pool)) {
+      this.saveAgain.add(pool);
+      return;
+    }
     this.saving.add(pool);
     const work = (async () => {
       let since = this.now();
       const giveUpAt = since + saveWaitMs;
       let gaveWay = false;
-      for (let tries = 0; tries < saveTries; tries++) {
+      // Only its own reads count as tries; giving way to other reads does not.
+      for (let tries = 0; tries < saveTries;) {
         for (let quiet = this.quietFor(pool); quiet < saveQuietMs; quiet = this.quietFor(pool)) {
           if (this.now() >= giveUpAt) return;
           await new Promise((resolve) => setTimeout(resolve, saveQuietMs - quiet));
@@ -160,13 +166,18 @@ export class PoolViewSnapshots {
           await this.revalidations.get(pool)?.catch(() => {});
           continue;
         }
+        if (this.now() >= giveUpAt) return;
+        tries++;
         const { committed } = await this.readOnce(pool, read);
         since = this.now();
         if (committed) return;
       }
     })()
       .catch(() => {})
-      .finally(() => this.saving.delete(pool));
+      .finally(() => {
+        this.saving.delete(pool);
+        if (this.saveAgain.delete(pool)) this.saveWhenQuiet(pool, read);
+      });
     this.defer(work);
   }
   async view(pool: string, fresh: boolean, read: () => Promise<HomeViewData>) {

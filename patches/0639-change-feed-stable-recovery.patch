@@ -282,7 +282,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        );
        if (stream === owner) lost();
      } catch {
-@@ -467,10 +604,49 @@
+@@ -467,10 +604,56 @@
        .join("\n");
    const sameHeads = (watch: WatchState, left: Current, right: Current) =>
      headVersion(watch, left) === headVersion(watch, right);
@@ -302,13 +302,20 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
 +      .map((hint) => `${revisionKey(hint)}=${hint.revision}`)
 +      .sort()
 +      .join("\n");
-+  /** The fence checks a `settle` watch's settling topics as the page knows them. */
++  /**
++   * For a `settle` watch, a key whose move must hold still across its read: a topic it follows and
++   * does not settle. Hints on any other topic, usage under a view or readings under a summary,
++   * never fail its read.
++   */
++  const authority = (watch: WatchState, key: string) =>
++    interested(watch, key) && !settling(watch, topicOf.get(key));
++  /** The fence checks a `settle` watch's other topics as the page knows them. */
 +  const fenced = (watch: WatchState, value: Current) =>
 +    watch.options.settle === undefined
 +      ? value.revisions
 +      : value.revisions.map((hint) => {
 +          const newer = known.get(revisionKey(hint));
-+          return settling(watch, hint.topic) &&
++          return !authority(watch, revisionKey(hint)) &&
 +            newer !== undefined &&
 +            newerRevision(newer, hint.revision)
 +            ? { ...hint, revision: newer }
@@ -316,12 +323,12 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
 +        });
 +  /**
 +   * Every head this page knows, including acknowledged writes, is at or below `value`'s; for a
-+   * `settle` watch, every head but its settling topics'.
++   * `settle` watch, every head of the authority topics it follows.
 +   */
 +  const coversKnown = (value: Current, watch?: WatchState) => {
      const read = new Map(value.revisions.map((hint) => [revisionKey(hint), hint.revision]));
      for (const [key, revision] of known) {
-+      if (watch !== undefined && settling(watch, topicOf.get(key))) continue;
++      if (watch !== undefined && !authority(watch, key)) continue;
 +      const seen = read.get(key);
 +      if (seen === undefined || newerRevision(revision, seen)) return false;
 +    }
@@ -334,7 +341,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        const seen = read.get(key);
        if (seen === undefined || newerRevision(revision, seen)) return false;
      }
-@@ -488,6 +664,10 @@
+@@ -488,6 +671,10 @@
    };
  
    const onActive = (active: boolean) => {
@@ -345,7 +352,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
      if (!active) {
        // Hidden pages hold nothing open; showing it again handshakes and compares heads.
        disconnect();
-@@ -515,8 +695,18 @@
+@@ -515,8 +702,18 @@
          deadline: undefined,
          dirty: true,
          reading: false,
@@ -365,7 +372,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
        };
        if (
          options.accepted !== undefined &&
-@@ -541,55 +731,84 @@
+@@ -541,55 +738,84 @@
          read: async <T>(
            work: () => Promise<T>,
            publish?: (value: T, version: string, receipt: ChangeReceipt) => void,
@@ -463,7 +470,7 @@ diff --git a/packages/apps/src/browser/change-feed.ts b/packages/apps/src/browse
            clearTimeout(watch.deadline);
            watches.delete(watch);
            if (watches.size > 0) return;
-@@ -624,6 +843,7 @@
+@@ -624,6 +850,7 @@
        window.removeEventListener("online", online);
        for (const watch of watches) {
          watch.abort.abort();
