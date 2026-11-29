@@ -19,8 +19,13 @@ export interface LoadRamp {
 }
 
 export interface LoadShape {
-  /** Workers at the end of the ramp; each sends calls back to back. */
+  /** Workers at the end of the ramp; each sends its calls one after another. */
   readonly concurrency: number;
+  /**
+   * How long each worker waits after a call ends before it starts its next: a person's or an
+   * agent's time between calls. 0 sends back to back.
+   */
+  readonly thinkMs: number;
   /** No call starts after this long; calls in flight then still finish. */
   readonly durationMs: number;
   /** At most this many calls in all, when set: a short smoke run. */
@@ -66,6 +71,7 @@ export const defaultMix: readonly LoadKind[] = [
 
 export const defaultShape: LoadShape = {
   concurrency: 5,
+  thinkMs: 0,
   durationMs: 10 * 60_000,
   calls: undefined,
   ramp: undefined,
@@ -147,6 +153,7 @@ export function parseLoadShape(text: string | undefined): LoadShape {
     calls: input.calls === undefined ? undefined : integer(input, "calls", 1, 1_000_000),
     ramp,
     maxAttempts: integer(input, "maxAttempts", 1, 10, defaultShape.maxAttempts),
+    thinkMs: integer(input, "thinkSeconds", 0, 600, defaultShape.thinkMs / 1_000) * 1_000,
     attemptTimeoutMs:
       integer(input, "attemptTimeoutSeconds", 10, 600, defaultShape.attemptTimeoutMs / 1_000) *
       1_000,
