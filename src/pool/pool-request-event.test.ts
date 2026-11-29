@@ -13,12 +13,12 @@ const {
 } = await import(workerModule);
 
 const text = new TextEncoder();
+// A driven step yields first, so its caller runs on to its next await before the clock moves: a
+// mark taken while the step is still pending then misses the step's time.
+const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 /** The real forward path with a synthetic runtime; the event is read where evlog writes it. */
-function harness(
-  context: TestContext,
-  options: { env?: object; fail?: Error; admission?: number; warm?: number | Error } = {},
-) {
+function harness(context: TestContext, options: { env?: object; fail?: Error; warm?: Error } = {}) {
   const events: Record<string, unknown>[] = [];
   context.mock.method(console, "info", (value: unknown) => {
     if (value && typeof value === "object" && "outcome" in value)
@@ -29,19 +29,13 @@ function harness(
   const dependencies = {
     env: { POOL_APP_SIGNING_KEY: "fixture", ...options.env },
     appModel: { pool: "pool-private-name", person: "person-private-name", keyId: 987654321 },
-    memberships: {
-      configured: async () => {
-        if (options.admission) await wait(options.admission);
-        return false;
-      },
-    },
+    memberships: { configured: async () => false },
     streams: { active: 3 },
     protection: {},
     computers: { observeUsage: async () => {} },
     lifecycle: Promise.resolve({
       warm: async () => {
-        if (options.warm instanceof Error) throw options.warm;
-        if (options.warm) await wait(options.warm);
+        if (options.warm) throw options.warm;
         return { boot_id: "fixture" };
       },
     }),
@@ -106,12 +100,14 @@ test("a streamed model response is one event whose hops add up to its total", as
     arrival,
     memberships: {
       configured: async () => {
+        await settled();
         now += 7;
         return false;
       },
     },
     lifecycle: Promise.resolve({
       warm: async () => {
+        await settled();
         now += 11;
         return { boot_id: "fixture" };
       },
@@ -209,18 +205,38 @@ test("a refusal before dispatch names its guard and claims no runtime time", asy
   assert.doesNotMatch(JSON.stringify(event), /private-/);
 });
 
-for (const [slow, options, hop, other] of [
-  ["membership", { admission: 80 }, "admissionMs", "dispatchMs"],
-  ["readiness", { warm: 80 }, "dispatchMs", "admissionMs"],
+for (const [slow, hop, other] of [
+  ["membership", "admissionMs", "dispatchMs"],
+  ["readiness", "dispatchMs", "admissionMs"],
 ] as const)
   test(`a slow ${slow} check is ${hop}, not ${other}`, async (context) => {
-    const h = harness(context, options);
-    await (await h.forward(modelRequest())).text();
+    // The test's own clock: the slow check takes 80 ms on it once it has yielded and nothing else
+    // moves it, so its hop is exactly 80 and the other exactly 0, however the timers run under load.
+    let now = 1_000_000;
+    const epoch = Date.now() - now;
+    context.mock.method(performance, "now", () => now);
+    context.mock.method(Date, "now", () => epoch + now);
+    const slowly =
+      <T>(value: T) =>
+      async () => {
+        await settled();
+        now += 80;
+        return value;
+      };
+    const h = harness(context);
+    await (
+      await h.forward(
+        modelRequest(),
+        slow === "membership"
+          ? { memberships: { configured: slowly(false) } }
+          : { lifecycle: Promise.resolve({ warm: slowly({ boot_id: "fixture" }) }) },
+      )
+    ).text();
     await h.drain();
 
     const [event] = h.events;
-    assert.ok(Number(event![hop]) >= 75, `${hop} ${event![hop]}`);
-    assert.ok(Number(event![hop]) >= Number(event![other]) + 50, `${other} ${event![other]}`);
+    assert.equal(event![hop], 80);
+    assert.equal(event![other], 0);
   });
 
 test("a refusal routing builds after dispatch is unanswered and names its step", async (context) => {
