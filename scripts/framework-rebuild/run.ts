@@ -11,7 +11,13 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DependencyKeyMismatch, rebuildInput, pinPreparation, verifyGeneration } from "./input.ts";
+import {
+  DependencyKeyMismatch,
+  pinPreparation,
+  rebuildEnvironment,
+  rebuildInput,
+  verifyGeneration,
+} from "./input.ts";
 import { finishRebuild, hashManifest } from "./manifest.ts";
 
 const temporary = process.env.RUNNER_TEMP ?? "";
@@ -40,11 +46,7 @@ try {
     mkdirSync(output, { mode: 0o700 });
     const logs = join(temporary, "framework-rebuild-logs");
     mkdirSync(logs, { mode: 0o700 });
-    // Unset, each commit's own preparation picks the dependency install its production deploy
-    // made: release workflows never set the flag, so older sources install every lifecycle and
-    // newer ones omit the release-only runtimes.
-    const commandEnvironment = { ...process.env };
-    delete commandEnvironment.BASALT_CI_OMIT_RELEASE_DOWNLOADS;
+    const commandEnvironment = rebuildEnvironment(process.env);
     const execute = (command: string, args: string[], cwd: string) => {
       const log = openSync(join(logs, `${phase}.log`), "a", 0o600);
       try {
