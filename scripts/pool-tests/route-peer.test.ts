@@ -450,9 +450,28 @@ test("routed credentials and sign-ins leave only through their route, refused ro
     assert.deepEqual(seen.tunnels, []);
 
     // Refused tunnel (I2 1008) and a gateway with its route down (I1 0x02): nothing reaches the provider.
-    // The node answers with its refusal, which names the listener, or, when its own retry has
-    // already cooled the credential down after the refused attempts, with auth_unavailable, which
-    // names no proxy. Either way every attempt went to the route and nothing was sent.
+    // The node answers with its refusal, which names the listener, or, once a refused attempt has
+    // cooled the credential for that model for a minute, with one of two labels for that same
+    // state, neither naming a proxy: auth_unavailable, or model_cooldown when its retry reaches
+    // Home after Home applied the failure, because Home's dispatch counts a transient failure
+    // inside a retry round as a cooldown. Which one is timing. Either way every attempt went to
+    // the route and nothing was sent.
+    const homeCooled = (body: string, model: string) => {
+      let error: Record<string, unknown> | undefined;
+      try {
+        error = (JSON.parse(body) as { error?: Record<string, unknown> }).error;
+      } catch {
+        return false;
+      }
+      // Exactly Home's retry-round answer as the node relays it. A quota cooldown is a different
+      // body, with a reset time, and is never accepted as a refused route.
+      return (
+        error?.message === `model_cooldown: All credentials for model ${model} are cooling down` &&
+        error.type === "rate_limit_error" &&
+        !("reset_time" in error) &&
+        !("reset_seconds" in error)
+      );
+    };
     const refusals: Record<string, string> = {};
     for (const [model, modelRoute] of [
       ["refused-model", refused],
@@ -466,7 +485,7 @@ test("routed credentials and sign-ins leave only through their route, refused ro
       const answer = await routeDownAnswer(request, new Response(body, { status: raw.status }));
       const shown = await answer.text();
       const marker = body.includes(routePeerAddress);
-      const cooled = !marker && body.includes("auth_unavailable");
+      const cooled = !marker && (body.includes("auth_unavailable") || homeCooled(body, model));
       refusals[model] = marker ? "marker" : cooled ? "cooled" : "no_marker";
       assert.ok(!shown.includes(routePeerAddress) && !shown.includes("models.example.test"), shown);
       assert.ok(marker || cooled, `${model}: the node's refusal changed shape: ${body}`);
