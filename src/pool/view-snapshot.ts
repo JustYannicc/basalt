@@ -18,13 +18,27 @@ interface Saved {
 const revisionsKey = "pool-view-revisions-v1";
 const snapshotKey = (pool: string) => `pool-view-snapshot-v1:${pool}`;
 
+/** A fresh read that could not be saved is saved again once invalidations pause this long. */
+const saveQuietMs = 2_000;
+/** At most this many tries at that save; the next fresh read starts again. */
+const saveTries = 3;
+
 /** Only complete public account data is retained. Caller authority stays outside this cache. */
 export class PoolViewSnapshots {
   private queue: Promise<unknown> = Promise.resolve();
   private revalidations = new Map<string, Promise<HomeViewData>>();
   private storage: ChunkStorage;
   private defer: (work: Promise<void>) => void;
-  constructor(storage: Storage, defer: (work: Promise<void>) => void) {
+  private now: () => number;
+  /** When each pool's view, or every view (`*`), was last invalidated in this process. */
+  private invalidatedAt = new Map<string, number>();
+  private saving = new Set<string>();
+  constructor(
+    storage: Storage,
+    defer: (work: Promise<void>) => void,
+    now: () => number = Date.now,
+  ) {
+    this.now = now;
     this.storage = new ChunkStorage({
       get: storage.get.bind(storage),
       put: storage.put.bind(storage),
@@ -54,6 +68,7 @@ export class PoolViewSnapshots {
     });
   }
   async invalidate(pool?: string): Promise<void> {
+    this.invalidatedAt.set(pool ?? "*", this.now());
     await this.run(async () => {
       const revision = (await this.storage.get<Revision>(revisionsKey)) ?? { all: 0, pools: {} };
       if (pool === undefined) revision.all++;
@@ -88,6 +103,46 @@ export class PoolViewSnapshots {
     );
     return work;
   }
+  /** The saved view, without reading Home or starting a revalidation. */
+  async retained(pool: string): Promise<HomeViewData | undefined> {
+    return (await this.saved(pool))?.data;
+  }
+  /** Reads once; saves only when nothing invalidated the view meanwhile. */
+  private async readOnce(pool: string, read: () => Promise<HomeViewData>) {
+    const revision = await this.run(() => this.revision(pool));
+    const data = await read();
+    const committed = await this.run(async () => {
+      if (revision !== (await this.revision(pool))) return false;
+      await this.storage.put(snapshotKey(pool), { revision, data } satisfies Saved);
+      return true;
+    });
+    return { data, committed };
+  }
+  private quietFor(pool: string) {
+    const last = Math.max(
+      this.invalidatedAt.get(pool) ?? -Infinity,
+      this.invalidatedAt.get("*") ?? -Infinity,
+    );
+    return this.now() - last;
+  }
+  /**
+   * Under steady invalidations no read could be saved, and every later mount would miss. Once
+   * they pause, one read saves the view; it never reads while they continue.
+   */
+  private saveWhenQuiet(pool: string, read: () => Promise<HomeViewData>) {
+    if (this.saving.has(pool)) return;
+    this.saving.add(pool);
+    const work = (async () => {
+      for (let tries = 0; tries < saveTries; tries++) {
+        for (let quiet = this.quietFor(pool); quiet < saveQuietMs; quiet = this.quietFor(pool))
+          await new Promise((resolve) => setTimeout(resolve, saveQuietMs - quiet));
+        if ((await this.readOnce(pool, read)).committed) return;
+      }
+    })()
+      .catch(() => {})
+      .finally(() => this.saving.delete(pool));
+    this.defer(work);
+  }
   async view(pool: string, fresh: boolean, read: () => Promise<HomeViewData>) {
     const saved = fresh ? undefined : await this.saved(pool);
     if (saved && !fresh) {
@@ -98,6 +153,10 @@ export class PoolViewSnapshots {
       if (fresh) {
         // A prior read may have captured its body before the caller's revision baseline.
         await this.revalidations.get(pool)?.catch(() => {});
+        // One read answers; the view behind it is saved now, or once invalidations pause.
+        const { data, committed } = await this.readOnce(pool, read);
+        if (!committed) this.saveWhenQuiet(pool, read);
+        return { data, source: "live" as const, revalidationFailed: false };
       }
       const data = await this.revalidate(pool, read);
       return { data, source: "live" as const, revalidationFailed: false };

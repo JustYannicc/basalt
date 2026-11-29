@@ -24,12 +24,12 @@ type Context = QueryContext<typeof requirements>;
 export const view = query(
   {
     description:
-      "This pool's accounts with their limit windows, reading freshness and banked resets, and its supported providers. Set fresh to await revalidation instead of returning the retained view.",
-    input: object({ fresh: boolean().optional() }),
+      "This pool's accounts with their limit windows, reading freshness and banked resets, and its supported providers. Set fresh to await revalidation instead of returning the retained view. Set saved to answer only from the retained view, without reading the pool's accounts: a pool with none saved answers no_saved_view.",
+    input: object({ fresh: boolean().optional(), saved: boolean().optional() }),
   },
-  async (ctx: Context, { fresh }): Promise<Result<PoolView>> => {
+  async (ctx: Context, { fresh, saved }): Promise<Result<PoolView>> => {
     const [result, present] = await Promise.all([
-      control<PoolView>(ctx, fresh ? "/pool?fresh=true" : "/pool"),
+      control<PoolView>(ctx, fresh ? "/pool?fresh=true" : saved ? "/pool?saved=only" : "/pool"),
       readProviderAccountViews(ctx),
     ]);
     return result.ok ? { ok: true, value: present(result.value) } : result;
