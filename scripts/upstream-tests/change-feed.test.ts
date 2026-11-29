@@ -16,8 +16,9 @@ import {
   summaryController,
   summaryShown,
   type SummaryQuery,
-  type SummarySnapshot,
+  type SummaryParts,
 } from "../../apps/pool/ui/summary-controller.ts";
+import { noParts } from "../../apps/pool/ui/summary-draw.ts";
 import { defaultRange, rangeKey } from "../../apps/pool/ui/summary-model.ts";
 import type { PoolApi } from "../../apps/pool/ui/api.ts";
 
@@ -1483,9 +1484,8 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     red.push(`${kind} ${line}`);
   };
   let view: PoolState = initialPoolState;
-  let snapshot: SummarySnapshot | undefined;
+  let parts: SummaryParts = noParts;
   let reading: object | undefined;
-  let failed: { query: SummaryQuery; message: string } | undefined;
   const okValue = (value: unknown) => {
     const result = value as { ok?: boolean; value?: Partial<Truth> } | undefined;
     return result?.ok === true ? result.value : undefined;
@@ -1498,9 +1498,9 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   const summaries = summaryController({
     range: defaultRange,
     now: () => Date.now(),
-    setSnapshot: (update) => {
-      snapshot = typeof update === "function" ? update(snapshot) : update;
-      const value = snapshot?.value;
+    setParts: (next) => {
+      parts = next;
+      const value = summaryShown(query, parts, reading).state;
       // COHERENCE: capacity is never drawn beside usage read under other members or accounts.
       const capacity = authorityOf(okValue(value?.capacity));
       const beside = authorityOf(okValue(value?.personal) ?? okValue(value?.summary));
@@ -1513,9 +1513,6 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
     setReading: (update) => {
       reading = typeof update === "function" ? update(reading) : update;
     },
-    setFailed: (next) => {
-      failed = next;
-    },
   });
   let query: SummaryQuery = { api, key: rangeKey(defaultRange), by: "provider" };
   const stopView = views.start();
@@ -1527,7 +1524,7 @@ async function pageLoad(t: TestContext, schedule: Schedule) {
   /** What the page draws now; a member's page draws their own usage and no capacity. */
   const screen = (): Record<string, Panel> => {
     const pool = poolShown(view);
-    const usage = summaryShown(query, snapshot, reading, failed);
+    const usage = summaryShown(query, parts, reading);
     // The "couldn't confirm" line speaks for what is drawn; a panel with nothing drawn says it
     // could not be read itself.
     const banner = usage.failed !== undefined;
@@ -1764,3 +1761,90 @@ for (let start = 0; start < schedules.length; start += chunk) {
     assert.deepEqual(red.slice(0, 10), [], `${schedulesRed} of ${part.length} schedules red`);
   });
 }
+
+/**
+ * One open App tab for ten minutes with nobody using the pool: Home's captures move usage every
+ * 150 s and collection moves readings every 60 s. Counts each body read; `GEN_IDLE=1` prints them.
+ */
+async function idleTab(t: TestContext, role: "manager" | "member") {
+  const { server, feed, watch: harness } = setup(t, ["session"]);
+  harness.stop();
+  for (const topic of ["membership", "apps", "pool-readings", "pool-samples", "pool-prices"])
+    server.heads.set(topic, "1");
+  const counts = { view: 0, summary: 0, personal: 0, capacity: 0 };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const api = {
+    changes: () => feed,
+    view: async (options: { saved?: boolean } = {}) => {
+      if (options.saved) return { ok: false, error: "no_saved_view", message: "none" };
+      counts.view++;
+      await sleep(1_000);
+      return { ok: true, value: { accounts: [], reading: { source: "live" } } };
+    },
+    summary: async (input: { from: string; to: string }) => {
+      counts.summary++;
+      await sleep(2_000);
+      if (role === "member") return { ok: false, error: "unauthorized", message: "Managers only" };
+      return {
+        ok: true,
+        value: {
+          ...input,
+          homeCapture: { completeHours: [], capturedAt: null },
+          requestsByHour: [],
+        },
+      };
+    },
+    personalOverview: async () => {
+      counts.personal++;
+      await sleep(1_000);
+      return { ok: true, value: {} };
+    },
+    capacity: async (_days: number, now: number) => {
+      counts.capacity++;
+      await sleep(500);
+      return { ok: true, value: { to: now, points: [] } };
+    },
+  } as unknown as PoolApi;
+  const views = poolViewController(api, () => {});
+  const summaries = summaryController({
+    range: defaultRange,
+    now: () => Date.now(),
+    setParts: () => {},
+    setReading: () => {},
+  });
+  const stopView = views.start();
+  const stopSummary = summaries.start({ api, key: rangeKey(defaultRange), by: "provider" });
+  t.after(() => {
+    stopView();
+    stopSummary();
+  });
+  await flush();
+  server.handshake();
+  await flush();
+  // Ten minutes of moves, then 30 s for the last one's read.
+  for (let second = 1; second <= 630; second++) {
+    if (second <= 600 && second % 150 === 0)
+      server.commit("pool-usage", String(Number(server.heads.get("pool-usage")) + 1));
+    if (second <= 600 && second % 60 === 0)
+      server.commit("pool-readings", String(Number(server.heads.get("pool-readings")) + 1));
+    if (second % 15 === 0) server.heartbeat();
+    t.mock.timers.tick(1_000);
+    await flush();
+  }
+  if (process.env.GEN_IDLE) console.error(`IDLE ${role} ${JSON.stringify(counts)}`);
+  return counts;
+}
+
+test("an open App tab reads the summary once per usage change, and the view and capacity once per readings change", async (t) => {
+  for (const role of ["manager", "member"] as const) {
+    await t.test(role, async (run) => {
+      const counts = await idleTab(run, role);
+      // The first load reads each part once; then four usage moves and ten readings moves.
+      assert.equal(counts.view, 1 + 10, "the view follows readings, never usage");
+      assert.equal(counts.summary, 1 + 4, "one summary read per usage move");
+      if (role === "member") assert.equal(counts.personal, 1 + 4);
+      // Capacity follows both, with at most one catch-up beside the summary per usage move.
+      assert.ok(counts.capacity <= 1 + 10 + 4 + 4, `capacity read ${counts.capacity} times`);
+    });
+  }
+});
