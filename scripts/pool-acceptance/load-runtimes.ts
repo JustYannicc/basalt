@@ -18,7 +18,12 @@ export class RuntimeOrdinals {
     return ordinal;
   }
   /** The call as the load writes it: each attempt's boot replaced by its runtime's ordinal. */
-  record<T extends Pick<CallRecord, "attempts"> & { readonly inFlight?: InFlight }>(call: T): T {
+  record<
+    T extends Pick<CallRecord, "attempts"> & {
+      readonly inFlight?: InFlight;
+      readonly resend?: { readonly boot?: string };
+    },
+  >(call: T): T {
     const named = <A extends { readonly boot?: string }>(attempt: A): A =>
       attempt.boot === undefined
         ? attempt
@@ -29,6 +34,7 @@ export class RuntimeOrdinals {
       ...call,
       attempts: call.attempts.map(named),
       ...(call.inFlight && resend ? { inFlight: { ...call.inFlight, resend: named(resend) } } : {}),
+      ...(call.resend ? { resend: named(call.resend) } : {}),
     };
   }
 }

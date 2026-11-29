@@ -38,7 +38,7 @@ on:
         type: string
         default: ""
       kill_at:
-        description: load only, the restart phase's kill time (epoch ms or ISO); arms the in-flight-cut class
+        description: load only, the restart phase's kill time (epoch ms or ISO), which arms the in-flight-cut class; or observe, to read a restart from the calls themselves
         required: false
         type: string
         default: ""
