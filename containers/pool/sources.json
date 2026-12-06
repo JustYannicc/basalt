@@ -361,8 +361,8 @@
     },
     "node": {
       "repository": "router-for-me/CLIProxyAPI",
-      "commit": "47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
-      "sha256": "a4f7b758ce83d4a2a344eb60169838b9c2046168c569a1e85c0b79b9a9c517e4",
+      "commit": "b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00",
+      "sha256": "86a62b1ca990fa9caf6cf71a1b281c12b5cac6bf50b4c40d762d9f758ec9f9c2",
       "patches": [
         {
           "identity": "cliproxy-node-metadata-only-diagnostics",

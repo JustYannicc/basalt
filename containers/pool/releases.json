@@ -19,17 +19,17 @@
     },
     "node": {
       "repository": "router-for-me/CLIProxyAPI",
-      "tag": "v8.1.7",
-      "commit": "47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
+      "tag": "v8.1.17",
+      "commit": "b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00",
       "binary": "cli-proxy-api",
       "assets": {
         "amd64": {
-          "name": "CLIProxyAPI_8.1.7_linux_amd64_no-plugin.tar.gz",
-          "sha256": "c41cc3a3b1a43f9404e1e14d613c89fe068f68db8fd2365c5f5e87184419927d"
+          "name": "CLIProxyAPI_8.1.17_linux_amd64_no-plugin.tar.gz",
+          "sha256": "5856fcefb7b5c1696c47d6dd4c9645812b9305d5e2328ffac49e679ce21e1fbe"
         },
         "arm64": {
-          "name": "CLIProxyAPI_8.1.7_linux_aarch64_no-plugin.tar.gz",
-          "sha256": "caf3184d4411b874acdc51b4d632330caea5b1e579420c40229000b074776cd9"
+          "name": "CLIProxyAPI_8.1.17_linux_aarch64_no-plugin.tar.gz",
+          "sha256": "962471854f03a6aa171abc90056623cb4d3508f6786a657d7f6f1e1e25d417f6"
         }
       }
     }
