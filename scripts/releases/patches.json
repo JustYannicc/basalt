@@ -3,6 +3,6 @@
   "repository": "UsefulSoftwareCo/executor",
   "pool_carries": {
     "manifest": "containers/pool/sources.json",
-    "content_sha256": "3ab7e5b03b56f635316b969459807049439f2e2bfd82ab1c6db8e6ec0ed591f0"
+    "content_sha256": "277f65cfae55596b4ad5df673b65b7dfdc2daac2e3e0664736d78cdef5809396"
   }
 }
