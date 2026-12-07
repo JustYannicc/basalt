@@ -1,5 +1,5 @@
 {
-  "attribution": "Includes adapted PlanYield open dataset, https://planyield.dev/data/, CC BY 4.0. Vendor evidence checked 2026-11-28. Seeds expire; they are not a permanent entitlement table.",
+  "attribution": "Includes adapted PlanYield open dataset, https://planyield.dev/data/, CC BY 4.0. Vendor evidence checked 2026-12-07. Seeds expire; they are not a permanent entitlement table.",
   "entries": [
     {
       "vendor": "anthropic",
@@ -15,10 +15,10 @@
       "sources": [
         "https://support.claude.com/en/articles/11049741-what-is-the-max-plan"
       ],
-      "checkedAt": 1795881375558,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796674494879,
+      "fetchedAt": 1796674494879,
       "detail": "Session and weekly allowance stated by the vendor",
-      "expiresAt": 1797090975558,
+      "expiresAt": 1797884094879,
       "revision": "2026-10-30",
       "sourceId": "claude-max"
     },
@@ -36,10 +36,10 @@
       "sources": [
         "https://support.claude.com/en/articles/11049741-what-is-the-max-plan"
       ],
-      "checkedAt": 1795881375558,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796674494879,
+      "fetchedAt": 1796674494879,
       "detail": "Session and weekly allowance stated by the vendor",
-      "expiresAt": 1797090975558,
+      "expiresAt": 1797884094879,
       "revision": "2026-11-09",
       "sourceId": "claude-max"
     },
@@ -57,10 +57,10 @@
       "sources": [
         "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
       ],
-      "checkedAt": 1795881375558,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796674494879,
+      "fetchedAt": 1796674494879,
       "detail": "Pool policy: Max 20x counts as twenty Pro-eq; the vendor names it the plan that became Ultra",
-      "expiresAt": 1797090975558,
+      "expiresAt": 1797884094879,
       "revision": "2026-10-30",
       "sourceId": "claude-ultra"
     },
@@ -78,10 +78,10 @@
       "sources": [
         "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
       ],
-      "checkedAt": 1795881375558,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796674494879,
+      "fetchedAt": 1796674494879,
       "detail": "Pool policy: Max 20x counts as twenty Pro-eq; the vendor names it the plan that became Ultra",
-      "expiresAt": 1797090975558,
+      "expiresAt": 1797884094879,
       "revision": "2026-11-09-max20x-20",
       "sourceId": "claude-ultra"
     },
@@ -99,10 +99,10 @@
       "sources": [
         "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
       ],
-      "checkedAt": 1795881375558,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796674494879,
+      "fetchedAt": 1796674494879,
       "detail": "Weekly; verified Ultra accounts have no five-hour cap",
-      "expiresAt": 1797090975558,
+      "expiresAt": 1797884094879,
       "revision": "2026-11-09",
       "sourceId": "claude-ultra"
     },
