@@ -143,6 +143,12 @@ export class BoundSlotDriver implements SlotDriver {
       throw error;
     }
   }
+  /** Two rounds of the target's health and Home reads, each bounded at 1 s, behind its queue. */
+  async prepareCrash(identity: SlotIdentity, envelope: string) {
+    return (
+      await this.call(identity, "runtime-crash-prepare", { envelope }, AbortSignal.timeout(5_000))
+    ).json();
+  }
   async crash(identity: SlotIdentity, envelope: string) {
     return (
       await this.call(identity, "runtime-crash", { envelope }, AbortSignal.timeout(2_000))
@@ -369,13 +375,17 @@ export async function runtimeRequest(
     const text = await request.text();
     const value: unknown = runtimeInput(() => JSON.parse(text));
     const action = new URL(request.url).pathname;
-    if (action === "/runtime-crash") {
+    if (action === "/runtime-crash" || action === "/runtime-crash-prepare") {
       const { envelope } = runtimeInput(() =>
         Schema.decodeUnknownSync(Schema.Struct({ envelope: Schema.String }), {
           onExcessProperty: "error",
         })(value),
       );
-      return Response.json(await endpoint.crash(envelope));
+      return Response.json(
+        await (action === "/runtime-crash"
+          ? endpoint.crash(envelope)
+          : endpoint.prepareCrash(envelope)),
+      );
     } else if (action === "/runtime-crash-inspect") {
       const { identity, nonce } = runtimeInput(() =>
         Schema.decodeUnknownSync(Schema.Struct({ identity: SlotIdentity, nonce: Schema.String }), {

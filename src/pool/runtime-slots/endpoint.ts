@@ -1,7 +1,7 @@
-import { crashOwnedRuntime } from "../runtime-crash-owner.ts";
+import { fireOwnedCrash, prepareOwnedCrash } from "../runtime-crash-owner.ts";
 import { resumeGone, resumeLayerPort, resumeRoute, toLayer } from "../stream-resume.ts";
 import { assertFollowerHome, crashTargetsCell, homeTopologyPath } from "../runtime-crash-cell.ts";
-import { crashAuditKey } from "../runtime-crash-contract.ts";
+import { crashAuditKey, crashLatchMs } from "../runtime-crash-contract.ts";
 import { Schema } from "effect";
 import { isModelLifetimePath } from "../model-lifetime-contract.ts";
 import { legacyConnections } from "./legacy-drain.ts";
@@ -75,7 +75,7 @@ export interface EndpointEnvironment extends RuntimeEnvironment {
    */
   POOL_ALLOW_MASTER_CRASH?: string;
 }
-/** How long the target may take to prove it still serves, right before it is signalled. */
+/** How long the target may take to prove it still serves, in each round of a kill's prepare. */
 const crashHealthTimeoutMs = 1_000;
 /** Home's management port. The channel maps it to the peer port inside a cell. */
 const homeManagementPort = 8327;
@@ -112,6 +112,11 @@ export class RuntimeEndpoint {
   private leaseProofs = new Map<string, number>();
   private settleFailures = new Map<string, number>();
   private adoption: RuntimeCodeAdoption;
+  /**
+   * The prepared kill holding the queue for its fire: only that nonce, signed at that time, may
+   * signal. Every start of this container goes through the queue; see `crash` for its boot.
+   */
+  private crashLatch?: { nonce: string; at: number; release(): void };
   constructor(
     ctx: ControllerState,
     env: EndpointEnvironment,
@@ -169,34 +174,94 @@ export class RuntimeEndpoint {
     this.queue = pending.catch(() => {});
     return pending;
   }
-  crash(envelope: string) {
-    return this.serialize(async () => {
-      const cell = await crashTargetsCell(this.env.POOL_DEPLOYMENT_KEY ?? "", envelope);
-      // Killing the master can lose a provider token rotation, so only a disposable stage may do
-      // it, and only by naming the primary. A cell target must be a proven follower everywhere.
-      const masterAllowed = !cell && this.env.POOL_ALLOW_MASTER_CRASH === "true";
-      return crashOwnedRuntime(
+  /**
+   * A fault-injection kill's own checks, before the controller proves a sibling's capacity. Once
+   * they pass, this runtime's queue stays held for the fire, at most `crashLatchMs`: no call is
+   * admitted and no container starts between the last check and the signal.
+   */
+  prepareCrash(envelope: string) {
+    return new Promise<{ prepared: true; at: number }>((answer, refuse) => {
+      void this.serialize(async () => {
+        const prepared = await this.crashChecks(envelope).catch((error: unknown) => {
+          refuse(error);
+          return undefined;
+        });
+        if (!prepared) return;
+        await new Promise<void>((released) => {
+          const latch = {
+            nonce: prepared.command.nonce,
+            at: prepared.command.at,
+            // Cleared before the queue moves on, so a fire that checks it can't race the bound.
+            release: () => {
+              clearTimeout(timer);
+              if (this.crashLatch === latch) this.crashLatch = undefined;
+              released();
+            },
+          };
+          const timer = setTimeout(latch.release, crashLatchMs);
+          this.crashLatch = latch;
+          answer({ prepared: prepared.prepared, at: prepared.at });
+        });
+      });
+    });
+  }
+  private async crashChecks(envelope: string) {
+    const cell = await crashTargetsCell(this.env.POOL_DEPLOYMENT_KEY ?? "", envelope);
+    // Killing the master can lose a provider token rotation, so only a disposable stage may do
+    // it, and only by naming the primary. A cell target must be a proven follower everywhere.
+    const masterAllowed = !cell && this.env.POOL_ALLOW_MASTER_CRASH === "true";
+    return prepareOwnedCrash(
+      this.ctx,
+      this.env.POOL_DEPLOYMENT_KEY ?? "",
+      this.code,
+      envelope,
+      async (identity) => {
+        if ((await this.activity.inspect(identity))?.phase !== "open")
+          throw new SlotRefused("draining");
+        await this.health(identity, AbortSignal.timeout(crashHealthTimeoutMs));
+        if (masterAllowed) return;
+        const { configuration } = await this.store.read(identity);
+        await assertFollowerHome(cell ? "cell" : "primary", (signal) =>
+          this.channel.fetch(
+            configuration,
+            new Request(`http://pool${homeTopologyPath}`, { signal }),
+            homeManagementPort,
+          ),
+        );
+      },
+    );
+  }
+  /**
+   * The kill itself, inside the controller's capacity proof, or the controller's release after a
+   * refusal. Outside the queue, which the prepare holds for it; a fire or release for the held
+   * kill lets the queue go whatever it decides. A container this slot launched ends rather than
+   * change its boot, and every start waits in the held queue, so its record names the running
+   * boot. One it adopted can recover Home in place under a new boot, so its boot is read again.
+   */
+  async crash(envelope: string) {
+    let held: { release(): void } | undefined;
+    try {
+      return await fireOwnedCrash(
         this.ctx,
         this.env.POOL_DEPLOYMENT_KEY ?? "",
         this.code,
         envelope,
+        (command) => {
+          const latch = this.crashLatch;
+          if (latch?.nonce !== command.nonce || latch.at !== command.at) return false;
+          held = latch;
+          return true;
+        },
         async (identity) => {
-          if ((await this.activity.inspect(identity))?.phase !== "open")
-            throw new SlotRefused("draining");
-          await this.health(identity, AbortSignal.timeout(crashHealthTimeoutMs));
-          if (masterAllowed) return;
-          // Stays last: the owner signals right after this check returns.
-          const { configuration } = await this.store.read(identity);
-          await assertFollowerHome(cell ? "cell" : "primary", (signal) =>
-            this.channel.fetch(
-              configuration,
-              new Request(`http://pool${homeTopologyPath}`, { signal }),
-              homeManagementPort,
-            ),
-          );
+          const { record } = await this.store.read(identity);
+          if (!sameIdentity(record.identity, identity)) throw new SlotRefused("identity");
+          if (!isLaunchAuthorization(record.authorization))
+            await this.health(identity, AbortSignal.timeout(crashHealthTimeoutMs));
         },
       );
-    });
+    } finally {
+      held?.release();
+    }
   }
   async inspectCrash(identity: SlotIdentity, nonce: string) {
     this.bound(identity);

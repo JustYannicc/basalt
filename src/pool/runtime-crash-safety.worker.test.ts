@@ -5,6 +5,7 @@ import { fleetWorkerFixture } from "../../scripts/pool-tests/runtime-fleet-worke
 import { RuntimeFleetState } from "./runtime-fleet/state.ts";
 import {
   crashAuditKey,
+  crashNonceKey,
   RuntimeCrashCommand,
   RuntimeCrashInspectCommand,
 } from "./runtime-crash-contract.ts";
@@ -98,20 +99,42 @@ test("failed audit persistence cannot signal compute", { timeout: 15_000 }, asyn
 });
 
 test(
-  "capacity observations expire before a delayed owner health reply can signal",
+  "a capacity proof that runs out on its way to the signal cannot signal",
   { timeout: 15_000 },
   async (context) => {
     let now = Date.now();
     context.mock.method(Date, "now", () => now);
     const { f, command } = await ready(context);
-    let checks = 0;
-    f.old.hooks.health = async () => {
-      if (++checks === 2) now += 1_001;
+    // The owner's own reads come before the proof now. The proof outlives the controller's
+    // decision, which commits this nonce, and runs out before the fire reaches the owner.
+    const afterCommit = f.old.storage.afterCommit;
+    f.old.storage.afterCommit = (keys) => {
+      afterCommit(keys);
+      if (keys.includes(crashNonceKey(command.nonce))) now += 1_001;
     };
     assert.equal((await f.command("runtime-crash", command)).status, 409);
     assert.deepEqual(f.old.calls.signals, []);
+    const audit = await f.old.storage.get<{ status: string }>(crashAuditKey(command.nonce));
+    assert.equal(audit?.status, "armed");
   },
 );
+
+test("a root its slot did not launch, whose boot changes while the kill is held, is not signalled", async (context) => {
+  const { f, command } = await ready(context);
+  // The adopted root recovers Home in place under a new boot, with no start through the queue:
+  // here after the prepare's last health read, while its last Home read is answered.
+  let reads = 0;
+  answerTopology(f.old.home, () => {
+    if (++reads === 2) f.old.replaceBoot();
+    return Response.json(followerTopology());
+  });
+  context.mock.method(console, "error", () => {});
+  const response = await f.command("runtime-crash", command);
+  assert.equal(response.status, 409, await response.clone().text());
+  assert.deepEqual(f.old.calls.signals, []);
+  assert.equal(f.old.ctx.container.running, true);
+  assert.notEqual(f.old.identity().bootId, command.identity.bootId);
+});
 
 test(
   "concurrent crash nonces cannot signal the same boot twice",
