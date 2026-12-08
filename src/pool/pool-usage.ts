@@ -1,3 +1,4 @@
+import { authRefused } from "../../apps/pool/account-health.ts";
 import { routingOutlooks } from "./routing-outlooks.ts";
 import type { CapacityOutlookInput } from "./routing-attention.ts";
 import { publishRoutingDemand } from "./routing-demand.ts";
@@ -253,11 +254,12 @@ export class PoolUsage {
               account: account.id,
               provider: account.provider,
               windowSeconds: window.period.seconds!,
+              // Serving state: Home's file state and a credential refusal. A stale or otherwise
+              // failed reading says nothing about serving; the forecast holds its last balance.
               usable:
                 account.state === "active" &&
                 account.credentialFailure === undefined &&
-                !account.readingFailed &&
-                account.freshness === "fresh",
+                !authRefused(account),
               sourceContinuous:
                 account.credentialFailure === undefined &&
                 !account.readingFailed &&

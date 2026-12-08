@@ -30,12 +30,6 @@ const { chromium } = require("playwright");
 const ready = { name: "basalt:pool-accounts-ready", version: 2, snapshot: false };
 const failed = { ok: false, error: "backend_unavailable", message: "Synthetic pool failure" };
 const empty = { isOwner: true, providers: [], accounts: [] };
-// "21.11.2026 14:30 UTC": the pool writes record times day-month-year on a 24-hour clock.
-const utcMoment = (value) => {
-  const at = new Date(value);
-  const two = (number) => String(number).padStart(2, "0");
-  return `${two(at.getUTCDate())}.${two(at.getUTCMonth() + 1)}.${at.getUTCFullYear()} ${two(at.getUTCHours())}:${two(at.getUTCMinutes())} UTC`;
-};
 const emptyUsage = {
   ok: true,
   value: {
@@ -975,37 +969,37 @@ test(
               await frame
                 .getByRole("heading", { name: "Do we have enough accounts?", exact: true })
                 .waitFor();
-              await frame.locator("#capacity article").nth(1).waitFor();
+              const enough = frame.getByRole("region", {
+                name: "Do we have enough accounts?",
+                exact: true,
+              });
+              await enough.getByRole("listitem").nth(1).waitFor();
               await settled();
-              assert.equal(await frame.locator("#capacity article").count(), 2);
-              const claude = frame.getByRole("article", { name: "Anthropic", exact: true });
+              // One row per lab in the pool; the app key has no lab row.
+              assert.equal(await enough.getByRole("listitem").count(), 2);
+              const claude = enough.getByRole("listitem", { name: "Anthropic", exact: true });
+              const codex = enough.getByRole("listitem", { name: "OpenAI", exact: true });
               // Each lab carries its own mock logo: Claude's icon for Anthropic, ChatGPT's for OpenAI.
               assert.equal(await labLogo(claude), labLogos.claude);
-              assert.equal(
-                await labLogo(frame.getByRole("article", { name: "OpenAI", exact: true })),
-                labLogos.codex,
-              );
-              await claude.getByRole("radio", { name: "5-hour", exact: true }).click();
-              await claude
-                .getByRole("radio", { name: "5-hour", exact: true, checked: true })
-                .waitFor();
-              await claude.getByRole("radio", { name: "Weekly", exact: true }).click();
-              await claude
-                .getByRole("radio", { name: "Weekly", exact: true, checked: true })
-                .waitFor();
+              assert.equal(await labLogo(codex), labLogos.codex);
+              // Accounts' worth, from the same count every section uses; units never surface.
+              assert.match(await claude.innerText(), /3 accounts · Max 20x/);
+              assert.match(await claude.innerText(), /2\.4 of 3/);
+              assert.match(await claude.innerText(), /80%/);
+              assert.doesNotMatch(await enough.innerText(), /Pro-eq|Plus-eq|account-eq|multiplier/);
               const range = frame.getByRole("tablist", { name: "Range", exact: true });
               const show = frame.getByRole("tablist", { name: "Show", exact: true });
               const by = frame.getByRole("tablist", { name: "By", exact: true });
               assert.deepEqual(
                 await Promise.all([
-                  range.getByRole("tab", { name: "7 days", selected: true }).count(),
+                  range.getByRole("tab", { name: "7 days" }).count(),
                   range.getByRole("tab", { name: "30 days" }).count(),
-                  range.getByRole("tab", { name: "90 days" }).count(),
+                  range.getByRole("tab", { name: "90 days", selected: true }).count(),
                   show.getByRole("tab", { name: "Est. cost", selected: true }).count(),
                   by.getByRole("tab", { name: "Lab", selected: true }).count(),
                 ]),
                 [1, 1, 1, 1, 1],
-                "The manager gets fixed ranges, estimated cost, and lab breakdown controls",
+                "The manager opens on 90 days, estimated cost and the lab breakdown",
               );
               await frame.getByRole("heading", { name: "By lab", exact: true }).waitFor();
               await frame.getByText("No usage in this range.", { exact: true }).waitFor();
@@ -1031,13 +1025,17 @@ test(
               );
               if (!subscriptionsBaseline) {
                 assert.doesNotMatch(text, /1 accounts|1 banked resets/);
-                assert.match(text, /Usage read (?:just now|.* ago)/);
+                assert.match(text, /Updated (?:just now|.* ago)/);
                 if (freshnessRef) assert.match(text, /Showing a saved view/);
                 else assert.doesNotMatch(text, /accounts have stale or missing readings/);
                 if (!resetsRef) {
-                  const resets = frame.getByRole("list", { name: "Banked resets", exact: true });
-                  await resets.getByText("Spend them from Accounts.", { exact: true }).waitFor();
-                  assert.match(await resets.innerText(), /OpenAI banked:/);
+                  // Banked resets are a count in their lab's row; spending stays on Accounts.
+                  assert.match(await codex.innerText(), /\b1 reset\b.*available/u);
+                  assert.doesNotMatch(await claude.innerText(), /available/u);
+                  assert.equal(
+                    await frame.getByRole("region", { name: "Model limits", exact: true }).count(),
+                    0,
+                  );
                 }
               }
               assert.ok(
@@ -1331,19 +1329,24 @@ test(
                 await capture(page, `scoped-resets-overview-${width}`);
                 return;
               }
-              // The manager summary lists reset kinds separately; spending stays on Accounts.
-              const summary = frame.getByRole("list", { name: "Banked resets", exact: true });
-              const resetText = await summary.innerText();
+              // The lab's row lists reset kinds separately; spending stays on Accounts.
+              const row = frame
+                .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+                .getByRole("listitem", { name: "Anthropic", exact: true });
+              const rowText = await row.innerText();
               assert.match(
-                resetText,
+                rowText,
                 /1 weekly reset · 3 Fable resets · 1 reset with unknown scope available/,
               );
-              await summary.getByText("Spend them from Accounts.", { exact: true }).waitFor();
-              assert.equal(await summary.getByRole("button").count(), 0);
+              assert.equal(await frame.getByRole("button", { name: /use|spend/iu }).count(), 0);
               assert.doesNotMatch(text, /\b[4-7] (banked )?resets? available/);
               assert.doesNotMatch(text, /Expired/);
-              // The model window stays distinct in source data and never becomes pooled capacity.
-              assert.equal(await frame.getByRole("radio", { name: /Fable/ }).count(), 0);
+              // The model's own week stays out of pooled capacity: 0.8 + 0.6 account weeks, not 0.4.
+              assert.match(rowText, /1\.4 of 2/);
+              assert.equal(
+                await frame.getByRole("region", { name: "Model limits", exact: true }).count(),
+                0,
+              );
               assert.ok(await fitsWithin(frame), `Overview fits at ${width}px`);
 
               await page.locator("iframe").evaluate(
@@ -1363,7 +1366,7 @@ test(
 
     // The longest report a producer sends: 64 windows and 64 reset groups in one Details table.
     if (!resetsRef)
-      await t.test("the longest reset Details scroll inside the dialog at 390px", async () => {
+      await t.test("the longest reset count stays within the lab row at 390px", async () => {
         const now = Date.now();
         const files = [{ id: "claude-long", provider: "claude", label: "long-seat@example.com" }];
         const windows = Array.from({ length: 64 }, (_, index) =>
@@ -1395,12 +1398,13 @@ test(
         await session(
           async ({ page, frame, settled }) => {
             release();
-            const summary = frame.getByRole("list", { name: "Banked resets", exact: true });
-            await summary.getByText(/32 weekly resets · 32 Fable resets available/).waitFor();
-            await summary.getByText("Spend them from Accounts.", { exact: true }).waitFor();
+            const row = frame
+              .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+              .getByRole("listitem", { name: "Anthropic", exact: true });
+            await row.getByText(/32 weekly resets · 32 Fable resets available/).waitFor();
             await settled();
             assert.ok(await fitsWithin(frame), "The 64 reset groups stay within the 390px page");
-            assert.equal(await summary.getByRole("button").count(), 0);
+            assert.equal(await frame.getByRole("button", { name: /use|spend/iu }).count(), 0);
             await capture(page, "long-reset-summary-390");
           },
           { viewport: { width: 390, height: 844 } },
@@ -1409,7 +1413,16 @@ test(
       });
 
     let policyWeight = (provider, plan, seconds) =>
-      capacityWeight(provider, plan, seconds, { now: Date.parse("2026-11-13T12:00:00Z") });
+      capacityWeight(provider, plan, seconds, {
+        now: Date.parse("2026-11-13T12:00:00Z"),
+        // The table as generated on 13 Nov, frozen: the shipped one is re-dated at each renewal.
+        catalog: JSON.parse(
+          readFileSync(
+            new URL("../../src/pool/allowances/fixtures/seed-2026-11-13.json", import.meta.url),
+            "utf8",
+          ),
+        ),
+      });
     if (weightPolicyRef) {
       const path = join(directory, "baseline-weights.ts");
       writeFileSync(
@@ -1425,7 +1438,7 @@ test(
     }
     for (const width of [1280, 390])
       await t.test(
-        `supported five-hour choices survive missing current readings at ${width}px`,
+        `a plan's five-hour limit without a current reading never reads as full at ${width}px`,
         async () => {
           const view = poolView(Date.now(), {
             source: "live",
@@ -1447,38 +1460,19 @@ test(
             async ({ page, frame, settled }) => {
               await requests(1, false);
               release();
-              await frame.locator("#capacity article").nth(1).waitFor();
+              const enough = frame.getByRole("region", {
+                name: "Do we have enough accounts?",
+                exact: true,
+              });
+              await enough.getByRole("listitem").nth(1).waitFor();
               for (const name of ["Anthropic", "OpenAI"]) {
-                const panel = frame.getByRole("article", { name, exact: true });
-                if (limitSupportRef) {
-                  assert.equal(
-                    await panel.getByRole("radio", { name: "5-hour", exact: true }).count(),
-                    0,
-                  );
-                } else {
-                  await panel.getByRole("radio", { name: "5-hour", exact: true }).click();
-                  await panel
-                    .getByRole("radio", { name: "5-hour", exact: true, checked: true })
-                    .waitFor();
-                  const body = await panel.innerText();
-                  if (unknownReadingRef) {
-                    assert.match(body, /When idle, the full allowance starts on next use/);
-                  } else {
-                    assert.match(body, /No current 5-hour reading/);
-                    assert.match(body, /No previous 5-hour reading is available/);
-                    assert.doesNotMatch(body, /idle|full allowance/i);
-                  }
-                  assert.doesNotMatch(body, /Nominal|100%|80%|out now|showing Weekly/);
-                  await panel.getByRole("radio", { name: "Weekly", exact: true }).click();
-                  await panel
-                    .getByRole("radio", { name: "Weekly", exact: true, checked: true })
-                    .waitFor();
-                  assert.match(await panel.innerText(), /Nominal/);
-                  await panel.getByRole("radio", { name: "5-hour", exact: true }).click();
-                  await panel
-                    .getByRole("radio", { name: "5-hour", exact: true, checked: true })
-                    .waitFor();
-                }
+                const row = enough.getByRole("listitem", { name, exact: true });
+                const body = await row.innerText();
+                // A plan with a 5-hour limit and no reading says so; it never reads full.
+                if (limitSupportRef || unknownReadingRef) continue;
+                assert.match(body, /No 5-hour reading/);
+                assert.doesNotMatch(body, /no 5-hour window|idle|full allowance|Nominal|100%/i);
+                assert.match(body, /weekly left/);
               }
               await frame.evaluate(async () => {
                 await Promise.all(
@@ -1559,408 +1553,113 @@ test(
       );
 
     for (const width of [1280, 390])
-      await t.test(`Claude weekly plan weights and retained estimates at ${width}px`, async () => {
-        for (const retained of [false, true]) {
-          const value = poolView(Date.now(), {
-            source: "live",
-            observedAgo: 0,
-            savedAgo: 0,
-            left: [
-              [0.4, 0.4],
-              [0.4, 0.4],
-              [0.4, 0.4],
-            ],
-          }).value;
-          value.accounts = value.accounts.map((account) => ({
-            ...account,
-            provider: "claude",
-            plan: "Max 20x",
-          }));
-          value.providers = providers;
-          viewResult = { ok: true, value };
-          const conservative = retained || planBaseline;
-          const weight = policyWeight("claude", "Max 20x", 604_800);
-          await session(
-            async ({ page, frame, settled }) => {
-              release();
-              await frame
-                .getByRole("heading", { name: "How much are we using?", exact: true })
-                .waitFor();
-              await frame.locator("#capacity article").waitFor();
-              await settled();
-              const body = await frame.locator("body").innerText();
-              assert.ok(body.includes("Max 20x"), "Keep the provider's exact plan label");
-              assert.doesNotMatch(body, /Ultra/);
-              if (planBaseline) assert.match(body, /plan isn't recognised/);
-              else {
-                assert.doesNotMatch(body, /plan isn't recognised|plan unknown|flagged 1x/);
-                if (retained) {
-                  assert.doesNotMatch(body, /no verified allowance multiple/);
-                  assert.match(body, /unknown · sized as 1 account/);
-                  assert.doesNotMatch(body, /conservative/i);
-                } else {
-                  assert.match(
-                    body,
-                    weightPolicyRef ? /published weekly multiplier/ : /plan multiplier/,
-                  );
-                  assert.match(
-                    body,
-                    new RegExp(
-                      width === 390
-                        ? `Nominal ${weightPolicyRef ? 30 : 60} · reference`
-                        : `Nominal ${weightPolicyRef ? 30 : 60} Pro-eq · every window fresh · reference, not available`,
-                    ),
-                  );
-                  assert.match(body, /Unit: Pro-eq\./);
-                  assert.doesNotMatch(body, /no verified allowance multiple/);
-                }
-              }
-              assert.ok(
-                await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-              );
-              await page.locator("iframe").evaluate(
-                (iframe, height) => {
-                  iframe.style.height = `${height}px`;
-                },
-                await frame.evaluate(() => document.documentElement.scrollHeight),
-              );
-              await settled();
-              await capture(page, `claude-weekly-${retained ? "retained" : "published"}-${width}`);
-            },
-            {
-              viewport: { width, height: 1000 },
-              capacity: (input) => {
-                const result = capacityFixture(input);
-                const at = input.to;
-                const full = (conservative ? 1 : weight.multiplier) * 3;
-                const reading = {
-                  remaining: full * 0.4,
-                  full,
-                  at,
-                  observedAt: { from: at, to: at },
-                  accountCount: 3,
-                  knownWeightCount: conservative ? 0 : 3,
-                  unknownWeightCount: conservative ? 3 : 0,
-                  weights: [
-                    {
-                      source: conservative ? "unknown-plan" : weight.source,
-                      revision: conservative ? "2026-10-30" : weight.revision,
-                      accountCount: 3,
-                    },
-                  ],
-                };
-                result.value.points = [
-                  {
-                    provider: "claude",
-                    windowSeconds: 604_800,
-                    mode: null,
-                    unit: { id: weight.unit.id, label: weight.unit.label },
-                    hour: Math.floor(at / hour) * hour,
-                    minimum: reading,
-                    last: reading,
-                    plans: [{ plan: "Max 20x", minimum: reading, last: reading }],
-                  },
-                ];
-                return result;
-              },
-            },
-          );
-        }
-      });
-
-    for (const width of [1280, 390])
       await t.test(
-        `the weekly chart tooltip dismisses on leave and blur at ${width}px`,
+        `plan labels stay exact and capacity counts accounts' worth at ${width}px`,
         async () => {
-          const value = poolView(Date.now(), {
-            source: "live",
-            observedAgo: 0,
-            savedAgo: 0,
-            left: [
-              [0.6, 0.5],
-              [0.6, 0.5],
-              [0.6, 0.5],
-            ],
-          }).value;
-          value.accounts = value.accounts.map((account) => ({
-            ...account,
-            provider: "codex",
-            plan: "Plus",
-          }));
-          value.providers = providers;
-          viewResult = { ok: true, value };
-          const weight = policyWeight("codex", "Plus", 604_800);
-          await session(
-            async ({ page, frame, settled }) => {
-              release();
-              const chart = frame.getByRole("group", { name: /^OpenAI weekly capacity\./ });
-              await chart.waitFor();
-              await settled();
-              const tooltip = chart.getByRole("tooltip");
-              const shown = async (why) => {
-                await tooltip.waitFor({ state: "visible", timeout: 2_000 }).catch(() => {});
-                assert.equal(await tooltip.count(), 1, why);
-                assert.match(await chart.getAttribute("aria-describedby"), /^capacity-tooltip-/);
-                return tooltip.innerText();
-              };
-              const hidden = async (why) => {
-                await tooltip.waitFor({ state: "detached", timeout: 2_000 }).catch(() => {});
-                assert.equal(await tooltip.count(), 0, why);
-                assert.equal(await chart.getAttribute("aria-describedby"), null, why);
-              };
-              const svg = chart.locator("svg");
-              const box = await svg.boundingBox();
-              assert.ok(box);
-              const hourAt = (share) => ({ x: 40 + (box.width - 48) * share, y: box.height / 2 });
-              const outside = frame.getByRole("heading", { name: "OpenAI", exact: true });
-
-              // Mouse: hovering reads an hour, and leaving the plot closes it.
-              await svg.hover({ position: hourAt(0.9) });
-              await shown("Hovering the chart shows the hour's details");
-              await outside.hover();
-              await settled();
-              await capture(page, `tooltip-mouse-left-${width}`);
-              await hidden("Moving the mouse off the chart closes the tooltip");
-
-              // A mouse click focuses the chart, but leaving still closes; clicking away blurs.
-              await svg.click({ position: hourAt(0.8) });
-              await shown("Clicking the chart shows the hour's details");
-              await outside.hover();
-              await hidden("A mouse-focused chart still closes when the mouse leaves");
-              await svg.hover({ position: hourAt(0.8) });
-              await shown("Hovering again reopens the tooltip");
-              await outside.click();
-              await hidden("Clicking elsewhere closes the tooltip");
-
-              // Keyboard: focus opens the latest hour and arrows move it; a mouse passing over the
-              // chart does not take the keyboard's tooltip away. Escape and blur close it.
-              await chart.focus();
-              await page.keyboard.press("ArrowLeft");
-              const keyed = await shown("Keyboard focus shows the hour's details");
-              await page.keyboard.press("Shift+ArrowLeft");
-              assert.notEqual(await shown("Shift+ArrowLeft keeps details open"), keyed);
-              await svg.hover({ position: hourAt(0.5) });
-              await outside.hover();
-              await settled();
-              await shown("A keyboard-focused chart keeps its tooltip when the mouse leaves");
-              await capture(page, `tooltip-keyboard-${width}`);
-              await page.keyboard.press("Escape");
-              await hidden("Escape closes the tooltip");
-              await page.keyboard.press("ArrowRight");
-              await shown("Arrow keys reopen the tooltip after Escape");
-              await chart.evaluate((node) => node.blur());
-              await hidden("Blurring the chart closes the tooltip");
-
-              // Touch: a tap keeps its details after the finger lifts, a second tap moves them, and
-              // tapping elsewhere closes them. The first tap lands before tracking began, so the
-              // focus handler's latest-hour fallback can't pass for it.
-              await svg.tap({ position: hourAt(0.3) });
-              await settled();
-              assert.match(
-                await shown("A tap keeps the hour's details after touchend"),
-                /Not tracked yet/,
-              );
-              await svg.tap({ position: hourAt(0.9) });
-              await settled();
-              assert.match(
-                await shown("A second tap shows another hour"),
-                /left at the hour's low/,
-              );
-              await capture(page, `tooltip-touch-tapped-${width}`);
-              await outside.tap();
-              await settled();
-              await capture(page, `tooltip-touch-away-${width}`);
-              await hidden("Tapping elsewhere closes the tooltip");
-
-              // Safari does not focus a tabindex element on tap. With focus pinned, a tap on
-              // nonfocusable content outside the chart must still close the tooltip.
-              await frame.evaluate(() => {
-                const keep = (event) => event.preventDefault();
-                document.addEventListener("mousedown", keep, true);
-                Reflect.set(window, "releaseFocus", () =>
-                  document.removeEventListener("mousedown", keep, true),
+          for (const retained of [false, true]) {
+            const value = poolView(Date.now(), {
+              source: "live",
+              observedAgo: 0,
+              savedAgo: 0,
+              left: [
+                [0.4, 0.4],
+                [0.4, 0.4],
+                [0.4, 0.4],
+              ],
+            }).value;
+            value.accounts = value.accounts.map((account) => ({
+              ...account,
+              provider: "claude",
+              plan: "Max 20x",
+            }));
+            value.providers = providers;
+            viewResult = { ok: true, value };
+            const conservative = retained || planBaseline;
+            const weight = policyWeight("claude", "Max 20x", 604_800);
+            await session(
+              async ({ page, frame, settled }) => {
+                release();
+                await frame
+                  .getByRole("heading", { name: "How much are we using?", exact: true })
+                  .waitFor();
+                const row = frame
+                  .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+                  .getByRole("listitem", { name: "Anthropic", exact: true });
+                await row.waitFor();
+                await settled();
+                const body = await frame.locator("body").innerText();
+                assert.ok(body.includes("Max 20x"), "Keep the provider's exact plan label");
+                assert.doesNotMatch(body, /Ultra/);
+                if (planBaseline) assert.match(body, /plan isn't recognised/);
+                else {
+                  // Accounts' worth whatever the plan's weight: a multiplier or unit never surfaces.
+                  assert.match(await row.innerText(), /1\.2 of 3/);
+                  assert.doesNotMatch(
+                    body,
+                    /plan isn't recognised|plan unknown|flagged 1x|sized as 1 account|multiplier|Nominal|Pro-eq|no verified allowance multiple/,
+                  );
+                }
+                assert.ok(
+                  await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
                 );
-              });
-              await svg.tap({ position: hourAt(0.9) });
-              await settled();
-              assert.equal(
-                await chart.evaluate((node) => node === document.activeElement),
-                false,
-                "The tap left the chart unfocused, as Safari does",
-              );
-              await shown("A tap shows details without focusing the chart");
-              await outside.tap();
-              await settled();
-              await capture(page, `tooltip-unfocused-tap-away-${width}`);
-              await hidden("A tap outside closes an unfocused chart's tooltip");
-              await frame.evaluate(() => Reflect.get(window, "releaseFocus")());
-
-              // A vertical swipe that starts on the chart becomes a page scroll: the browser
-              // cancels the pointer, and the hour it started on closes.
-              const touch = await page.context().newCDPSession(page);
-              await svg.scrollIntoViewIfNeeded();
-              const start = await svg.boundingBox();
-              assert.ok(start);
-              const at = (dy) => [
-                { x: start.x + 40 + (start.width - 48) * 0.9, y: start.y + start.height / 2 + dy },
-              ];
-              await touch.send("Input.dispatchTouchEvent", {
-                type: "touchStart",
-                touchPoints: at(0),
-              });
-              await shown("Touching the chart shows the hour's details");
-              for (let step = 1; step <= 8; step++)
-                await touch.send("Input.dispatchTouchEvent", {
-                  type: "touchMove",
-                  touchPoints: at(-12 * step),
-                });
-              await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-              await settled();
-              await hidden("A touch the browser cancels for scrolling closes the tooltip");
-              await touch.detach();
-              assert.ok(
-                await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-              );
-            },
-            {
-              viewport: { width, height: 1000 },
-              touch: true,
-              capacity: (input) => {
-                const result = capacityFixture(input);
-                const last = Math.floor(input.to / hour) * hour;
-                const full = weight.multiplier * 3;
-                result.value.points = Array.from({ length: 48 }, (_, index) => {
-                  const at = last - (47 - index) * hour;
+                await page.locator("iframe").evaluate(
+                  (iframe, height) => {
+                    iframe.style.height = `${height}px`;
+                  },
+                  await frame.evaluate(() => document.documentElement.scrollHeight),
+                );
+                await settled();
+                await capture(
+                  page,
+                  `claude-weekly-${retained ? "retained" : "published"}-${width}`,
+                );
+              },
+              {
+                viewport: { width, height: 1000 },
+                capacity: (input) => {
+                  const result = capacityFixture(input);
+                  const at = input.to;
+                  const full = (conservative ? 1 : weight.multiplier) * 3;
                   const reading = {
-                    remaining: full * (0.9 - index * 0.008),
+                    remaining: full * 0.4,
                     full,
                     at,
                     observedAt: { from: at, to: at },
                     accountCount: 3,
-                    knownWeightCount: 3,
-                    unknownWeightCount: 0,
+                    knownWeightCount: conservative ? 0 : 3,
+                    unknownWeightCount: conservative ? 3 : 0,
                     weights: [
-                      { source: weight.source, revision: weight.revision, accountCount: 3 },
+                      {
+                        source: conservative ? "unknown-plan" : weight.source,
+                        revision: conservative ? "2026-10-30" : weight.revision,
+                        accountCount: 3,
+                      },
                     ],
                   };
-                  return {
-                    provider: "codex",
-                    windowSeconds: 604_800,
-                    mode: null,
-                    unit: { id: weight.unit.id, label: weight.unit.label },
-                    hour: at,
-                    minimum: reading,
-                    last: reading,
-                    plans: [{ plan: "Plus", minimum: reading, last: reading }],
-                  };
-                });
-                return result;
+                  result.value.points = [
+                    {
+                      provider: "claude",
+                      windowSeconds: 604_800,
+                      mode: null,
+                      unit: { id: weight.unit.id, label: weight.unit.label },
+                      hour: Math.floor(at / hour) * hour,
+                      minimum: reading,
+                      last: reading,
+                      plans: [{ plan: "Max 20x", minimum: reading, last: reading }],
+                    },
+                  ];
+                  return result;
+                },
               },
-            },
-          );
-        },
-      );
-
-    for (const width of [1280, 390])
-      await t.test(
-        `an unknown plan keeps its sizing details without an attention item at ${width}px`,
-        async () => {
-          const value = poolView(Date.now(), {
-            source: "live",
-            observedAgo: 0,
-            savedAgo: 0,
-            left: [
-              [0.6, 0.5],
-              [0.6, 0.5],
-              [0.6, 0.5],
-            ],
-          }).value;
-          // The provider's exact raw plan string, which the app names "Pro (Max)".
-          value.accounts = value.accounts.map((account) => ({
-            ...account,
-            provider: "codex",
-            plan: "promax",
-          }));
-          value.providers = providers;
-          viewResult = { ok: true, value };
-          await session(
-            async ({ frame, settled }) => {
-              release();
-              await frame.locator("#capacity article").waitFor();
-              const capacity = frame.locator("#capacity");
-              await frame.getByRole("list", { name: "OpenAI plans", exact: true }).waitFor();
-              await capacity.scrollIntoViewIfNeeded();
-              await settled();
-              if (artifacts) {
-                mkdirSync(artifacts, { recursive: true });
-                await capacity.screenshot({
-                  path: join(artifacts, `${artifactLabel}-unverified-plan-capacity-${width}.png`),
-                });
-              }
-              const items = await frame.locator("body").innerText();
-              assert.doesNotMatch(items, /no verified allowance multiple/);
-              // Unknown sizing remains in the capacity detail without asking for attention.
-              assert.match(
-                await frame.getByRole("list", { name: "OpenAI plans", exact: true }).innerText(),
-                /Pro \(Max\)\s+×3\s+· unknown · sized as 1 account/,
-              );
-              const chart = frame.getByRole("group", { name: /^OpenAI weekly capacity\./ });
-              await chart.focus();
-              const tip = await chart.getByRole("tooltip").innerText();
-              assert.match(tip, /Pro \(Max\) ×3\s+unknown · sized as 1 account/);
-              assert.match(
-                tip,
-                /3 accounts · 3 with an unknown allowance, sized as 1 account each/,
-              );
-              await chart.scrollIntoViewIfNeeded();
-              await capture(frame.page(), `unverified-plan-tooltip-${width}`);
-              const body = await frame.locator("body").innerText();
-              assert.doesNotMatch(
-                `${body}\n${tip}`,
-                /conservative|where no verified weight was saved|plan isn't recognised|plan unknown/i,
-              );
-              assert.ok(
-                await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-              );
-            },
-            {
-              viewport: { width, height: 1000 },
-              capacity: (input) => {
-                const result = capacityFixture(input);
-                const at = Math.floor(input.to / hour) * hour;
-                const reading = {
-                  remaining: 1.5,
-                  full: 3,
-                  at,
-                  observedAt: { from: at, to: at },
-                  accountCount: 3,
-                  knownWeightCount: 0,
-                  unknownWeightCount: 3,
-                  weights: [{ source: "unknown-plan", revision: "2026-10-30", accountCount: 3 }],
-                };
-                result.value.points = [
-                  {
-                    provider: "codex",
-                    windowSeconds: 604_800,
-                    mode: null,
-                    unit: { id: "chatgpt-plus-equivalent", label: "Plus-eq" },
-                    hour: at,
-                    minimum: reading,
-                    last: reading,
-                    plans: [{ plan: "promax", minimum: reading, last: reading }],
-                  },
-                ];
-                return result;
-              },
-            },
-          );
+            );
+          }
         },
       );
 
     const rangeCases = [
       {
         width: 1280,
-        title: "the 90-day range requests 90 days at 1280px",
+        title: "the overview opens on 90 days and 7 days reads 7 at 1280px",
         fixedDate: "2026-11-14T11:30:00.000Z",
         sevenDayFrom: "2026-11-07T23:00:00.000Z",
         ninetyDayFrom: "2026-08-16T22:00:00.000Z",
@@ -1968,7 +1667,7 @@ test(
       },
       {
         width: 390,
-        title: "the 90-day range requests 90 days at 390px",
+        title: "the overview opens on 90 days and 7 days reads 7 at 390px",
         fixedDate: "2026-11-14T11:30:00.000Z",
         sevenDayFrom: "2026-11-07T23:00:00.000Z",
         ninetyDayFrom: "2026-08-16T22:00:00.000Z",
@@ -2002,76 +1701,68 @@ test(
         }));
         value.providers = providers;
         viewResult = { ok: true, value };
-        let firstReading = null;
         const capacityReads = [];
         const summaryReads = [];
         await session(
           async ({ page, frame, settled }) => {
             release();
-            const chart = frame.getByRole("group", { name: /^OpenAI weekly capacity\./ });
-            await chart.waitFor();
+            const row = frame
+              .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+              .getByRole("listitem", { name: "OpenAI", exact: true });
+            await row.waitFor();
             await settled();
             const range = frame.getByRole("tablist", { name: "Range" });
-            await range.getByRole("tab", { name: "7 days", selected: true }).waitFor();
+            // The approved mock opens on 90 days.
+            await range.getByRole("tab", { name: "90 days", selected: true }).waitFor();
             assert.ok(capacityReads.length > 0 && summaryReads.length > 0);
             assert.deepEqual(
               [...new Set(capacityReads.map((read) => read.days))],
-              [7],
-              "Initial capacity reads explicitly ask for 7",
+              [90],
+              "Initial capacity reads explicitly ask for 90",
             );
             for (const read of capacityReads)
               assert.equal(read.to, Date.parse(fixedDate), "Initial capacity keeps the anchor");
             for (const input of summaryReads) {
-              assert.equal(input.from, sevenDayFrom, "Initial usage starts at the 7-date boundary");
+              assert.equal(
+                input.from,
+                ninetyDayFrom,
+                "Initial usage starts at the 90-date boundary",
+              );
               assert.equal(input.to, fixedDate, "Initial usage keeps the exact anchor");
               assert.equal(input.by, "provider");
             }
             const initialCapacityCount = capacityReads.length;
             const initialSummaryCount = summaryReads.length;
-            assert.doesNotMatch(
-              await chart.innerText(),
-              /Readings since/,
-              "Seven days fully covered by readings show no coverage start",
-            );
             assert.deepEqual(
               (await range.getByRole("tab").allInnerTexts()).map((label) => label.trim()),
               ["7 days", "30 days", "90 days"],
             );
-            await range.getByRole("tab", { name: "90 days", exact: true }).click();
-            await range.getByRole("tab", { name: "90 days", selected: true }).waitFor();
-            await frame
-              .locator("#capacity")
-              .getByText(/last 90 days/)
-              .first()
-              .waitFor();
+            await range.getByRole("tab", { name: "7 days", exact: true }).click();
+            await range.getByRole("tab", { name: "7 days", selected: true }).waitFor();
+            // The click's reads leave before the switch settles; wait for both to arrive.
+            for (
+              let tries = 0;
+              tries < 200 &&
+              (capacityReads.length === initialCapacityCount ||
+                summaryReads.length === initialSummaryCount);
+              tries++
+            )
+              await new Promise((done) => setTimeout(done, 50));
             await settled();
             const capacity = capacityReads.slice(initialCapacityCount);
             const summary = summaryReads.slice(initialSummaryCount);
-            assert.ok(capacity.length > 0, "Choosing 90 days reads capacity again");
-            assert.ok(summary.length > 0, "Choosing 90 days reads usage again");
+            assert.ok(capacity.length > 0, "Choosing 7 days reads capacity again");
+            assert.ok(summary.length > 0, "Choosing 7 days reads usage again");
             for (const read of capacity) {
-              assert.equal(read.days, 90);
-              assert.equal(read.to, Date.parse(fixedDate), "90-day capacity keeps the anchor");
+              assert.equal(read.days, 7);
+              assert.equal(read.to, Date.parse(fixedDate), "7-day capacity keeps the anchor");
             }
             for (const input of summary) {
-              assert.equal(
-                input.from,
-                ninetyDayFrom,
-                "90-day usage starts at the 90-date boundary",
-              );
-              assert.equal(input.to, fixedDate, "90-day usage keeps the exact anchor");
+              assert.equal(input.from, sevenDayFrom, "7-day usage starts at the 7-date boundary");
+              assert.equal(input.to, fixedDate, "7-day usage keeps the exact anchor");
               assert.equal(input.by, "provider");
             }
-            // Fourteen days of readings in a 90-day range: the chart names where they start.
-            assert.ok(firstReading !== null);
-            await chart
-              .getByText(`Readings since ${utcMoment(firstReading)}`, { exact: true })
-              .waitFor();
-            assert.equal(
-              await chart.locator("svg text", { hasText: "Not tracked yet" }).count(),
-              1,
-              "The untracked stretch stays marked",
-            );
+            assert.match(await row.innerText(), /weekly left/);
             assert.ok(
               await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
             );
@@ -2117,7 +1808,6 @@ test(
                 };
               });
               result.value.points = points.filter((point) => point.hour >= result.value.from);
-              if (input.days === 90) firstReading = result.value.points[0].hour;
               return result;
             },
           },
@@ -2161,8 +1851,13 @@ test(
           await session(
             async ({ page, frame, settled }) => {
               release();
-              const lab = frame.getByRole("article", { name: "xAI", exact: true });
-              await lab.waitFor({ timeout: 5_000 }).catch(() => {});
+              const lab = frame
+                .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+                .getByRole("listitem", { name: "xAI", exact: true });
+              await lab
+                .getByText(/weekly left/u)
+                .waitFor({ timeout: 5_000 })
+                .catch(() => {});
               await settled();
               await page.locator("iframe").evaluate(
                 (iframe, height) => {
@@ -2172,26 +1867,15 @@ test(
               );
               await settled();
               await capture(page, `grok-weekly-${width}`);
-              assert.equal(await lab.count(), 1, "The xAI lab has a capacity panel");
+              assert.equal(await lab.count(), 1, "The xAI lab has a row");
               assert.equal(await labLogo(lab), labLogos.xai, "xAI shows Grok's logo");
               assert.doesNotMatch(await frame.locator("body").innerText(), /no readings yet/);
               // The grokchat product window shares the account's week; it is not a second account.
-              const panel = await lab.innerText();
-              assert.match(panel, /Learning · /);
-              assert.match(panel, /1 account · in Grok Pro account/);
-              assert.match(panel, /Nominal 1\b/);
-              assert.doesNotMatch(panel, /2 accounts|Nominal 2/);
-              const chart = lab.getByRole("group", { name: /^xAI weekly\b[^.]* capacity\./ });
-              assert.ok((await chart.innerText()).includes(`Readings since ${utcMoment(at)}`));
-              await chart.focus();
-              const tip = await chart.getByRole("tooltip").innerText();
-              assert.match(tip, /Weekly/);
-              // Chart amounts keep one decimal, so the measured 0.98 reads as 1 of 1.
-              assert.match(tip, /\b1 of 1 Grok Pro account left/);
-              assert.match(tip, /Grok Pro ×1/);
-              assert.match(tip, /Total\s+1 \/ 1/);
-              assert.match(tip, /^1 account\b/m);
-              await capture(page, `grok-weekly-tooltip-${width}`);
+              const row = await lab.innerText();
+              assert.match(row, /\b1 account\b/);
+              assert.match(row, /0\.98 of 1/);
+              assert.match(row, /98%/);
+              assert.doesNotMatch(row, /2 accounts|of 2 accounts|Nominal|account-eq/);
               // What the page rendered is the sampler's own reading: one account at 98% left.
               assert.ok(served.length > 0);
               for (const value of served) {
@@ -2221,15 +1905,12 @@ test(
 
     for (const width of [1280, 390])
       await t.test(
-        `a fresh published view missing five-hour data shows only its last reading time at ${width}px`,
+        `a fresh published view missing five-hour data says so, and an aging share keeps its value at ${width}px`,
         async () => {
           for (const expired of [false, true]) {
             const now = Date.now();
             const f = quotaSamplingFixture(now - (expired ? 31 : 1) * minute);
             await f.usage.observe();
-            const previous = f.detail.windows.find(
-              (window) => window.window_seconds === 18_000,
-            ).observed_at;
             if (expired) {
               const current = new Date(now).toISOString();
               f.credential.observed_at = current;
@@ -2260,34 +1941,16 @@ test(
             await session(
               async ({ page, frame, settled }) => {
                 release();
-                const panel = frame.getByRole("article", { name: "OpenAI", exact: true });
-                await panel.getByRole("radio", { name: "5-hour", exact: true }).click();
-                await panel
-                  .getByRole("radio", { name: "5-hour", exact: true, checked: true })
-                  .waitFor();
-                const body = await panel.innerText();
-                if (unknownReadingRef || limitSupportRef) {
-                  assert.match(body, /Nominal/);
-                } else {
-                  assert.match(body, /No current 5-hour reading/);
-                  assert.ok(body.includes(`Last 5-hour reading: ${utcMoment(previous)}.`));
-                  assert.doesNotMatch(body, /\d+(?:\.\d+)?%|Nominal|idle|full allowance|out now/i);
-                  assert.equal(
-                    await panel
-                      .locator('[role="group"][aria-label*="capacity. Measured history"]')
-                      .count(),
-                    0,
-                  );
-                }
-                await panel.getByRole("radio", { name: "Weekly", exact: true }).click();
-                await panel
-                  .getByRole("radio", { name: "Weekly", exact: true, checked: true })
-                  .waitFor();
-                assert.match(await panel.innerText(), /Nominal/);
-                await panel.getByRole("radio", { name: "5-hour", exact: true }).click();
-                await panel
-                  .getByRole("radio", { name: "5-hour", exact: true, checked: true })
-                  .waitFor();
+                const row = frame
+                  .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+                  .getByRole("listitem", { name: "OpenAI", exact: true });
+                await row.getByText(/weekly left/u).waitFor();
+                const body = await row.innerText();
+                // A missing 5-hour share says so. One read 31 minutes ago, before its reset, keeps
+                // its value: the collector is not late yet, so no age is shown either.
+                assert.match(body, expired ? /\d+%\s*left/u : /No 5-hour reading/u);
+                assert.doesNotMatch(body, /ago/u);
+                assert.doesNotMatch(body, /no 5-hour window|Nominal|idle|full allowance|out now/i);
                 assert.ok(
                   await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
                 );
@@ -2355,9 +2018,13 @@ test(
               await frame
                 .getByText(/Part of this range couldn't be read; totals cover what was\./)
                 .waitFor();
-              await frame.locator("#capacity article").nth(1).waitFor();
+              const enough = frame.getByRole("region", {
+                name: "Do we have enough accounts?",
+                exact: true,
+              });
+              await enough.getByRole("listitem").nth(1).waitFor();
               await settled();
-              assert.equal(await frame.locator("#capacity article").count(), 2);
+              assert.equal(await enough.getByRole("listitem").count(), 2);
               const cost = frame.getByRole("region", { name: "Est. cost", exact: true });
               const requests = frame.getByRole("region", { name: "Requests", exact: true });
               const tokens = frame.getByRole("region", { name: "Tokens", exact: true });
@@ -2372,29 +2039,22 @@ test(
               );
               // No projection or run-out date exists, so none may be drawn or promised.
               assert.doesNotMatch(text, /Projected ·|runs short|runs out|out ~/i);
-              const charts = await frame
-                .locator('#capacity [role="group"][aria-label*="capacity. Measured history"]')
-                .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("aria-label")));
-              assert.equal(charts.length, 2);
-              for (const label of charts) assert.doesNotMatch(label, /seasonal forecast/);
               assert.doesNotMatch(
                 text,
                 /Incomplete snapshot|Forecast and verdict withheld|Read incomplete/,
               );
               for (const lab of ["OpenAI", "Anthropic"]) {
-                const body = await frame
-                  .getByRole("article", { name: lab, exact: true })
+                const body = await enough
+                  .getByRole("listitem", { name: lab, exact: true })
                   .innerText();
-                assert.match(body, /Learning · /);
-                assert.ok(
-                  body.includes(
-                    "The forecast starts after 2 completed weeks; advice starts after 4.",
-                  ),
-                  `${lab} names the 2-week forecast and 4-week advice thresholds`,
+                // Learning always says what it waits for, from the forecast's own state.
+                assert.match(body, /Learning/);
+                assert.match(
+                  body,
+                  /Waiting for 2 more full weeks of limit readings; 0 of 2 so far\./,
+                  `${lab} names how many more weeks of readings the forecast needs`,
                 );
-                assert.match(body, /0 completed weeks\. No projection or account count yet\./);
               }
-              for (const label of charts) assert.match(label, /forecast learning/);
               assert.ok(
                 await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
                 "Summary and capacity fit at phone and desktop widths",
@@ -2489,50 +2149,57 @@ test(
       samplerUsage = (await import(pathToFileURL(path).href)).PoolUsage;
     }
     for (const width of [1280, 390])
-      await t.test(`the sampled full quota reaches the capacity chart at ${width}px`, async () => {
-        const f = quotaSamplingFixture(Date.now() - minute, samplerUsage);
-        await f.usage.observe();
-        viewResult = { ok: true, value: f.view };
-        await session(
-          async ({ page, frame, settled }) => {
-            release();
-            await frame.getByRole("article", { name: "OpenAI", exact: true }).waitFor();
-            await settled();
-            const lab = frame.getByRole("article", { name: "OpenAI", exact: true });
-            const short = lab.getByRole("radio", { name: "5-hour", exact: true });
-            if (samplerRef) {
-              assert.equal(await short.count(), 0, "The baseline lost its reported short window");
-            } else {
-              await short.click();
-              await lab
-                .getByRole("radio", { name: "5-hour", exact: true, checked: true })
-                .waitFor();
-              assert.match(await lab.innerText(), /1 account/);
-            }
-            assert.ok(
-              await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-            );
-            await page.locator("iframe").evaluate(
-              (iframe, height) => {
-                iframe.style.height = `${height}px`;
-              },
-              await frame.evaluate(() => document.documentElement.scrollHeight),
-            );
-            await settled();
-            await capture(page, `sampled-capacity-${width}`);
-          },
-          {
-            viewport: { width, height: 1000 },
-            capacity: async (input) => ({
-              ok: true,
-              value: await f.capacity(
-                Math.floor((input.to - input.days * day) / hour) * hour,
-                input.to,
-              ),
-            }),
-          },
-        );
-      });
+      await t.test(
+        `the sampled full quota reaches the lab's capacity row at ${width}px`,
+        async () => {
+          const f = quotaSamplingFixture(Date.now() - minute, samplerUsage);
+          await f.usage.observe();
+          viewResult = { ok: true, value: f.view };
+          await session(
+            async ({ page, frame, settled }) => {
+              release();
+              const lab = frame
+                .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+                .getByRole("listitem", { name: "OpenAI", exact: true });
+              await lab.getByText(/weekly left/u).waitFor();
+              await settled();
+              const body = await lab.innerText();
+              if (samplerRef) {
+                assert.doesNotMatch(
+                  body,
+                  /\d+%\s*left/u,
+                  "The baseline lost its reported short window",
+                );
+              } else {
+                // The sampled 5-hour window reaches the lab's row as a current share.
+                assert.match(body, /\d+%\s*left/u);
+                assert.match(body, /\b1 account\b/);
+              }
+              assert.ok(
+                await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+              );
+              await page.locator("iframe").evaluate(
+                (iframe, height) => {
+                  iframe.style.height = `${height}px`;
+                },
+                await frame.evaluate(() => document.documentElement.scrollHeight),
+              );
+              await settled();
+              await capture(page, `sampled-capacity-${width}`);
+            },
+            {
+              viewport: { width, height: 1000 },
+              capacity: async (input) => ({
+                ok: true,
+                value: await f.capacity(
+                  Math.floor((input.to - input.days * day) / hour) * hour,
+                  input.to,
+                ),
+              }),
+            },
+          );
+        },
+      );
 
     // The approved overview mock is the contract: every section names the lab and shows one logo
     // image, the provider app's own icon when supplied, else the mock's product logo.
@@ -2698,7 +2365,9 @@ test(
             await session(
               async ({ page, frame, settled }) => {
                 release();
-                const lab = frame.getByRole("article", { name: "OpenAI", exact: true });
+                const lab = frame
+                  .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+                  .getByRole("listitem", { name: "OpenAI", exact: true });
                 await lab.waitFor();
                 await frame
                   .getByRole("heading", { name: "How much are we using?", exact: true })
@@ -2711,7 +2380,7 @@ test(
                   'section[aria-labelledby="usage-breakdown-heading"]',
                 );
                 const labRow = breakdown
-                  .locator("li")
+                  .locator("tbody")
                   .filter({ has: frame.getByText("OpenAI", { exact: true }) });
                 await labRow.waitFor();
                 // One identity per lab: the usage row and the capacity panel draw the same image.
@@ -2787,13 +2456,12 @@ test(
                     "The supplied provider icon loads in the current colour scheme",
                   );
                 }
-                const resets = frame.getByRole("list", { name: "Banked resets", exact: true });
-                const resetText = await resets.innerText();
+                // The lab's row counts its banked resets by kind, never as one pooled total.
+                const resetText = await lab.innerText();
                 assert.match(resetText, /2 weekly resets/);
                 assert.match(resetText, /Synthetic model reset/);
                 assert.match(resetText, /reset with unknown scope/);
                 assert.doesNotMatch(resetText, /5 resets|7 resets|11 resets/);
-                await resets.getByText("Spend them from Accounts.", { exact: true }).waitFor();
                 const accounts = labRow.getByRole("button", { name: "Accounts ▸", exact: true });
                 assert.equal(await accounts.getAttribute("aria-expanded"), "false");
                 await accounts.click();
@@ -2972,13 +2640,15 @@ test(
             );
             assert.deepEqual(await accepted(), [], "Capacity alone does not report accounts ready");
             release();
-            const lab = frame.getByRole("article", { name: "OpenAI", exact: true });
+            const lab = frame
+              .getByRole("region", { name: "Do we have enough accounts?", exact: true })
+              .getByRole("listitem", { name: "OpenAI", exact: true });
             await lab.waitFor();
             await frame.getByText("OpenAI", { exact: true }).first().waitFor();
             await breakdown.getByRole("heading", { name: "By model", exact: true }).waitFor();
             assert.deepEqual(
               await breakdown.evaluate((section) => {
-                const row = section.querySelector("li").getBoundingClientRect();
+                const row = section.querySelector("tr").getBoundingClientRect();
                 return [row.right <= section.getBoundingClientRect().right + 0.5];
               }),
               [true],
@@ -3011,17 +2681,21 @@ test(
           async ({ page, frame, settled }) => {
             release();
             const breakdown = frame.locator('section[aria-labelledby="usage-breakdown-heading"]');
-            await breakdown.getByText("Unknown lab", { exact: true }).waitFor();
-            await breakdown.getByText("153 requests", { exact: true }).waitFor();
             if (unknownLabRef) {
+              await breakdown.getByText("Unknown lab", { exact: true }).waitFor();
+              await breakdown.getByText("153 requests", { exact: true }).waitFor();
               assert.match(await breakdown.innerText(), /share unknown/);
               assert.doesNotMatch(await breakdown.innerText(), /failed before reaching/);
             } else {
+              // The approved table has no row for a lab the records never named: a note under it
+              // says what no row counts and why.
               await breakdown
-                .getByText("153 failed before reaching a lab.", { exact: true })
+                .getByText("No lab row counts 153 requests. 153 failed before reaching a lab.", {
+                  exact: true,
+                })
                 .waitFor();
-              assert.match(await breakdown.innerText(), /Not attributed/);
-              assert.doesNotMatch(await breakdown.innerText(), /share unknown/);
+              assert.equal(await breakdown.getByText("Unknown lab", { exact: true }).count(), 0);
+              assert.doesNotMatch(await breakdown.innerText(), /share unknown|Not attributed/);
             }
             assert.equal(
               await frame
@@ -3177,7 +2851,8 @@ test(
                 .getByText(value, { exact: true })
                 .waitFor();
             const breakdown = frame.locator('section[aria-labelledby="usage-breakdown-heading"]');
-            await breakdown.getByText("Unknown lab", { exact: true }).waitFor();
+            // Usage with no recorded lab is explained under the table, never drawn as a lab row.
+            await breakdown.getByText(/^No lab row counts /u).waitFor();
             const legacy = await legacyOverview(frame, {
               from: "2026-10-01T00:00:00Z",
               to: "2026-11-01T00:00:00Z",
@@ -3292,7 +2967,7 @@ test(
               assert.equal(
                 await who
                   .getByText(
-                    "Your requests through this pool in the last 7 days. Nobody else's show here.",
+                    "Your requests through this pool in the last 90 days. Nobody else's show here.",
                     { exact: true },
                   )
                   .isVisible(),
@@ -3386,7 +3061,7 @@ test(
               assert.equal(
                 await who
                   .getByText(
-                    "Your requests through this pool in the last 7 days. Nobody else's show here.",
+                    "Your requests through this pool in the last 90 days. Nobody else's show here.",
                     { exact: true },
                   )
                   .isVisible(),
@@ -3452,7 +3127,10 @@ test(
               .getByText("128", { exact: true })
               .waitFor();
             const range = frame.getByRole("tablist", { name: "Range", exact: true });
-            const capacity = frame.locator("#capacity");
+            const capacity = frame.getByRole("region", {
+              name: "Do we have enough accounts?",
+              exact: true,
+            });
             await range.getByRole("tab", { name: "30 days", exact: true }).click();
             await range
               .getByRole("tab", { name: "30 days", exact: true, selected: true })
@@ -3461,19 +3139,19 @@ test(
               .getByRole("region", { name: "Requests", exact: true })
               .getByText("1", { exact: true })
               .waitFor();
-            const old = heldCapacity.filter((entry) => entry.input.days === 7);
+            const old = heldCapacity.filter((entry) => entry.input.days === 90);
             assert.ok(old.length > 0, "The previous range has real capacity reads in flight");
-            heldCapacity = heldCapacity.filter((entry) => entry.input.days !== 7);
+            heldCapacity = heldCapacity.filter((entry) => entry.input.days !== 90);
             for (const entry of old)
               entry.response.end(JSON.stringify(capacityFixture(entry.input)));
             await settled();
             assert.equal(
               await capacity.getByText(/Incomplete snapshot/).count(),
               0,
-              "A stale 7-day result does not surface as 30-day capacity",
+              "A stale 90-day result does not surface as 30-day capacity",
             );
             assert.equal(
-              await capacity.locator("article").count(),
+              await capacity.getByRole("listitem").count(),
               0,
               "A stale result does not add capacity rows to the new range",
             );
@@ -3481,14 +3159,12 @@ test(
             await frame.getByText("Pick your first account", { exact: true }).waitFor();
             // The pool has no accounts, so any reading it still has is not current capacity.
             assert.equal(
-              await frame.locator("#capacity article").count(),
+              await capacity.getByRole("listitem").count(),
               0,
-              "A lab with no current account shows no capacity panel",
+              "A lab with no current account shows no capacity row",
             );
-            assert.match(
-              await capacity.innerText(),
-              /No accounts in this pool, so there is no capacity to show/,
-            );
+            // The first-account prompt stands alone; the capacity section has nothing to add.
+            assert.equal(await capacity.count(), 0);
             assert.equal(
               await frame.getByText(/Part of this range couldn't be read/).count(),
               0,
@@ -3596,6 +3272,52 @@ test(
       );
       topicRevisions.clear();
     });
+    // The pool refuses a capacity read that ends more than 5 minutes ago, and a sample stamped
+    // after a read's end leaves that read without its readings, which a page clock running behind
+    // makes routine. A capacity-only change lets the pool read at its own instant.
+    await t.test(
+      "a capacity-only revision lets the pool choose the instant, never the page's clock",
+      async () => {
+        viewResult = { ok: true, value: empty };
+        const reads = [];
+        await session(
+          async ({ frame, clock }) => {
+            answerFresh = true;
+            release();
+            await frame.waitForFunction(() =>
+              Reflect.get(window, "completedQueries").includes("capacity"),
+            );
+            const first = reads.at(-1);
+            assert.ok(first && Number.isFinite(first.to), "the first capacity read names its end");
+            await clock.runFor(6 * 60_000);
+            await frame.evaluate(() => fetch("/_fixture/topic/pool-samples", { method: "POST" }));
+            await frame.waitForFunction(
+              (count) =>
+                Reflect.get(window, "completedQueries").filter((name) => name === "capacity")
+                  .length > count,
+              reads.length,
+            );
+            const second = reads.at(-1);
+            assert.equal(
+              second.to,
+              undefined,
+              `a sample six minutes later sends no page instant (sent ${second.to}, first ${first.to})`,
+            );
+            assert.equal(second.days, first.days, "the range stays the page's own");
+          },
+          {
+            clock: true,
+            viewport: { width: 1280, height: 960 },
+            capacity: (input) => {
+              reads.push(input);
+              // Without an end the pool reads at its own instant, as the server does.
+              return capacityFixture({ ...input, to: input.to ?? Date.now() });
+            },
+          },
+        );
+        topicRevisions.clear();
+      },
+    );
 
     for (const width of sourceRef ? [] : [1440, 390])
       await t.test(
@@ -3887,7 +3609,7 @@ test(
               const breakdown = frame.locator('section[aria-labelledby="usage-breakdown-heading"]');
               await breakdown.getByRole("heading", { name: "By lab", exact: true }).waitFor();
               const lab = breakdown
-                .locator("li")
+                .locator("tbody")
                 .filter({ has: frame.getByText("OpenAI", { exact: true }) });
               await lab.getByRole("button", { name: "Accounts ▸", exact: true }).waitFor();
               const before = await frame.evaluate(
@@ -3965,7 +3687,7 @@ test(
         ? exact
         : frame
             .locator('section[aria-labelledby="usage-breakdown-heading"]')
-            .locator("li")
+            .locator("tbody")
             .filter({ has: exact })
             .getByText(saved, { exact: true });
     };
@@ -3981,14 +3703,14 @@ test(
       );
       assert.deepEqual(await marks(), [{ source: "snapshot" }]);
       const committed = await committedAtReady();
-      assert.ok(committed?.includes("Usage read 18m ago"));
+      assert.ok(committed?.includes("Updated 18m ago"));
       assert.ok(committed?.includes("Showing a saved view from 6m ago"));
       await savedMarker(frame).waitFor();
       await capture(page, name);
       await frame.waitForFunction(() => Reflect.get(window, "followUps").length === 1);
       const [shown] = await frame.evaluate(() => Reflect.get(window, "followUps"));
       assert.ok(
-        shown.includes("Usage read 18m ago"),
+        shown.includes("Updated 18m ago"),
         "The fresh follow-up left before the retained view committed",
       );
       assert.ok(shown.includes("Saved view, updating…"));
@@ -4010,7 +3732,7 @@ test(
             await frame.getByText("Saved view, updating…", { exact: true }).waitFor();
             freshResult = live();
             release(true);
-            await frame.getByText("Usage read just now", { exact: true }).waitFor();
+            await frame.getByText("Updated just now", { exact: true }).waitFor();
             assert.equal(await frame.getByText("Saved view", { exact: false }).count(), 0);
             await capture(page, "live");
             await settled();
@@ -4033,7 +3755,7 @@ test(
             freshResult = live();
             answerFresh = true;
             await retainedCommitted(probe, "snapshot-immediate");
-            await frame.getByText("Usage read just now", { exact: true }).waitFor();
+            await frame.getByText("Updated just now", { exact: true }).waitFor();
             await settled();
             assert.deepEqual(sent(), { retained: 2, fresh: 1 });
             await once(probe);
@@ -4076,7 +3798,7 @@ test(
             assert.deepEqual(sent(), { retained: 2, fresh: 2 });
             freshResult = live();
             release(true);
-            await frame.getByText("Usage read just now", { exact: true }).waitFor();
+            await frame.getByText("Updated just now", { exact: true }).waitFor();
             await settled();
             assert.deepEqual(sent(), { retained: 2, fresh: 2 });
             await once(probe);
@@ -4113,7 +3835,7 @@ test(
             await requests(1, true);
             freshResult = live();
             release(true);
-            await frame.getByText("Usage read just now", { exact: true }).waitFor();
+            await frame.getByText("Updated just now", { exact: true }).waitFor();
             assert.equal(
               await frame.getByText("Synthetic pool failure", { exact: true }).count(),
               0,

@@ -4,7 +4,7 @@ import { capacityWeight as resolveWeight } from "./weights.ts";
 import { CapacityHistory, type CapacityExpectedCohort } from "./history.ts";
 import type { CapacityReading } from "./normalize.ts";
 import { ChunkStorage, type UsageStorage } from "../usage-storage.ts";
-import { seedCatalog } from "../allowances/data.ts";
+import { seedFixture } from "../allowances/test/seed-fixture.ts";
 import * as weights from "./weights.ts";
 
 class Memory implements UsageStorage {
@@ -25,7 +25,7 @@ const start = Date.parse("2026-11-03T10:05:00Z");
 // Seed allowances expire on a date, so the real clock would turn a known policy unknown.
 const weightClock = Date.parse("2026-11-13T12:00:00Z");
 const capacityWeight = (provider: string, plan: string, seconds: number) =>
-  resolveWeight(provider, plan, seconds, { now: weightClock });
+  resolveWeight(provider, plan, seconds, { now: weightClock, catalog: seedFixture });
 const expected = (accounts: number): CapacityExpectedCohort[] => [
   { provider: "claude", windowSeconds: 18_000, accounts },
 ];
@@ -465,6 +465,42 @@ function sampleWithAccount(account: string, at: number, remaining: number): Capa
   });
 }
 
+test("an idle rolling seat re-read on the collector's own cadence keeps its chain", async () => {
+  // The collector re-reads an idle account only once its reading is 30 minutes old, so an idle
+  // seat's source changes every 30 minutes; pairing within 15 broke the chain at every re-read.
+  const history = new CapacityHistory(new Memory());
+  const account = "idle-rolling-account";
+  const accountStates = [
+    { account, provider: "claude", windowSeconds: 18_000, usable: true, bankedAvailable: null },
+  ];
+  const observe = (at: number, sourceAt: number, remaining: number) =>
+    history.observe("pool-a", {
+      at,
+      expected: expected(1),
+      accountStates,
+      readings: [
+        reading(account, remaining, {
+          full: 100,
+          observedAt: sourceAt,
+          staleAt: sourceAt + 40 * 60_000,
+          revision: "rolling-r1",
+        }),
+      ],
+    });
+  await observe(start, start, 100); // A full window anchors the chain.
+  await observe(start + 5 * 60_000, start + 5 * 60_000, 80);
+  for (let at = start + 10 * 60_000; at <= start + 30 * 60_000; at += 5 * 60_000)
+    await observe(at, start + 5 * 60_000, 80); // The same source until it is due again.
+  await observe(start + 35 * 60_000, start + 35 * 60_000, 80);
+  // A sampler pass a cooldown skipped puts the next re-read 39 minutes after this one.
+  for (let at = start + 40 * 60_000; at <= start + 70 * 60_000; at += 5 * 60_000)
+    await observe(at, start + 35 * 60_000, 80);
+  await observe(start + 74 * 60_000, start + 74 * 60_000, 75);
+  const data = await history.demandData("pool-a");
+  const chain = Object.values(Object.values(data.rollingComplete)[0]!)[0]!;
+  assert.deepEqual([chain.complete, chain.at], [true, start + 74 * 60_000]);
+});
+
 test("weight policy changes append frozen values without rewriting earlier hours", async () => {
   const history = new CapacityHistory(new Memory()),
     firstAt = start,
@@ -840,12 +876,15 @@ test("an account moving between unit cohorts as its calibration forms and lapses
 test("an expired allowance keeps its cohort's training until a source decides", async () => {
   const history = new CapacityHistory(new Memory());
   const expected = [{ provider: "claude", windowSeconds: 604_800, accounts: 1 }];
-  const expiry = seedCatalog.entries.find(
+  const expiry = seedFixture.entries.find(
     (entry) =>
       entry.vendor === "anthropic" && entry.plan === "max_20x" && entry.windowSeconds === 604_800,
   )!.expiresAt!;
   const sample = (at: number, ratio: number) => {
-    const weight = weights.capacityWeight("claude", "Max 20x", 604_800, { now: at });
+    const weight = weights.capacityWeight("claude", "Max 20x", 604_800, {
+      now: at,
+      catalog: seedFixture,
+    });
     return reading("max-seat", ratio * weight.multiplier, {
       plan: "Max 20x",
       windowSeconds: 604_800,

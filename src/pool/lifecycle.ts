@@ -5,6 +5,8 @@ export const poolLifecycle = {
   idleTimeoutMs: 2 * 60 * 60_000,
   refreshMs: 5 * 60_000,
   startupTimeoutMs: 180_000,
+  /** Between a startup's failed readiness reads. */
+  readinessRetryMs: 1_000,
 } as const;
 
 export interface PoolStatus {
@@ -18,6 +20,8 @@ export interface PoolStatus {
   /** The container's front layer is up and keeps resumable answers (#1642). */
   resume?: "v1";
   ready?: ReadySignals;
+  /** Home's count of token refreshes it started and hasn't written back; absent when unknown. */
+  refreshInFlight?: number;
 }
 
 /** A warm runtime lost readiness. The caller can retry after its protection recovers. */
@@ -174,7 +178,7 @@ export class PoolLifecycle {
       } catch {
         if (!this.driver.running()) throw new Error("The pool exited during startup");
         if (this.served) throw new PoolRuntimeUnhealthy();
-        await this.clock.sleep(1_000);
+        await this.clock.sleep(poolLifecycle.readinessRetryMs);
       }
     }
     throw new PoolStartupDeadline();

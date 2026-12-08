@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Context, Effect, Layer, Redacted } from "effect";
-import { startEnvironment } from "../../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "../recipes/journey-environment.mjs";
 import { prepareScenario } from "../../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../../.upstream/e2e/support/platform.ts";
@@ -15,7 +15,7 @@ import { restToken } from "./instance.mjs";
 export const verifyLocalGitLabGuidance = ({ catalog, instance, directory }) =>
   Effect.gen(function* () {
     const outcomes = [];
-    const base = yield* startEnvironment({ target: "local", headless: true }),
+    const base = yield* startJourneyEnvironment({ target: "local", headless: true }),
       registry = yield* lockedNpmRegistry;
     const prepared = yield* prepareScenario(base.target, "Local GitLab selected instance");
     const server = yield* startManagedServer(prepared, "product", {

@@ -1,15 +1,22 @@
+import { useLayoutEffect, useRef, useState } from "react";
 import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
 import { labColor } from "./lab.tsx";
 import {
-  calendarDay,
+  axisTicks,
+  chartAnnotations,
+  chartForecast,
+  forecastNote,
+  tickEvery,
+} from "./summary-chart-model.ts";
+import {
   formatDay,
+  formatDayMonth,
   formatMetric,
+  formatShort,
   formatWeekday,
   metricLabel,
 } from "./summary-format.ts";
-import { dayTotal, forecastFor, stack, type Breakdown, type Metric } from "./summary-model.ts";
-
-const height = 160;
+import { dayTotal, stack, type Breakdown, type Metric } from "./summary-model.ts";
 
 /** A model takes its lab's ink, lighter for each further model of the same lab. */
 function inks(summary: PoolUsageSummaryResult, by: Breakdown, keys: readonly (string | null)[]) {
@@ -24,6 +31,32 @@ function inks(summary: PoolUsageSummaryResult, by: Breakdown, keys: readonly (st
   });
 }
 
+/** The chart's own width, so axis text is drawn at its real size instead of being stretched. */
+function useWidth() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setWidth(Math.round(entry.contentRect.width));
+    });
+    observer.observe(element);
+    setWidth(Math.round(element.getBoundingClientRect().width));
+    return () => observer.disconnect();
+  }, []);
+  return [ref, width] as const;
+}
+
+const zurichMoment = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/Zurich",
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
 export function SummaryChart({
   summary,
   by,
@@ -35,6 +68,7 @@ export function SummaryChart({
   metric: Metric;
   name: (provider: string | null) => string;
 }) {
+  const [frame, width] = useWidth();
   const groups = by === "model" ? (summary.models?.groups ?? []) : summary.daily;
   const modelsMissing = by === "model" && summary.models?.status !== "available";
   const { keys, days } = stack(groups, by, metric, {
@@ -43,131 +77,217 @@ export function SummaryChart({
     knownDays: summary.historyCoverage.knownDays,
   });
   const colors = inks(summary, by, keys);
-  const forecast = forecastFor(summary.forecasts, null, metric);
-  const last = days.at(-1)?.day;
-  // Only future days; today's actual stays a bar and is never replaced by a forecast.
-  const ahead =
-    forecast?.status === "available"
-      ? forecast.daily
-          .filter((day) => last === undefined || calendarDay(day.day) > last)
-          .slice(0, 7)
-      : [];
+  const ahead = chartForecast(summary, metric, days);
+  const band = ahead.length > 0 && ahead.every((day) => day.low !== null && day.high !== null);
+  const note = forecastNote(summary, metric, band);
+  const narrow = width > 0 && width < 560;
+  const label = `${metricLabel[metric]} per day by ${by === "model" ? "model" : "lab"}`;
+  const legend = keys.filter((_, index) => days.some((day) => (day.values[index] ?? 0) > 0));
+  const shown = legend.length > 0 ? legend : keys;
+  const H = narrow ? 200 : 260;
+  const padL = 44;
+  const padR = 8;
+  const padT = 22;
+  const padB = 24;
   const columns = days.length + ahead.length;
-  const max = Math.max(
-    1e-9,
+  const top = Math.max(
     ...days.map((day) => dayTotal(day) ?? 0),
     ...ahead.map((day) => day.high ?? day.median),
   );
-  const width = Math.max(1, columns) * 10;
-  const y = (value: number) => height - (value / max) * height;
-  const label = `${metricLabel[metric]} per day by ${by === "model" ? "model" : "lab"}`;
+  const ticks = axisTicks(top);
+  const max = ticks.at(-1) ?? 1;
+  const cw = width > 0 && columns > 0 ? (width - padL - padR) / columns : 0;
+  const bw = Math.max(1, cw * 0.72);
+  const y = (value: number) => padT + (H - padT - padB) * (1 - value / max);
+  const x = (column: number) => padL + column * cw;
+  // A phone fits half as many date labels.
+  const every = tickEvery(columns) * (narrow ? 2 : 1);
+  const annotations = narrow ? [] : chartAnnotations(summary, days);
   return (
-    <section aria-labelledby="usage-chart-heading" className="mb-8 grid gap-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 id="usage-chart-heading" className="text-base font-semibold tracking-[-0.015em]">
-          {label}
-        </h2>
-        <span className="text-xs text-muted-foreground tabular-nums">
-          up to {formatMetric(metric, max)} a day
-        </span>
-      </div>
-      {modelsMissing ? (
-        <p className="rounded-lg border border-dashed px-4 py-8 text-sm text-muted-foreground">
-          {summary.models?.reason ?? "Models aren't available for this range."}
-        </p>
-      ) : days.length === 0 ? (
-        <p className="rounded-lg border border-dashed px-4 py-8 text-sm text-muted-foreground">
-          No requests in this range.
-        </p>
-      ) : (
-        <>
-          <svg
-            role="img"
-            aria-label={`${label}, ${days.length} days${ahead.length ? `, then a ${ahead.length}-day forecast` : ""}`}
-            viewBox={`0 0 ${width} ${height}`}
-            preserveAspectRatio="none"
-            className="h-40 w-full"
-          >
-            {days.map((day, column) => {
-              let top = height;
-              return (
-                <g key={day.day} opacity={day.partial ? 0.6 : 1}>
-                  <title>{`${formatWeekday(day.day)} ${formatDay(day.day)}: ${formatMetric(metric, dayTotal(day))}${day.partial ? " so far" : ""}`}</title>
-                  {day.values.map((value, index) => {
-                    if (!value) return null;
-                    const h = height - y(value);
-                    top -= h;
-                    return (
-                      <rect
-                        key={index}
-                        x={column * 10 + 1.5}
-                        y={top}
-                        width={7}
-                        height={h}
-                        fill={colors[index]}
-                      />
-                    );
-                  })}
-                </g>
-              );
-            })}
-            {ahead.map((day, offset) => {
-              const x = (days.length + offset) * 10 + 1.5;
-              return (
-                <g key={day.day}>
-                  <title>{`${formatWeekday(day.day)} ${formatDay(day.day)}: about ${formatMetric(metric, day.median)}${day.low !== null && day.high !== null ? `, 80% between ${formatMetric(metric, day.low)} and ${formatMetric(metric, day.high)}` : ""}`}</title>
-                  {day.low !== null && day.high !== null && (
-                    <rect
-                      x={x}
-                      y={y(day.high)}
-                      width={7}
-                      height={Math.max(0.5, y(day.low) - y(day.high))}
-                      fill="currentColor"
-                      className="text-muted-foreground/15"
-                    />
-                  )}
-                  <line
-                    x1={x}
-                    x2={x + 7}
-                    y1={y(day.median)}
-                    y2={y(day.median)}
-                    stroke="currentColor"
-                    strokeDasharray="2 1.5"
-                    vectorEffect="non-scaling-stroke"
-                    className="text-muted-foreground"
-                  />
-                </g>
-              );
-            })}
-          </svg>
-          <div className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
-            <span>{formatDay(days[0]!.day)}</span>
-            {ahead.length > 0 && <span>forecast to {formatDay(ahead.at(-1)!.day)}</span>}
-            {ahead.length === 0 && <span>{formatDay(days.at(-1)!.day)}</span>}
-          </div>
-          <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            {keys.map((key, index) => (
-              <li key={key ?? "none"} className="flex items-center gap-1.5">
+    <section aria-labelledby="usage-chart-heading" className="mb-8">
+      <h2 id="usage-chart-heading" className="sr-only">
+        {label}
+      </h2>
+      <div className="rounded-lg border px-4 pt-3.5 pb-2.5 max-[720px]:px-2.5">
+        <div className="mb-1.5 flex flex-wrap items-start justify-between gap-3 text-xs text-muted-foreground">
+          <ul aria-label="Legend" className="flex flex-wrap gap-x-3 gap-y-1">
+            {shown.map((key) => (
+              <li key={key ?? "none"} className="flex items-center gap-1.5 whitespace-nowrap">
                 <span
                   aria-hidden="true"
-                  className="size-2.5 rounded-[3px]"
-                  style={{ background: colors[index] }}
+                  className="size-2.5 rounded-[2px]"
+                  style={{ background: colors[keys.indexOf(key)] }}
                 />
                 {by === "provider" ? name(key) : (key ?? "Unknown model")}
               </li>
             ))}
-            {ahead.some((day) => day.low !== null) && (
-              <li className="flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  className="size-2.5 rounded-[3px] bg-muted-foreground/20"
-                />
-                80% forecast range
-              </li>
-            )}
           </ul>
-        </>
-      )}
+          <span className="flex items-center gap-1.5 whitespace-nowrap">
+            <span
+              aria-hidden="true"
+              className="size-2.5 rounded-[2px] border-t border-dashed border-foreground/70 bg-foreground/15"
+            />
+            {note}
+          </span>
+        </div>
+        <div ref={frame}>
+          {modelsMissing ? (
+            <p className="px-2 py-8 text-sm text-muted-foreground">
+              {summary.models?.reason ?? "Models aren't available for this range."}
+            </p>
+          ) : days.length === 0 ? (
+            <p className="px-2 py-8 text-sm text-muted-foreground">No requests in this range.</p>
+          ) : width === 0 ? (
+            <div aria-hidden="true" style={{ height: H }} />
+          ) : (
+            <svg
+              role="img"
+              aria-label={`${label}, ${days.length} days${ahead.length ? `, then a ${ahead.length}-day forecast${band ? " with its 80% range" : ""}` : ""}`}
+              // The frame's width, never a pixel width: after a shrink a stale one overflows the
+              // frame, and scrolls the page sideways, until the observer reports the new width.
+              width="100%"
+              height={H}
+              className="block text-muted-foreground"
+            >
+              {ticks.map((value, index) => (
+                <g key={value}>
+                  <line
+                    x1={padL}
+                    x2={width - padR}
+                    y1={y(value)}
+                    y2={y(value)}
+                    stroke="currentColor"
+                    strokeOpacity={0.12}
+                  />
+                  <text
+                    x={padL - 6}
+                    y={y(value) + 3}
+                    textAnchor="end"
+                    fontSize={10}
+                    fill="currentColor"
+                  >
+                    {index === 0 ? "0" : formatShort(metric, value)}
+                  </text>
+                </g>
+              ))}
+              {days.map((day, column) => {
+                let sum = 0;
+                return (
+                  <g key={day.day} opacity={day.partial ? 0.55 : 1}>
+                    <title>{`${formatWeekday(day.day)} ${formatDay(day.day)}: ${formatMetric(metric, dayTotal(day))}${day.partial ? " so far" : ""}`}</title>
+                    {day.values.map((value, index) => {
+                      if (!value) return null;
+                      const y0 = y(sum);
+                      sum += value;
+                      const y1 = y(sum);
+                      return (
+                        <rect
+                          key={index}
+                          x={x(column) + (cw - bw) / 2}
+                          y={y1}
+                          width={bw}
+                          height={Math.max(0, y0 - y1)}
+                          fill={colors[index]}
+                        />
+                      );
+                    })}
+                  </g>
+                );
+              })}
+              {ahead.length > 0 && (
+                <g>
+                  <title>{`Forecast to ${formatDay(ahead.at(-1)!.day)}${band ? ", the shaded band covers 8 in 10 outcomes" : ""}`}</title>
+                  {band && (
+                    <path
+                      d={`M${ahead
+                        .map((day, index) => `${x(days.length + index) + cw / 2},${y(day.high!)}`)
+                        .join(" L")} L${ahead
+                        .map((day, index) => `${x(days.length + index) + cw / 2},${y(day.low!)}`)
+                        .reverse()
+                        .join(" L")}Z`}
+                      fill="currentColor"
+                      fillOpacity={0.16}
+                    />
+                  )}
+                  <polyline
+                    points={ahead
+                      .map((day, index) => `${x(days.length + index) + cw / 2},${y(day.median)}`)
+                      .join(" ")}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeOpacity={0.85}
+                    strokeDasharray="3 3"
+                    strokeWidth={1.2}
+                  />
+                  <line
+                    x1={x(days.length)}
+                    x2={x(days.length)}
+                    y1={padT - 8}
+                    y2={H - padB}
+                    stroke="currentColor"
+                    strokeOpacity={0.45}
+                  />
+                  {width - padR - x(days.length) > 64 && (
+                    <text x={x(days.length) + 4} y={padT - 10} fontSize={10} fill="currentColor">
+                      forecast →
+                    </text>
+                  )}
+                  {!narrow && (
+                    <text
+                      x={x(days.length) - 4}
+                      y={padT - 10}
+                      textAnchor="end"
+                      fontSize={10}
+                      fill="currentColor"
+                    >
+                      {zurichMoment.format(new Date(summary.to)).replace(" at", ",")}
+                    </text>
+                  )}
+                </g>
+              )}
+              {[...days.map((day) => day.day), ...ahead.map((day) => day.day)].map((day, column) =>
+                column % every === 0 && column < columns - 2 ? (
+                  <text
+                    key={day}
+                    x={x(column) + cw / 2}
+                    y={H - 8}
+                    textAnchor="middle"
+                    fontSize={10}
+                    fill="currentColor"
+                  >
+                    {formatDayMonth(day)}
+                  </text>
+                ) : null,
+              )}
+              {annotations.map((note, index) => {
+                const column = days.findIndex((day) => day.day === note.day);
+                const ax = x(column) + cw / 2;
+                return (
+                  <g key={note.day} className="text-destructive">
+                    <line
+                      x1={ax}
+                      x2={ax}
+                      y1={padT + 2}
+                      y2={H - padB}
+                      stroke="currentColor"
+                      strokeOpacity={0.55}
+                      strokeDasharray="2 3"
+                    />
+                    <text
+                      x={ax + 4}
+                      y={padT + 10 + (index % 2) * 13}
+                      fontSize={10.5}
+                      fill="currentColor"
+                    >
+                      {note.text}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

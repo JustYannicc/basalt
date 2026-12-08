@@ -11,7 +11,7 @@ import {
   FetchHttpClient,
   Redacted,
 } from "./oauth-renewal-recovery/dependencies.mjs";
-import { startEnvironment } from "../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./recipes/journey-environment.mjs";
 import { prepareScenario } from "../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../.upstream/e2e/support/platform.ts";
@@ -43,7 +43,7 @@ const save = (filename, value) =>
 const program = Effect.gen(function* () {
   const issuer = yield* oauthSetupIssuer;
   yield* issuer.configure({ refreshTokens: true, expiresIn: 20 });
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   const registry = yield* lockedNpmRegistry;
   const prepared = yield* prepareScenario(base.target, "OAuth renewal recovery");
   const authSecret = randomBytes(32).toString("hex");

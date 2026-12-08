@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { sha256, type RebuildInput } from "./input.ts";
+import { sha256, type DependencyCheck, type RebuildInput } from "./input.ts";
 
 function stringMap(value: unknown): Record<string, string> {
   if (
@@ -71,7 +71,12 @@ export function frameworkHashes(
   };
 }
 
-export function hashManifest(root: string, input: RebuildInput, controllerCommit: string) {
+export function hashManifest(
+  root: string,
+  input: RebuildInput,
+  controllerCommit: string,
+  dependencies: DependencyCheck,
+) {
   if (!/^[a-f0-9]{40}$/.test(controllerCommit))
     throw new Error("rebuild controller commit missing");
   const upstream = join(root, ".upstream");
@@ -100,10 +105,20 @@ export function hashManifest(root: string, input: RebuildInput, controllerCommit
     const bytes = file(name);
     return { name, bytes: bytes.length, sha256: sha256(bytes) };
   });
+  const framework = frameworkHashes(runtime, packed, archiveRuntime);
+  const identity = `${framework.version}-${framework.serverModuleMapSha256}`;
   return {
     format: "basalt-framework-rebuild-hashes-v1",
-    status: "built",
+    // Only "matched" says these are the bytes production recorded; "unverified" compared nothing.
+    status: !input.expectedFramework
+      ? ("unverified" as const)
+      : identity === input.expectedFramework
+        ? ("matched" as const)
+        : ("differs" as const),
+    identity,
     request: input,
+    // "key-not-logged" says plainly that nothing tied these dependencies to the original build.
+    dependencies,
     producer: {
       controllerCommit,
       sourceCommit,
@@ -115,7 +130,7 @@ export function hashManifest(root: string, input: RebuildInput, controllerCommit
       imageOS: process.env.ImageOS,
       imageVersion: process.env.ImageVersion,
     },
-    framework: frameworkHashes(runtime, packed, archiveRuntime),
+    framework,
     bundles: [
       { name: "runtime.json", bytes: runtime.length, sha256: sha256(runtime) },
       { name: "apps.tgz", bytes: archive.length, sha256: sha256(archive) },
@@ -127,4 +142,26 @@ export function hashManifest(root: string, input: RebuildInput, controllerCommit
     runtimeBytesEqualAcrossPackages: true,
     outputNormalization: false,
   };
+}
+
+/**
+ * Writes the manifest the workflow uploads, then reports it: a rebuild that differs from the
+ * recorded identity exits 1 with both identities named, after the manifest is written, so the run
+ * is red and its artifact still shows what was built.
+ */
+export function finishRebuild(
+  output: string,
+  manifest: ReturnType<typeof hashManifest>,
+  log: (line: string) => void = console.log,
+  error: (line: string) => void = console.error,
+) {
+  writeFileSync(join(output, "hash-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  log(
+    `Framework ${manifest.framework.version} protocol ${manifest.framework.protocol}: ${manifest.framework.serverModuleMapSha256} (${manifest.status})`,
+  );
+  if (manifest.status !== "differs") return 0;
+  error(
+    `Rebuilt framework ${manifest.identity} is not the recorded ${manifest.request.expectedFramework}.`,
+  );
+  return 1;
 }

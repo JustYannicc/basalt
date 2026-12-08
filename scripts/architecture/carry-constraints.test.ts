@@ -10,6 +10,7 @@ import {
   hasConstraint,
   repositoryArchitectureErrors,
   withoutMetadataRepins,
+  withoutReadKindRepins,
 } from "./carry-constraints.ts";
 
 const patch = "patches/0245-example.patch";
@@ -82,6 +83,23 @@ test("runtime and stack changes still require architecture, and unrelated change
   expect(check(["scripts/ci/gate.ts"], new Set())).toEqual([]);
 });
 
+test("the allowance seed's renewal needs no architecture change, but its code does", () => {
+  const seed = "src/pool/allowances/seed.json";
+  expect(check([seed], new Set())).toEqual([]);
+  for (const other of [
+    "src/pool/allowances/registry.ts",
+    "src/pool/allowances/fixtures/plan-yield.json",
+    "src/pool/allowances/fixtures/seed.json",
+    "src/pool/allowances/Seed.json",
+    "src/pool/allowances/seed.json.ts",
+    "packages/pool/allowances/seed.json",
+  ]) {
+    expect(check([other], new Set())).not.toEqual([]);
+    expect(check([seed, other], new Set())).not.toEqual([]);
+  }
+  expect(check([seed, patch], new Set([patch, constraint])).join("\n")).toContain(constraint);
+});
+
 test("a metadata re-pin needs no architecture change, but any other registry edit does", () => {
   const snapshot = "src/catalog/example.oauth-metadata.json";
   const registry = "src/catalog/oauth-reviews.json";
@@ -94,6 +112,53 @@ test("a metadata re-pin needs no architecture change, but any other registry edi
   expect(check(withoutMetadataRepins([snapshot, "src/router.ts"], repin), new Set())).not.toEqual(
     [],
   );
+});
+
+const readKinds = "src/catalog/read-kinds.json";
+const readKindsHeader = `diff --git a/${readKinds} b/${readKinds}\n--- a/${readKinds}\n+++ b/${readKinds}\n`;
+const inputPin = (digit: string) => `        "inputSha256": "${digit.repeat(64)}"`;
+const readKindsRepin = `${readKindsHeader}@@ -10 +10 @@\n-${inputPin("a")}\n+${inputPin("b")}\n`;
+
+test("a read-kind input re-pin needs no architecture change", () => {
+  expect(check(withoutReadKindRepins([readKinds], readKindsRepin), new Set())).toEqual([]);
+});
+
+for (const [name, diff] of [
+  [
+    "an added read",
+    `${readKindsHeader}@@ -11,0 +12,6 @@\n+      "fetch": {\n+        "method": "post",\n+        "path": "/fetch",\n+        "tags": null,\n+${inputPin("c")}\n+      },\n`,
+  ],
+  [
+    "a removed read",
+    `${readKindsHeader}@@ -12,6 +11,0 @@\n-      "fetch": {\n-        "method": "post",\n-        "path": "/fetch",\n-        "tags": null,\n-${inputPin("c")}\n-      },\n`,
+  ],
+  [
+    "a changed path",
+    `${readKindsHeader}@@ -8 +8 @@\n-        "path": "/search",\n+        "path": "/v2/search",\n`,
+  ],
+  [
+    "a changed method",
+    `${readKindsHeader}@@ -7 +7 @@\n-        "method": "post",\n+        "method": "put",\n`,
+  ],
+  ["a changed tag", `${readKindsHeader}@@ -9 +9 @@\n-          "Search"\n+          "Agent"\n`],
+  [
+    "a changed source",
+    `${readKindsHeader}@@ -3 +3 @@\n-    "source": "https://example.com/openapi.json",\n+    "source": "https://example.com/v2/openapi.json",\n`,
+  ],
+  [
+    "a changed OpenAPI version",
+    `${readKindsHeader}@@ -4 +4 @@\n-    "openapi": "3.0.0",\n+    "openapi": "3.1.0",\n`,
+  ],
+  ["a hash added without one removed", `${readKindsHeader}@@ -10,0 +11 @@\n+${inputPin("c")}\n`],
+  ["a diff without content lines", readKindsHeader],
+] as const)
+  test(`a read-kinds diff with ${name} still needs an architecture change`, () => {
+    expect(check(withoutReadKindRepins([readKinds], diff), new Set())).not.toEqual([]);
+  });
+
+test("a read-kind input re-pin beside another runtime change still needs an architecture change", () => {
+  const changed = withoutReadKindRepins([readKinds, "src/router.ts"], readKindsRepin);
+  expect(check(changed, new Set())).not.toEqual([]);
 });
 
 test("actual PR changes retain the runtime and carry placement gate", () => {

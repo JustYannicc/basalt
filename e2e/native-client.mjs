@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { Effect, Layer } from "effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FetchHttpClient } from "effect/http";
-import { startEnvironment } from "../.upstream/e2e/sdk/environment.ts";
+import { startJourneyEnvironment } from "./recipes/journey-environment.mjs";
 import { prepareScenario } from "../.upstream/e2e/sdk/scenario.ts";
 import { startManagedServer } from "../.upstream/e2e/support/managed-server.ts";
 import { Target } from "../.upstream/e2e/support/platform.ts";
@@ -24,6 +24,7 @@ import { verifyNativeDisplay } from "./native-display.mjs";
 import { verifyNativeApps } from "./native-apps.mjs";
 import { verifyNativeSearch } from "./native-search.mjs";
 import { verifyNativeLocalHeaders } from "./native-local-headers.mjs";
+import { verifyNativeStatelessTools } from "./native-stateless-tools.mjs";
 import { proofSigningKey, setupIntentFor } from "./native-intent.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -56,7 +57,7 @@ const program = Effect.gen(function* () {
     Effect.promise(() => startNativeClientWorker(root)),
     (worker) => Effect.promise(worker.close),
   );
-  const base = yield* startEnvironment({ target: "self-host", headless: true });
+  const base = yield* startJourneyEnvironment({ target: "self-host", headless: true });
   const prepared = yield* prepareScenario(
     base.target,
     "Native client through the real Router and hosted grant",
@@ -204,6 +205,7 @@ const program = Effect.gen(function* () {
       } finally {
         await client.close();
       }
+      const statelessTools = await verifyNativeStatelessTools({ origin, headers });
       const socket = new WebSocket(origin.replace("http:", "ws:") + "/v1/responses", { headers });
       await once(socket, "open");
       for (const [value, binary] of [
@@ -276,6 +278,7 @@ const program = Effect.gen(function* () {
         modelSearch,
         localModelHeaders,
         tunneledBackpressure: backpressure,
+        statelessTools,
         syntheticModelAndPrivatePoolPeers: true,
         shortenedExternalLifetimeHint: true,
         credentialStorage: storage,

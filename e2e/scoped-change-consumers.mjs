@@ -22,6 +22,7 @@ import {
   splitRoutedReads,
 } from "../.upstream/e2e/support/read-batches.ts";
 import { redactLogText } from "../src/feedback/logs.ts";
+import { requestShape } from "./recipes/request-shape.mjs";
 
 const { chromium } = createRequire(join(root, ".upstream/package.json"))("playwright");
 const args = process.argv.slice(2);
@@ -36,6 +37,8 @@ process.chdir(join(root, ".upstream"));
 const checks = [],
   screenshots = [];
 const diagnostics = { pool: { proved: false } };
+/** The current page's open reads; set once a page is watched. */
+let openReads = () => [];
 const check = (name, actual, expected) => {
   assert.deepEqual(actual, expected, name);
   checks.push(name);
@@ -190,7 +193,7 @@ const program = Effect.gen(function* () {
       diagnostics,
       directory,
     });
-    yield* accountTrafficPrivacyProof({ h, browser, check, diagnostics, directory });
+    yield* accountTrafficPrivacyProof({ h, database, browser, check, diagnostics, directory });
     return {
       complete: true,
       accountsProved: true,
@@ -240,8 +243,13 @@ const program = Effect.gen(function* () {
       routingReads = 0;
     diagnostics.accountProgress = { width, phase: "initial", responses: [], heads: [] };
     const progress = diagnostics.accountProgress;
-    const inFlight = new Set(),
+    // Each read the proof waits on, with when it started, so a wait that times out can say which.
+    const inFlight = new Map(),
       idleWaiters = new Set();
+    openReads = () =>
+      [...inFlight].map(([request, started]) =>
+        requestShape(request.method(), request.url(), Date.now() - started),
+      );
     const finished = (request) => {
       inFlight.delete(request);
       if (!inFlight.size) {
@@ -263,7 +271,7 @@ const program = Effect.gen(function* () {
         count ||
         /\/pool-usage\/(?:series|last-success)$/.test(new URL(request.url()).pathname)
       )
-        inFlight.add(request);
+        inFlight.set(request, Date.now());
     });
     page.on("requestfinished", finished);
     page.on("requestfailed", (request) => {
@@ -753,6 +761,26 @@ const program = Effect.gen(function* () {
           ),
           page.clock.runFor(80),
         ]);
+      // An overflow names the outermost elements reaching past the frame, so a red run says why.
+      const appOverflow = () =>
+        frame.locator("body").evaluate((body) => {
+          const document = body.ownerDocument;
+          const limit = document.defaultView.innerWidth + 1;
+          // An SVG clips its own content, so only the SVG itself can widen the page.
+          const wide = [...body.querySelectorAll("*")].filter(
+            (element) => !element.ownerSVGElement && element.getBoundingClientRect().right > limit,
+          );
+          return document.documentElement.scrollWidth <= limit
+            ? ""
+            : `; wider: ${wide
+                .filter((element) => !wide.includes(element.parentElement))
+                .slice(0, 5)
+                .map(
+                  (element) =>
+                    `${element.tagName.toLowerCase()} "${(element.textContent ?? "").replace(/\s+/g, " ").slice(0, 60)}" right=${Math.round(element.getBoundingClientRect().right)} class=${String(element.className?.baseVal ?? element.className).slice(0, 80)}`,
+                )
+                .join(" | ")}`;
+        });
       const shot = async (phase) => {
         const name = `pool-${width}-${phase}.png`;
         if (width === 390 && phase === "overview-before") {
@@ -769,9 +797,11 @@ const program = Effect.gen(function* () {
               path: join(directory, "pool-390-fallback-font.png"),
               fullPage: true,
             });
-            assert.ok(
-              await body.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
-              "Pool app at 390: fallback font has no horizontal overflow",
+            const fallback = await appOverflow();
+            assert.equal(
+              fallback,
+              "",
+              `Pool app at 390: fallback font has no horizontal overflow${fallback}`,
             );
             const ranges = frame.getByRole("tablist", { name: "Range", exact: true });
             for (const tab of await ranges.getByRole("tab").all()) {
@@ -798,16 +828,8 @@ const program = Effect.gen(function* () {
           await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
           `Pool shell at ${width}: no horizontal overflow`,
         );
-        assert.ok(
-          await frame
-            .locator("body")
-            .evaluate(
-              (body) =>
-                body.ownerDocument.documentElement.scrollWidth <=
-                body.ownerDocument.defaultView.innerWidth + 1,
-            ),
-          `Pool app at ${width}: no horizontal overflow`,
-        );
+        const overflow = await appOverflow();
+        assert.equal(overflow, "", `Pool app at ${width}: no horizontal overflow${overflow}`);
         await page.screenshot({ path: join(directory, name), fullPage: true });
         screenshots.push(name);
       };
@@ -967,7 +989,7 @@ const program = Effect.gen(function* () {
     diagnostics.pool = { proved: true, widths: [1280, 390], engine: h.fixture.scoped.engine };
   }
   yield* accountTrafficProof({ h, database, browser, pool, saved, check, diagnostics, directory });
-  yield* accountTrafficPrivacyProof({ h, browser, check, diagnostics, directory });
+  yield* accountTrafficPrivacyProof({ h, database, browser, check, diagnostics, directory });
   check("browser has no uncaught product error", (diagnostics.pageErrors ??= []), []);
   return {
     complete: !accountsOnly,
@@ -990,10 +1012,13 @@ try {
       complete: report.complete,
       accountsProved: true,
       poolProved: report.poolProved,
+      notProved: report.diagnostics.notProved ?? [],
       directory,
     }),
   );
 } catch (error) {
+  // Reads still open when the proof stopped, for a wait that ran out (#2281).
+  diagnostics.openReads = openReads();
   await writeFile(
     join(directory, "failure.json"),
     JSON.stringify(

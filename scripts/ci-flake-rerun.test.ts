@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
-import { flakeDecision, parseJobFlakes, type JobFlake } from "./ci/flake-rerun.ts";
+import {
+  candidates,
+  explains,
+  flakeDecision,
+  parseJobFlakes,
+  type JobFlake,
+} from "./ci/flake-rerun.ts";
 import { flakeNote, flakeRunTitle } from "./ci/flake-note.ts";
 import { parsePolicy } from "./ci/flake-policy.ts";
 import { attemptJobs, supersededPullRequest, type Run, type RunJob } from "./ci/workflow-run.ts";
+import * as rerun from "./ci/flake-rerun.ts";
 
 const { parse } = createRequire(new URL("./architecture/package.json", import.meta.url))("yaml");
 const read = (path: string) => parse(readFileSync(new URL("../" + path, import.meta.url), "utf8"));
@@ -149,9 +156,11 @@ test("every listed job flake names its issue, a signature and an expiry; test-sc
   assert.deepEqual(
     flakes.map((entry) => [entry.id, entry.job, entry.issue]),
     [
+      ["aws-approval-answered-not-ok", "aws-connectors", 1880],
       ["cpa-websocket-429-test", "pool-runtime", 1656],
       ["zoho-mcp-browser-assertions", "catalog-compat", 1625],
       ["production-ops-cleanup-502", "production-ops-identity", 1657],
+      ["dashboard-hydration-markup-server-gave-up", "declared-self-host", 2137],
     ],
   );
   const ci = read(".github/workflows/ci.yml");
@@ -188,6 +197,53 @@ test("every listed job flake names its issue, a signature and an expiry; test-sc
   ])
     assert.throws(() => parseJobFlakes([{ ...base, ...broken }]), JSON.stringify(broken));
   assert.throws(() => parseJobFlakes([base, base]), /twice/);
+});
+
+test("the AWS approval listing re-runs only the approved call answering not ok", () => {
+  const listing = parseJobFlakes(listed).find(
+    (entry) => entry.id === "aws-approval-answered-not-ok",
+  );
+  assert.ok(listing);
+  const title =
+    "AWS Identity Center > AWS Identity Center acquires assigned accounts and roles through the actual hosted catalog app";
+  const notOk = [
+    ` ×  self-host  e2e/tests/aws-identity-center.spec.ts > ${title} 25868ms`,
+    ` FAIL   self-host  e2e/tests/aws-identity-center.spec.ts > ${title}`,
+    "AssertionError: expected { ok: false, …(3) } to match object { ok: true, …(1) }",
+    // The harness logs the same assertion once more, as the error it caught.
+    "[09:23:03.365] ERROR (#1052): Error [AssertionError]: expected { ok: false, …(3) } to match object { ok: true, …(1) }",
+    " ❯ e2e/support/aws-production-approval.ts:104:20",
+  ];
+  const log = (...lines: string[][]) => lines.flat().join("\n");
+  assert.ok(rerun.explains(listing, log(notOk)));
+  assert.deepEqual(rerun.candidates([listing], "aws-connectors", "2026-11-28"), [listing]);
+  assert.deepEqual(rerun.candidates([listing], "aws-connectors", "2026-12-06"), []);
+  // The same assertion answering ok with another target is another failure.
+  const wrongTarget = [
+    ` FAIL   self-host  e2e/tests/aws-identity-center.spec.ts > ${title}`,
+    "AssertionError: expected { ok: true, …(1) } to match object { ok: true, …(1) }",
+    " ❯ e2e/support/aws-production-approval.ts:104:20",
+  ];
+  assert.ok(!rerun.explains(listing, log(notOk, wrongTarget)));
+  // A failure at another check of the same proof stays red.
+  const elsewhere = [
+    ` FAIL   self-host  e2e/tests/aws-identity-center.spec.ts > ${title}`,
+    "AssertionError: expected 0 to be 1",
+    " ❯ e2e/support/aws-production-approval.ts:112:44",
+  ];
+  assert.ok(!rerun.explains(listing, log(elsewhere)));
+  assert.ok(!rerun.explains(listing, log(notOk, elsewhere)));
+  // A failure that is no assertion, such as a wait timing out at another step of the proof.
+  const timedOut = [
+    "TimeoutError: Operation timed out after '30s'",
+    " ❯ e2e/support/aws-production-approval.ts:121:9",
+  ];
+  assert.ok(!rerun.explains(listing, log(notOk, timedOut)));
+  // Another test failing in the same job stays red.
+  const other = [
+    " FAIL   self-host  e2e/tests/aws-identity-center.spec.ts > AWS Identity Center > AWS Identity Center signs every hosted MCP request",
+  ];
+  assert.ok(!rerun.explains(listing, log(notOk, other)));
 });
 
 test("the re-run attempt's summary names the flake flake-rerun.yml re-ran", () => {
@@ -272,4 +328,53 @@ test("the shared reads count only this repository's newer Checks and never decid
   );
   const listed = { total_count: 2, jobs: [{ id: 1, name: "fast", conclusion: "failure" }] };
   await assert.rejects(attemptJobs(stub(listed), run), /read 1 of the run's 2 jobs/);
+});
+
+test("the hydration-markup listing re-runs only the server document's missing code block on self-host", () => {
+  const listing = parseJobFlakes(listed).find(
+    (entry) => entry.id === "dashboard-hydration-markup-server-gave-up",
+  );
+  assert.ok(listing);
+  const spec = "e2e/tests/dashboard-hydration-markup.spec.ts";
+  const suite = `${spec} > Dashboard hydration keeps server markup > `;
+  const title = "An app's server-rendered skills stay the server's markup after hydration";
+  const missingBlock = (target: string, width: string) => [
+    ` ×  ${target}  ${suite}${title} at ${width} width 8487ms`,
+    ` FAIL   ${target}  ${suite}${title} at ${width} width`,
+    "AssertionError: expected 'Executor(() => {\\n  const owned = (fo…' to contain 'const count: number = 42;'",
+    `    at /home/runner/work/basalt/basalt/.upstream/${spec}:190:66 {`,
+    // The declared runner's own lines name the spec too, but not a place in it.
+    `declared:${target} dashboard-hydration-markup.spec.ts: failed after 0m 33s; retrying once`,
+  ];
+  const log = (...lines: string[][]) => lines.flat().join("\n");
+  // The failure #2137 explains, on its first attempt and its retry alike.
+  assert.ok(
+    explains(
+      listing,
+      log(missingBlock("self-host", "phone"), missingBlock("self-host", "desktop")),
+    ),
+  );
+  assert.deepEqual(candidates([listing], "declared-self-host-3", "2026-11-28"), [listing]);
+  assert.deepEqual(candidates([listing], "declared-self-host-3", "2026-12-06"), []);
+  // The cloud target's shards are another job, and its logs name another target.
+  assert.deepEqual(candidates([listing], "declared-cloud-3", "2026-11-28"), []);
+  assert.ok(!explains(listing, log(missingBlock("cloud", "phone"))));
+  // The same spec failing anywhere else, alone or beside the listed failure, stays red.
+  const elsewhere = [
+    ` FAIL   self-host  ${suite}${title} at phone width`,
+    "AssertionError: expected false to be true",
+    `    at /home/runner/work/basalt/basalt/.upstream/${spec}:205:12 {`,
+  ];
+  assert.ok(!explains(listing, log(elsewhere)));
+  assert.ok(!explains(listing, log(missingBlock("self-host", "phone"), elsewhere)));
+  // A failure that is no assertion, such as a wait timing out at another place in the spec.
+  const timedOut = [
+    ` FAIL   self-host  ${suite}${title} at phone width`,
+    "TimeoutError: locator.waitFor: Timeout 30000ms exceeded.",
+    `    at /home/runner/work/basalt/basalt/.upstream/${spec}:193:24 {`,
+  ];
+  assert.ok(!explains(listing, log(missingBlock("self-host", "phone"), timedOut)));
+  // Another spec failing in the same shard stays red.
+  const other = [" FAIL   self-host  e2e/tests/account-identity-policy.spec.ts > A > b"];
+  assert.ok(!explains(listing, log(missingBlock("self-host", "phone"), other)));
 });

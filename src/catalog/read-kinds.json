@@ -7,7 +7,7 @@
         "method": "post",
         "path": "/search",
         "tags": null,
-        "inputSha256": "1c54ee5f068af2b7124be33fb336e5e8c3662667c817e39e06c0894055f33957"
+        "inputSha256": "045f21242d088c004032a887f589aada052cd3b28bcecd69704f61b6595d75a7"
       },
       "getContents": {
         "method": "post",
@@ -47,7 +47,7 @@
         "tags": [
           "Scraping"
         ],
-        "inputSha256": "eda3063ee411318ed56e60e8f56b0e9f98ea47b7bc28ad71efaefdba89cc511f"
+        "inputSha256": "93d49a67dee3e64c7a9e58797c8339f795008617f1864e1702da6e7c56e4da28"
       },
       "searchAndScrape": {
         "method": "post",
@@ -55,7 +55,7 @@
         "tags": [
           "Search"
         ],
-        "inputSha256": "614a8634cbccf495b4a77e228cdf34ac379b886b210af6983ebf1d45a5d344d9"
+        "inputSha256": "eed7ed627bf30324b0243b917c68eca9140ac0014488eb40c2a2f24068e1be1d"
       },
       "mapUrls": {
         "method": "post",

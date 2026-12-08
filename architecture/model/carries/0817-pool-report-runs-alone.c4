@@ -1,0 +1,7 @@
+model {
+  extend basalt.toolsGateway.poolMembership {
+    metadata {
+      constraint "The pool ownership report reads in its own read-only, repeatable-read transaction, bounded at 3 s per statement and 500 ms per lock, and writes exactly one line every hour whatever its read did: complete false with a reason when the read ended without covering every pair."
+    }
+  }
+}

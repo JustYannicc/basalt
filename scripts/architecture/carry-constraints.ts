@@ -19,14 +19,19 @@ export function hasConstraint(source: string) {
   }
 }
 
+/** Data a scheduled renewal rewrites from public sources; it changes no runtime or stack shape. */
+const allowanceSeed = "src/pool/allowances/seed.json";
+
 export function architectureChangeErrors(
   changed: readonly string[],
   present: ReadonlySet<string>,
   constraints: ReadonlyMap<string, string>,
 ) {
   const errors: string[] = [];
-  const boundary = changed.some((file) =>
-    /^(?:src\/|packages\/|containers\/|alchemy\.run\.ts$|upstream\.json$|patches\/)/.test(file),
+  const boundary = changed.some(
+    (file) =>
+      file !== allowanceSeed &&
+      /^(?:src\/|packages\/|containers\/|alchemy\.run\.ts$|upstream\.json$|patches\/)/.test(file),
   );
   if (boundary && !changed.some((file) => /^architecture\/.+\.(?:c4|likec4|md)$/.test(file)))
     errors.push("Runtime or stack changes must update architecture in the same PR");
@@ -89,13 +94,33 @@ export function withoutMetadataRepins(changed: readonly string[], registryDiff: 
   );
 }
 
+const readKindPins = "src/catalog/read-kinds.json";
+const inputPinLine = /^[+-]\s*"inputSha256": "[a-f0-9]{64}",?$/;
+
+/**
+ * A reviewed read re-pin moves only input hashes. No runtime code reads these pins: only the
+ * fast-lane check compares them with each vendor's document, so swapping one hash for another
+ * changes no runtime shape. Adding or removing a read, or changing its method, path, tags, source
+ * or OpenAPI version, changes what the check holds to be a read and keeps the rule.
+ */
+export function withoutReadKindRepins(changed: readonly string[], pinsDiff: string) {
+  const content = pinsDiff
+    .split("\n")
+    .filter((line) => /^[+-]/.test(line) && !/^(?:\+\+\+|---)(?: |$)/.test(line));
+  const removed = content.filter((line) => line.startsWith("-")).length;
+  const added = content.length - removed;
+  // A diff without content lines can't prove a hash-only change, so it keeps the rule.
+  const hashesOnly =
+    content.length > 0 && removed === added && content.every((line) => inputPinLine.test(line));
+  return hashesOnly ? changed.filter((file) => file !== readKindPins) : changed;
+}
+
 export function repositoryArchitectureErrors(root: string, base: string | undefined) {
   if (!base) return [];
   if (!/^[a-f0-9]{40}$/.test(base)) throw new Error("Invalid architecture comparison commit");
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim().split("\n");
-  const changed = withoutMetadataRepins(
-    git("diff", "--no-renames", "--name-only", `${base}...HEAD`),
+  const diffOf = (file: string) =>
     git(
       "diff",
       "--no-color",
@@ -104,8 +129,14 @@ export function repositoryArchitectureErrors(root: string, base: string | undefi
       "--unified=0",
       `${base}...HEAD`,
       "--",
-      reviewRegistry,
-    ).join("\n"),
+      file,
+    ).join("\n");
+  const changed = withoutReadKindRepins(
+    withoutMetadataRepins(
+      git("diff", "--no-renames", "--name-only", `${base}...HEAD`),
+      diffOf(reviewRegistry),
+    ),
+    diffOf(readKindPins),
   );
   const present = new Set(git("ls-files"));
   const constraints = new Map(

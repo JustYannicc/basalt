@@ -84,6 +84,8 @@ export async function handoffRuntime(
     endpoint?: EndpointOptions;
     /** The endpoint's code; an object on another Worker version runs code the controller lacks. */
     code?: ControllerCode;
+    /** `false`: a state that can't reset its object, as one scoped over another object's. */
+    abort?: false;
   } = {},
 ) {
   const home = options.home ?? (await fixture()).home;
@@ -105,6 +107,8 @@ export async function handoffRuntime(
     model: 0,
     install: [] as NativeMembershipPolicy[],
     interceptions: [] as { host: string; source: HomePeerSource }[],
+    /** The reasons this object reset itself with, in order. */
+    resets: [] as string[],
   };
   let running = options.running ?? false,
     bootId = crypto.randomUUID();
@@ -121,15 +125,47 @@ export async function handoffRuntime(
     health: async (): Promise<Response | void> => {},
     keepAlive: async () => {},
     install: async (_policy: NativeMembershipPolicy) => {},
+    /** Answers an outgoing intercept install; one that never settles is an install that hangs. */
+    intercept: async (_host: string) => {},
     model: async (_request: Request): Promise<Response | undefined> => undefined,
     connections: async () => 0,
+    /**
+     * Runs before a running container is destroyed; a throw is a destroy the platform failed. It is
+     * synchronous, so a destroy that succeeds settles in the same turn it was called.
+     */
+    destroy: (): void => {},
     /**
      * Whether SIGTERM ends the container at once. Fixtures run a zero stop grace, so by default
      * Home is still draining when the grace ends and the stop falls to `destroy()`.
      */
     sigtermExits: false,
+    /**
+     * The policy lease the default readiness answer reports. A short one with a slow answer is a
+     * ready answer that comes after its lease, as from a container whose answers are late.
+     */
+    readinessLeaseMs: 1_500,
   };
+  // The code the platform serves this object once it resets: its own, until a release deploys one.
+  let served = options.code ?? runtimeFixtureCode;
+  let endpoint: RuntimeEndpoint;
+  // Counts resets, so a call the reset object hadn't answered yet fails as the platform fails it.
+  let generation = 0;
+  // What the object scheduled for after an answer, such as its reset: it runs once one has left.
+  const replies: (() => void)[] = [];
   const ctx = {
+    ...(options.abort === false
+      ? {}
+      : {
+          /**
+           * Resets the object as the platform does: storage and container stay, and its next
+           * event runs a fresh endpoint on the code the platform serves it.
+           */
+          abort(reason: string) {
+            calls.resets.push(reason);
+            generation++;
+            endpoint = build(served);
+          },
+        }),
     exports: { PoolHomePeer: ({ props }: { props: { source: HomePeerSource } }) => ({ props }) },
     id: { toString: () => target.instanceId },
     storage,
@@ -147,6 +183,7 @@ export async function handoffRuntime(
       },
       async interceptOutboundHttp(host: string, binding: { props: { source: HomePeerSource } }) {
         calls.interceptions.push({ host, source: binding.props.source });
+        await hooks.intercept(host);
       },
       async exec(command: string[], options?: { stdout: "pipe"; stderr: "ignore" }) {
         if (command[2] === peerProgram.program) {
@@ -213,6 +250,7 @@ export async function handoffRuntime(
       async destroy() {
         // Like the platform, which sends nothing for a container that isn't running.
         if (!running) return;
+        hooks.destroy();
         calls.destroy++;
         running = false;
         for (const stop of stops) stop();
@@ -237,7 +275,9 @@ export async function handoffRuntime(
                 const answered = await hooks.health();
                 request.signal.throwIfAborted();
                 if (answered) return answered;
-                const headers = new Headers({ [policyHealthHeader]: "1500" });
+                const headers = new Headers({
+                  [policyHealthHeader]: String(hooks.readinessLeaseMs),
+                });
                 if (startup.env.POOL_LAUNCH_GENERATION) {
                   headers.set(launchGenerationHeader, startup.env.POOL_LAUNCH_GENERATION);
                   headers.set(
@@ -301,14 +341,17 @@ export async function handoffRuntime(
       },
     },
   };
-  const endpoint = new RuntimeEndpoint(
-    ctx,
-    env,
-    options.role ?? "runtime",
-    options.code ?? runtimeFixtureCode,
-    nativeResponse,
-    { controlPair: nativeControlPair, ownStorage: storage, ...options.endpoint },
-  );
+  const build = (code: ControllerCode) =>
+    new RuntimeEndpoint(ctx, env, options.role ?? "runtime", code, nativeResponse, {
+      controlPair: nativeControlPair,
+      ownStorage: storage,
+      afterReply: (work) => {
+        replies.push(work);
+      },
+      ...options.endpoint,
+    });
+  endpoint = build(served);
+  const first = endpoint;
   return {
     ctx,
     env,
@@ -318,7 +361,8 @@ export async function handoffRuntime(
     hooks,
     policies,
     helper,
-    endpoint,
+    /** The object's first endpoint; a reset replaces the one requests reach, not this. */
+    endpoint: first,
     wrap: nativeResponse,
     storage,
     identity: (): SlotIdentity => ({ ...target, bootId }),
@@ -331,7 +375,19 @@ export async function handoffRuntime(
             : {}),
         }),
       ),
-    stub: { fetch: (request: Request) => runtimeRequest(request, endpoint) },
+    stub: {
+      fetch: async (request: Request) => {
+        const before = generation;
+        const response = await runtimeRequest(request, endpoint);
+        if (generation !== before) throw new Error("synthetic object reset");
+        for (const work of replies.splice(0)) work();
+        return response;
+      },
+    },
+    /** A release: an object the platform resets from now on comes back on `code`. */
+    deploy: (code: ControllerCode) => {
+      served = code;
+    },
     settle: async () => {
       for (let index = 0; index < background.length; index++) await background[index];
     },

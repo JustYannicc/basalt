@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-app-tab-strip",
+  "file": "0825-app-tab-strip.patch",
+  "content_sha256": "2cdf4f7a80f13423c4b784e5965e19530914416b2174c41258eaf1a214d39495",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": false
+}

@@ -1,4 +1,5 @@
 {
+  "extends": "./tsconfig.effect.json",
   "compilerOptions": {
     "target": "ES2024",
     "module": "NodeNext",
@@ -32,9 +33,15 @@
     "src/pool/stream-resume.worker.ts",
     "src/pool/resume-admission.worker.ts",
     "src/pool/terminal-socket.worker.ts",
+    "src/route/gateway.worker.ts",
+    "src/route/pool-peer.worker.ts",
     "scripts/preview/stack",
     "scripts/scale-test/stack.ts",
+    "scripts/route-scratch/stack.ts",
+    "scripts/route-scratch/worker.ts",
     "scripts/scale-test/worker.ts",
+    "scripts/emulated-upstream/stack.ts",
+    "scripts/emulated-upstream/worker.ts",
     "scripts/release/test/plan-worker.ts"
   ]
 }

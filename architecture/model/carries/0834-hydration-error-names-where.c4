@@ -1,0 +1,7 @@
+model {
+  extend basalt.build {
+    metadata {
+      constraint "The self-host web client reports each recoverable React error, such as a hydration mismatch, as a page error that names only React's code, the mismatch's kind and the component stack's element and component names, never the page's text or attribute values, so a mismatch seen in a proof says where it happened."
+    }
+  }
+}

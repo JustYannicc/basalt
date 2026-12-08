@@ -1,6 +1,7 @@
 import { runtimeReadStep, type RuntimeReadTrace } from "../runtime-read-trace.ts";
 import { containerAnswer } from "../controller-unsent.ts";
 import { resumeLayerPort } from "../stream-resume.ts";
+import { routeSafeAnswer } from "../route-refusal.ts";
 import { refuseRuntime, type RuntimeRouteDiagnostic } from "../runtime-route-diagnostic.ts";
 import { PoolRuntimeUnhealthy, poolLifecycle } from "../lifecycle.ts";
 import { SlotRefused } from "./contract.ts";
@@ -9,7 +10,7 @@ import type { RuntimeConfiguration, RuntimeEnvironment } from "./configuration.t
 import type { RuntimeState } from "./runtime-state.ts";
 import { installNativePolicy } from "../native-policy-install.ts";
 import { reportPoolFailure } from "../json.ts";
-import { readRuntimeHealth } from "../runtime-health.ts";
+import { readRuntimeHealth, readRuntimeLiveness } from "../runtime-health.ts";
 import { policyUsePrefix, type NativeMembershipPolicy } from "../membership-contract.ts";
 import { signEnvelope } from "../token.ts";
 import { ReadinessReadFailure } from "../runtime-health.ts";
@@ -56,6 +57,11 @@ export class RuntimeChannel {
     if (!status.policyLeaseUntil || status.policyLeaseUntil <= performance.now())
       throw new SlotRefused("unhealthy");
     return status;
+  }
+  /** The readiness answer however late inside `signal`; see `readRuntimeLiveness`. */
+  async alive(configuration: RuntimeConfiguration, signal: AbortSignal) {
+    if (!this.ctx.container?.running) throw new SlotRefused("unhealthy");
+    return readRuntimeLiveness(this.port(8318), configuration.managementKey, signal);
   }
   async install(configuration: RuntimeConfiguration, policy: NativeMembershipPolicy) {
     if (!this.ctx.container) throw new SlotRefused("unhealthy");
@@ -126,7 +132,12 @@ export class RuntimeChannel {
       return await runtimeReadStep(
         trace,
         "port_headers",
-        async () => containerAnswer(await destination.fetch(new Request(request, { headers }))),
+        async () => {
+          const answer = containerAnswer(
+            await destination.fetch(new Request(request, { headers })),
+          );
+          return routeSafeAnswer(request, port, answer);
+        },
         // Only the readiness and management ports are traced reads; model calls never are.
         target === 8318 || target === 8327 || target === 8329 ? target : undefined,
       );

@@ -1,4 +1,5 @@
 import { ContainerEnded, SlotRefused } from "./runtime-slots/contract.ts";
+import { CrashPoolRefused } from "./runtime-crash-contract.ts";
 import { FleetRefused } from "./runtime-fleet/state.ts";
 import { PoolRuntimeUnhealthy, PoolStartupDeadline } from "./lifecycle.ts";
 import { ProtectionRefusal } from "./runtime-protection.ts";
@@ -39,6 +40,8 @@ const reasons = [
   "slot_unhealthy",
   "slot_draining",
   "slot_uncertain",
+  // A caller on older code doesn't know it: it reads no diagnostic and refuses as uncertain.
+  "slot_controller_code",
   "fleet_capacity",
   "fleet_identity",
   "fleet_uncertain",
@@ -47,6 +50,8 @@ const reasons = [
   "protection_lease_expired",
   "protection_lease_too_short",
   "protection_boot_changed",
+  // A cell kill refused while another pool's call, or one whose pool is unknown, runs on the cell.
+  "other_pool_in_flight",
   "unhealthy",
   "timeout",
   "aborted",
@@ -75,7 +80,7 @@ const reasonHeader = "X-Signalbox-Runtime-Failure-Reason";
 const causeHeader = "X-Signalbox-Runtime-Failure-Cause";
 // The readiness answer's signals as the sender decoded them; the receiver decodes them again.
 const readyHeader = "X-Signalbox-Runtime-Failure-Ready";
-// Every closed value together fits in 257 characters; anything much longer was never ours.
+// Every closed value together fits in 462 characters; anything much longer was never ours.
 const readyHeaderLength = 1_024;
 // Preserve exception identity and existing refusal/replay handling; only closed metadata crosses the binding.
 const observed = new WeakMap<object, RuntimeRouteDiagnostic>();
@@ -105,6 +110,7 @@ function cause(error: unknown): (typeof causes)[number] | undefined {
   return object(error) ? observedCauses.get(error) : undefined;
 }
 function reason(error: unknown): RuntimeRouteDiagnostic["runtimeReason"] {
+  if (error instanceof CrashPoolRefused) return "other_pool_in_flight";
   if (error instanceof SlotRefused) return `slot_${error.reason}`;
   if (error instanceof FleetRefused) return `fleet_${error.reason}`;
   if (error instanceof ProtectionRefusal) return `protection_${error.reason}`;

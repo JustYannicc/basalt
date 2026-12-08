@@ -83,6 +83,8 @@ const slotRefusals = [
   "unhealthy",
   "draining",
   "uncertain",
+  // The caller runs other controller code than this object: every release, so never an identity.
+  "controller_code",
 ] as const;
 export const PromotionRefusal = Schema.Literals([...slotRefusals, "timeout", "unclassified"]);
 export type PromotionRefusal = typeof PromotionRefusal.Type;
@@ -164,10 +166,13 @@ export class SlotRefused extends Error {
 export class HealthLeaseElapsed extends SlotRefused {
   readonly roundTripMs: number;
   readonly leaseMs: number;
-  constructor(roundTripMs: number, leaseMs: number) {
+  /** The lease the caller counted from its send, which decided the refusal. */
+  readonly countedMs: number;
+  constructor(roundTripMs: number, leaseMs: number, countedMs = leaseMs) {
     super("unhealthy");
     this.roundTripMs = roundTripMs;
     this.leaseMs = leaseMs;
+    this.countedMs = countedMs;
   }
 }
 /**

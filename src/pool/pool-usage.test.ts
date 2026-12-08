@@ -6,6 +6,7 @@ import { HomeClient, poolGroupPrefix } from "./control.ts";
 import type { Json } from "./json.ts";
 import { LimitHistory, type UsageStorage } from "./limit-history.ts";
 import { PoolUsage, summaryPath } from "./pool-usage.ts";
+import { fixtureAllowances } from "./allowances/test/seed-fixture.ts";
 import { signPoolToken } from "./token.ts";
 import { QuotaCollection } from "./quota-collection.ts";
 
@@ -145,6 +146,7 @@ async function fixture(
   ]);
   const usage = new PoolUsage({
     storage,
+    allowances: fixtureAllowances(storage, () => now.getTime()),
     client,
     signingKey,
     now: () => now,
@@ -384,6 +386,7 @@ test("alarm samples Home collection status and each detailed window's observatio
   );
   const usage = new PoolUsage({
     storage,
+    allowances: fixtureAllowances(storage, () => clock.getTime()),
     client,
     signingKey,
     audience: async () => [],
@@ -487,6 +490,7 @@ test("the alarm forces an idle account's collection so later samples include its
   const collection = new QuotaCollection(storage, client, { now: () => clock.getTime() });
   const usage = new PoolUsage({
     storage,
+    allowances: fixtureAllowances(storage, () => clock.getTime()),
     client,
     signingKey,
     audience: async () => [],
@@ -561,6 +565,7 @@ test("alarm never collects connector credentials or explicitly unlimited model a
   const collection = new QuotaCollection(storage, client, { now: () => now.getTime() });
   await new PoolUsage({
     storage,
+    allowances: fixtureAllowances(storage, () => now.getTime()),
     client,
     signingKey,
     audience: async () => [],
@@ -574,7 +579,8 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
   const { CapacityHistory } = await import("./capacity/history.ts");
   const storage = new Memory();
   let clock = new Date("2026-11-13T12:00:00Z"),
-    stale = false;
+    stale = false,
+    rejected = false;
   const calls: string[] = [];
   const client = new HomeClient(
     async (path) => {
@@ -616,6 +622,7 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
           plan: { name: "Max 5x" },
           freshness: stale && id === "b" ? "stale" : "fresh",
           collection_status: "success",
+          ...(rejected && id === "b" ? { error: { code: "UPSTREAM_AUTH_REJECTED" } } : {}),
           observed_at: clock.toISOString(),
           primary_windows: [
             {
@@ -639,6 +646,7 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
   );
   const usage = new PoolUsage({
     storage,
+    allowances: fixtureAllowances(storage, () => clock.getTime()),
     client,
     signingKey,
     audience: async () => [],
@@ -663,6 +671,15 @@ test("the alarm shares detailed quota reads across pools and stale accounts leav
   stale = true;
   await usage.observe();
   assert.equal((await new CapacityHistory(storage).read("pool-a")).length, 1);
+  // A reading Home calls stale says nothing about whether the account can serve.
+  const states = (await new CapacityHistory(storage).demandData("pool-a")).accountStates;
+  assert.ok(states.length === 2 && states.every((state) => state.usable));
+  // A read the provider refused for its credentials does: that account isn't serving.
+  clock = new Date(clock.getTime() + 300_000);
+  rejected = true;
+  await usage.observe();
+  const refused = (await new CapacityHistory(storage).demandData("pool-a")).accountStates;
+  assert.deepEqual(refused.map((state) => state.usable).sort(), [false, true]);
 });
 
 test("capacity history requires management rather than model-use authority and leaves absent readings empty", async () => {

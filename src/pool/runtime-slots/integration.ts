@@ -20,6 +20,7 @@ import { RuntimeEndpoint, type EndpointEnvironment, type EndpointOptions } from 
 import {
   SlotRefused,
   awaitsProof,
+  executionKey,
   type ControllerCode,
   type SlotIdentity,
   type SlotTarget,
@@ -349,7 +350,7 @@ export class RuntimeHandoff {
     return this.legacyEndpoint.bootstrapPeer(input, signal);
   }
   /**
-   * A fence stopped the fleet alarm that runs recovery, so an unfence arms it again. Armed before
+   * A fence stops the root's own recovery alarm, so an unfence arms it again. Armed before
    * the unfence commits too, so an object reset between the two still runs recovery; a pass under
    * a fence that holds refuses and arms nothing further.
    */
@@ -365,6 +366,10 @@ export class RuntimeHandoff {
     const receipt = await this.slots.promote(intent, () => this.authority.fresh(proof));
     await this.options.selectedChanged?.();
     return receipt;
+  }
+  /** A fleet first start's witness, read with this controller's code for its endpoint to adopt. */
+  startWitness(target: SlotTarget) {
+    return this.driver.witness(target, this.controllerCode);
   }
   async witness(target: SlotTarget, expected?: UnattestedActive) {
     const value = await this.driver.witness(target);
@@ -494,6 +499,10 @@ export class RuntimeHandoff {
   }
   abortPool(pool: string) {
     this.streams.abortPool(pool);
+  }
+  /** The pool of each call in flight through this handoff to `identity`, "" where it has none. */
+  inFlight(identity: SlotIdentity) {
+    return this.streams.pools(executionKey(identity));
   }
   /** Probe traffic shares selection and transport but never repairs or starts a runtime. */
   async probeNative(

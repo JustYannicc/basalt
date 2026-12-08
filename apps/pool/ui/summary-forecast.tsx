@@ -1,78 +1,123 @@
-import { Badge, Button } from "apps/ui";
-import { useState, type ReactNode } from "react";
-import type { UsageForecast, UsageProjection } from "../usage-forecast-contract.ts";
+import type { ReactNode } from "react";
+import type { UsageForecast } from "../usage-forecast-contract.ts";
 import type { PoolUsageSummaryResult } from "../usage-overview-contract.ts";
+import { formatDayMonth, metricLabel } from "./summary-format.ts";
+import { forecastFor, zurichDay, type Metric } from "./summary-model.ts";
 import {
-  formatDay,
-  formatMetric,
-  formatMonth,
-  formatShare,
-  metricLabel,
-  plural,
-} from "./summary-format.ts";
-import { forecastFor, heat, heatHours, type Metric } from "./summary-model.ts";
-import { forecastUnavailableText } from "./summary-forecast-status.ts";
-import { LabMark, labMarkSizes } from "./lab.tsx";
+  confidenceChip,
+  forecastSentence,
+  methodNote,
+  projectionLines,
+  weekBars,
+  weekSpan,
+  type ProjectionCoverage,
+} from "./summary-forecast-status.ts";
+import { formatMoment, readerFormat } from "./moments.ts";
+import { HeatCard } from "./summary-heat.tsx";
+import { LabMark, labColor, labMarkSizes } from "./lab.tsx";
 import type { LabIdentity } from "./lab-name.ts";
+import { MonthCard } from "./summary-month.tsx";
+import { StatusChip } from "./status-chip.tsx";
 
-// Every number here is the producer's: median, range, confidence and misses. A null bound is shown
-// as no range, never as a band drawn from elapsed time.
+// Every number here is the producer's: median, range, confidence and misses. A bound it withheld is
+// left out, never drawn from elapsed time.
 
-function Projection({
-  label,
-  projection,
-  metric,
+// Beside the side column in the host's 1056 px frame (a 1280 window) the lab and bar columns narrow.
+const columns =
+  "grid grid-cols-[150px_minmax(0,1fr)_minmax(0,1fr)_230px] gap-x-[18px] max-[720px]:grid-cols-2 max-[720px]:gap-x-3.5 min-[960px]:max-[1099px]:grid-cols-[120px_minmax(0,1fr)_minmax(0,1fr)_200px] min-[960px]:max-[1099px]:gap-x-3.5";
+
+const barWidth = 18;
+const barStep = 25;
+const barHeight = 46;
+
+/** Recent weeks as bars, then this week (so far, solid) and next as dotted forecasts with ranges. */
+function WeekBars({
+  forecast,
+  color,
 }: {
-  label: string;
-  projection: UsageProjection;
-  metric: Metric;
+  forecast: Extract<UsageForecast, { status: "available" }>;
+  color: string;
 }) {
-  const range =
-    projection.low !== null && projection.high !== null
-      ? `${formatMetric(metric, projection.low)}–${formatMetric(metric, projection.high)}`
-      : null;
+  const { bars, max } = weekBars(forecast);
+  const scale = (value: number) => (max > 0 ? (value / max) * (barHeight - 6) : 0);
+  const ahead = [forecast.thisWeek, forecast.nextWeek];
+  const first = bars.length;
   return (
-    <div className="grid min-w-0 gap-0.5">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-sm font-medium tabular-nums">
-        {projection.median === null ? "Unknown" : `~${formatMetric(metric, projection.median)}`}
-      </span>
-      <span className="text-xs text-muted-foreground tabular-nums">
-        {[
-          range,
-          projection.actual === null ? null : `${formatMetric(metric, projection.actual)} so far`,
-        ]
-          .filter(Boolean)
-          .join(" · ") || "no range"}
-      </span>
-    </div>
+    <svg
+      aria-hidden="true"
+      width={(first + 2) * barStep}
+      height={barHeight + 12}
+      viewBox={`0 0 ${(first + 2) * barStep} ${barHeight + 12}`}
+      // A narrow column scales the bars down evenly instead of clipping them.
+      className="block h-auto max-w-full overflow-visible text-foreground"
+    >
+      {bars.map((bar, index) =>
+        bar.value === null ? null : (
+          <rect
+            key={bar.week}
+            x={index * barStep}
+            y={barHeight - scale(bar.value)}
+            width={barWidth}
+            height={scale(bar.value)}
+            fill={color}
+            opacity={bar.training ? 1 : 0.45}
+          />
+        ),
+      )}
+      {ahead.map((week, offset) => {
+        const x = (first + offset) * barStep;
+        return (
+          <g key={week.from}>
+            {week.low !== null && week.high !== null && (
+              <rect
+                x={x}
+                y={barHeight - scale(week.high)}
+                width={barWidth}
+                height={Math.max(0, scale(week.high) - scale(week.low))}
+                fill="currentColor"
+                fillOpacity={0.12}
+              />
+            )}
+            {offset === 0 && week.actual !== null && (
+              <rect
+                x={x}
+                y={barHeight - scale(week.actual)}
+                width={barWidth}
+                height={scale(week.actual)}
+                fill={color}
+              />
+            )}
+            {week.median !== null && (
+              <line
+                x1={x}
+                x2={x + barWidth}
+                y1={barHeight - scale(week.median)}
+                y2={barHeight - scale(week.median)}
+                stroke="currentColor"
+                strokeDasharray="2 2"
+              />
+            )}
+          </g>
+        );
+      })}
+      {bars[0] && (
+        <text x={0} y={barHeight + 11} className="fill-muted-foreground text-[10px]">
+          {formatDayMonth(bars[0].week)}
+        </text>
+      )}
+      <text x={first * barStep} y={barHeight + 11} className="fill-muted-foreground text-[10px]">
+        this · next
+      </text>
+    </svg>
   );
 }
 
-function Misses({ forecast, metric }: { forecast: UsageForecast; metric: Metric }) {
-  if (forecast.status !== "available" || forecast.misses.length === 0) return null;
-  const max = Math.max(...forecast.misses.flatMap((miss) => [miss.actual, miss.predicted]), 1e-9);
-  const shares = forecast.misses.flatMap((miss) =>
-    miss.share === null ? [] : [Math.abs(miss.share)],
-  );
+function Week({ label, lines }: { label: string; lines: ReturnType<typeof projectionLines> }) {
   return (
-    <div className="grid gap-1">
-      <div className="flex h-8 items-end gap-1" aria-hidden="true">
-        {forecast.misses.map((miss) => (
-          <span
-            key={miss.week}
-            title={`Week of ${formatDay(miss.week)}: ${formatMetric(metric, miss.actual)}, forecast ${formatMetric(metric, miss.predicted)}`}
-            className="w-2.5 rounded-t-[2px] bg-muted-foreground/40"
-            style={{ height: `${Math.max(4, (miss.actual / max) * 100)}%` }}
-          />
-        ))}
-      </div>
-      {shares.length > 0 && (
-        <span className="text-xs text-muted-foreground">
-          Off by {formatShare(shares.reduce((a, b) => a + b, 0) / shares.length)} on average over{" "}
-          {plural(shares.length, "held-out week", "held-out weeks")}
-        </span>
-      )}
+    <div className="grid min-w-0 content-start">
+      <span className="hidden text-xs text-muted-foreground max-[720px]:block">{label}</span>
+      <span className="text-base font-semibold tracking-[-0.02em] tabular-nums">{lines.value}</span>
+      <span className="text-xs text-muted-foreground tabular-nums">{lines.detail}</span>
     </div>
   );
 }
@@ -80,168 +125,80 @@ function Misses({ forecast, metric }: { forecast: UsageForecast; metric: Metric 
 function ForecastRow({
   mark,
   title,
+  total = false,
   forecast,
   metric,
+  color,
+  sentence,
+  coverage,
 }: {
+  coverage: ProjectionCoverage;
   mark: ReactNode;
   title: string;
+  /** The All labs row: tinted, with "every account" under its name, as the mock draws it. */
+  total?: boolean;
   forecast: UsageForecast | undefined;
   metric: Metric;
+  color: string;
+  sentence: string;
 }) {
+  const chip = confidenceChip(forecast);
+  const why = (
+    <div className="grid gap-1">
+      {chip && <StatusChip tone={chip.tone}>{chip.label}</StatusChip>}
+      <p className="text-xs text-muted-foreground text-pretty">{sentence}</p>
+    </div>
+  );
   return (
-    <li className="grid grid-cols-[10rem_minmax(0,1fr)] items-start gap-4 border-t px-3 py-3 first:border-t-0 max-[720px]:grid-cols-1">
-      <div className="grid justify-items-start gap-1">
-        <span className="flex items-center gap-2.5">
-          {mark}
-          <span className="text-sm font-medium">{title}</span>
-        </span>
-        {forecast?.status === "available" && (
-          <Badge className="text-muted-foreground">{forecast.confidence} confidence</Badge>
-        )}
-      </div>
-      {forecast === undefined ? (
-        <span className="text-sm text-muted-foreground">No forecast for this lab.</span>
-      ) : forecast.status === "unavailable" ? (
-        <span className="text-sm text-muted-foreground">
-          {forecastUnavailableText(forecast, metric)}
-        </span>
-      ) : (
-        <div className="grid grid-cols-[1fr_1fr_auto] items-end gap-4 max-[540px]:grid-cols-2">
-          <Projection label="This week" projection={forecast.thisWeek} metric={metric} />
-          <Projection label="Next week" projection={forecast.nextWeek} metric={metric} />
-          <Misses forecast={forecast} metric={metric} />
+    <li
+      className={`${columns} items-center gap-y-3 border-b px-4 py-3 last:border-b-0 ${total ? "bg-foreground/[0.025]" : ""}`}
+    >
+      <div className="flex min-w-0 items-center gap-2.5 max-[720px]:col-span-2">
+        {mark}
+        <div className="grid min-w-0">
+          <span className="truncate text-sm font-semibold">{title}</span>
+          {total && <span className="text-xs text-muted-foreground">every account</span>}
         </div>
+      </div>
+      {forecast?.status === "available" ? (
+        <>
+          <Week
+            label="This week"
+            lines={projectionLines(forecast.thisWeek, metric, {
+              ...coverage,
+              asOf: forecast.calculatedAt,
+            })}
+          />
+          <Week
+            label="Next week"
+            lines={projectionLines(forecast.nextWeek, metric, {
+              ...coverage,
+              asOf: forecast.calculatedAt,
+            })}
+          />
+          <div className="max-[720px]:hidden">
+            <WeekBars forecast={forecast} color={color} />
+          </div>
+          <div className="col-span-3 col-start-2 max-[720px]:col-span-2 max-[720px]:col-start-1">
+            {why}
+          </div>
+        </>
+      ) : (
+        <div className="col-span-2 max-[720px]:col-span-2">{why}</div>
       )}
     </li>
   );
 }
 
-function Month({ summary, metric }: { summary: PoolUsageSummaryResult; metric: Metric }) {
-  const forecast = forecastFor(summary.forecasts, null, metric);
-  if (forecast?.status !== "available") return null;
-  const month = forecast.month;
-  const name = formatMonth(month.from);
-  const top = month.high ?? month.median;
-  return (
-    <div className="grid gap-2 rounded-lg border px-4 py-3">
-      <span className="text-xs text-muted-foreground">
-        {name}, {metricLabel[metric].toLowerCase()}
-      </span>
-      <span className="text-2xl font-semibold tracking-[-0.02em] tabular-nums">
-        {month.median === null ? "Unknown" : `~${formatMetric(metric, month.median)}`}
-      </span>
-      <span className="text-xs text-muted-foreground tabular-nums">
-        {month.low !== null && month.high !== null
-          ? `80% between ${formatMetric(metric, month.low)} and ${formatMetric(metric, month.high)}`
-          : "no range"}
-      </span>
-      {month.actual !== null && top !== null && top > 0 && (
-        <div className="grid gap-1">
-          <div className="h-1.5 overflow-hidden rounded-full bg-accent">
-            <div
-              className="h-full rounded-full bg-foreground/70"
-              style={{ width: `${Math.min(100, (month.actual / top) * 100)}%` }}
-            />
-          </div>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {formatMetric(metric, month.actual)} so far, through {formatDay(month.through)}
-          </span>
-        </div>
-      )}
-    </div>
-  );
-}
-
-const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-function Heatmap({ summary }: { summary: PoolUsageSummaryResult }) {
-  const map = summary.heatmap;
-  const read = heat(map);
-  const values = weekdays.flatMap((_, day) =>
-    Array.from({ length: 24 }, (__, hour) => read(day, hour) ?? 0),
-  );
-  const max = Math.max(...values, 1e-9);
-  return (
-    <section aria-labelledby="heatmap-heading" className="grid gap-2">
-      <h3 id="heatmap-heading" className="text-sm font-semibold">
-        When we use it
-      </h3>
-      <p className="text-xs text-muted-foreground">
-        Average tokens per hour, {formatDay(map.from)} to {formatDay(map.to)}, Zurich time.
-      </p>
-      {map.status === "unavailable" ? (
-        <p className="rounded-lg border border-dashed px-4 py-6 text-sm text-muted-foreground">
-          {map.reason ?? "No hourly records for this period."}
-        </p>
-      ) : (
-        <div className="grid grid-cols-[2.25rem_repeat(24,minmax(0,1fr))] gap-[2px] text-[10px] text-muted-foreground">
-          {weekdays.map((label, day) => (
-            <div key={label} className="contents">
-              <span className="self-center">{label}</span>
-              {Array.from({ length: 24 }, (_, hour) => {
-                const value = read(day, hour);
-                return (
-                  <span
-                    key={hour}
-                    title={`${label} ${hour}:00: ${value === null ? "no records" : `${formatMetric("tokens", value)} tokens an hour`}`}
-                    className={`aspect-square rounded-[2px] ${value === null ? "border border-dashed" : "bg-foreground"}`}
-                    style={value === null ? undefined : { opacity: 0.08 + (value / max) * 0.82 }}
-                  />
-                );
-              })}
-            </div>
-          ))}
-        </div>
-      )}
-      {map.status !== "unavailable" && <HourlyValues summary={summary} />}
-    </section>
-  );
-}
-
-const clock = (hour: number) => `${String(hour).padStart(2, "0")}:00`;
-
-/** The heatmap's hours as words, so a phone or keyboard can read what each cell means. */
-function HourlyValues({ summary }: { summary: PoolUsageSummaryResult }) {
-  const [open, setOpen] = useState(false);
-  const hours = heatHours(summary.heatmap);
-  if (hours.length === 0) return null;
-  return (
-    <div className="grid justify-items-start gap-2">
-      <Button
-        size="sm"
-        variant="ghost"
-        aria-expanded={open}
-        aria-controls="heatmap-hours"
-        onClick={() => setOpen(!open)}
-      >
-        {open ? "Hide hourly values" : "Show hourly values"}
-      </Button>
-      {open && (
-        <ul
-          id="heatmap-hours"
-          aria-label="Hourly values"
-          className="grid w-full gap-x-6 gap-y-1 text-xs sm:grid-cols-2"
-        >
-          {hours.map((entry) => (
-            <li
-              key={`${entry.weekday} ${entry.hour}`}
-              className="flex justify-between gap-3 border-b border-border py-1"
-            >
-              <span className="text-muted-foreground">
-                {weekdays[entry.weekday]} {clock(entry.hour)}
-              </span>
-              <span className="tabular-nums">
-                {entry.value === null
-                  ? "Tokens not recorded"
-                  : `${formatMetric("tokens", entry.value)} tokens an hour`}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
+const sumTile = (
+  // The mock's sum tile: every lab together has no single lab's logo.
+  <span
+    aria-hidden="true"
+    className={`grid shrink-0 place-items-center bg-foreground/10 text-xs font-semibold ${labMarkSizes.forecast}`}
+  >
+    Σ
+  </span>
+);
 
 export function SummaryForecasts({
   summary,
@@ -257,49 +214,88 @@ export function SummaryForecasts({
   const labs = summary.forecasts.series.flatMap((series) =>
     series.provider === null ? [] : [series.provider],
   );
-  const method = forecastFor(summary.forecasts, null, metric);
+  const all = forecastFor(summary.forecasts, null, metric);
+  const warning = summary.forecasts.warnings[0];
+  const shown = [all, ...labs.map((provider) => forecastFor(summary.forecasts, provider, metric))];
+  const method = shown.find((forecast) => forecast?.status === "available");
+  const span =
+    method?.status === "available" ? weekSpan(method.thisWeek.from, method.thisWeek.through) : null;
+  const coverage = {
+    gapDays: summary.historyCoverage.gapDays,
+    today: zurichDay(summary.to),
+    to: summary.to,
+  };
+  // The 8-in-10 claim is the producer's interval, so it is made only where a range is shown.
+  const ranged = shown.some(
+    (forecast) =>
+      forecast?.status === "available" &&
+      [forecast.thisWeek, forecast.nextWeek].some(
+        (week) => week.low !== null && week.high !== null,
+      ),
+  );
   return (
-    <section aria-labelledby="forecast-heading" className="mb-4 grid gap-5">
-      <h2 id="forecast-heading" className="text-base font-semibold tracking-[-0.015em]">
-        Where it's heading
-      </h2>
-      <ul className="grid rounded-lg border">
-        <ForecastRow
-          // The mock's sum tile: every lab together has no single lab's logo.
-          mark={
-            <span
-              aria-hidden="true"
-              className={`grid shrink-0 place-items-center bg-foreground/10 text-xs font-semibold ${labMarkSizes.forecast}`}
-            >
-              Σ
-            </span>
-          }
-          title="All labs"
-          forecast={method}
-          metric={metric}
-        />
-        {labs.map((provider) => (
-          <ForecastRow
-            key={provider}
-            mark={<LabMark provider={provider} identity={lab(provider)} size="forecast" />}
-            title={name(provider)}
-            forecast={forecastFor(summary.forecasts, provider, metric)}
-            metric={metric}
-          />
-        ))}
-      </ul>
-      {method?.status === "available" && (
-        <p className="text-xs text-muted-foreground text-pretty">
-          {method.method}. The range covers 80% of held-out weeks
-          {method.coverage.excludedRequests > 0
-            ? `; ${plural(method.coverage.excludedRequests, "request", "requests")} without this metric are left out`
-            : ""}
-          .
-        </p>
-      )}
-      <div className="grid grid-cols-[minmax(0,18rem)_minmax(0,1fr)] gap-5 max-[720px]:grid-cols-1">
-        <Month summary={summary} metric={metric} />
-        <Heatmap summary={summary} />
+    <section aria-labelledby="forecast-heading" className="mb-8 grid gap-3">
+      <div className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
+        <h2 id="forecast-heading" className="text-sm font-semibold tracking-[-0.01em]">
+          Where it's heading
+        </h2>
+        <span className="text-xs text-muted-foreground">
+          From your history.{ranged ? " Ranges cover 8 in 10 outcomes." : ""}
+        </span>
+      </div>
+      <div className="grid items-start gap-2.5 min-[960px]:grid-cols-[minmax(0,1fr)_300px] min-[1100px]:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="rounded-lg border bg-card">
+          <div
+            className={`${columns} px-4 pt-2.5 text-xs text-muted-foreground max-[720px]:hidden`}
+          >
+            <span>Lab</span>
+            <span>This week{span ? ` (${span})` : ""}</span>
+            <span>Next week</span>
+            <span>Weekly {metricLabel[metric].toLowerCase()}</span>
+          </div>
+          <ul className="grid">
+            <ForecastRow
+              mark={sumTile}
+              title="All labs"
+              total
+              forecast={all}
+              metric={metric}
+              color="currentColor"
+              sentence={forecastSentence(all, metric, "all", warning)}
+              coverage={coverage}
+            />
+            {labs.map((provider) => {
+              const forecast = forecastFor(summary.forecasts, provider, metric);
+              return (
+                <ForecastRow
+                  key={provider}
+                  mark={<LabMark provider={provider} identity={lab(provider)} size="forecast" />}
+                  title={name(provider)}
+                  forecast={forecast}
+                  metric={metric}
+                  color={labColor(provider)}
+                  sentence={forecastSentence(forecast, metric, "lab")}
+                  coverage={coverage}
+                />
+              );
+            })}
+          </ul>
+          {method?.status === "available" && (
+            <p className="border-t px-4 pt-2.5 pb-3 text-xs text-muted-foreground text-pretty">
+              {methodNote(
+                method,
+                metric,
+                Date.parse(method.calculatedAt) < Date.parse(summary.to) - 60_000
+                  ? `from records through ${formatDayMonth(zurichDay(Date.parse(method.calculatedAt) - 1))}; today is projected`
+                  : formatMoment(method.calculatedAt, readerFormat),
+              )}
+            </p>
+          )}
+        </div>
+        <div className="grid content-start gap-2.5">
+          <MonthCard summary={summary} />
+          <HeatCard summary={summary} />
+        </div>
       </div>
     </section>
   );

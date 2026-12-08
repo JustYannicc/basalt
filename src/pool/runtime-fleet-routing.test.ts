@@ -1,4 +1,5 @@
-import { readSuspect } from "./runtime-fleet/failure-record.ts";
+import { readFailure, readSuspect } from "./runtime-fleet/failure-record.ts";
+import { upkeepCadenceMs } from "./runtime-fleet/phase-bounds.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { deferred, SlotMemory } from "../../scripts/pool-tests/runtime-slot-storage.ts";
@@ -204,6 +205,25 @@ test("demand starts several named runtimes while legacy keeps serving the trigge
   await f.settle();
 });
 
+test("growth asks for a cell for every started share of the target, since the root serves last", async () => {
+  // Ready cells take every call and the root only what none can, so the cells alone cover the
+  // demand: three calls at a target of two want two cells, where rounding down asked for one.
+  for (const [pressure, cells] of [
+    [2, 1],
+    [3, 2],
+    [5, 3],
+  ] as const) {
+    const f = fixture(4, 2, { ...fleetRouting, primaryAvailable: () => true });
+    f.pressure(pressure);
+    assert.equal(
+      await (await f.fleet.forward(request(), "pool", f.legacy, () => {})).text(),
+      "legacy",
+    );
+    await f.settle();
+    assert.equal(f.calls.starts, cells, `${pressure} calls at a target of two`);
+  }
+});
+
 test("the growth target never rejects extra work at the approved resource ceiling", async () => {
   const f = fixture(1, 1);
   await f.add();
@@ -215,6 +235,33 @@ test("the growth target never rejects extra work at the approved resource ceilin
   await Promise.all(responses.map((response) => response.body!.cancel()));
   await f.settle();
   assert.equal((await f.state.inspect())[0]?.active, 0);
+});
+
+test("an idle cell growth still asks for stays: long streams and no new calls start one cell, not one each idle timeout", async () => {
+  const f = fixture(3, 2);
+  await f.add();
+  // Three long streams on one cell against a growth target of two: growth asks for a second cell.
+  const held = await Promise.all(
+    Array.from({ length: 3 }, () => f.fleet.forward(request(), "pool", f.legacy, () => {})),
+  );
+  // Each pass comes well past the cells' idle timeout, with no new call to keep the new cell busy.
+  for (let pass = 1; pass <= 8; pass++) {
+    f.advance(200 + pass * upkeepCadenceMs);
+    await f.fleet.upkeep();
+    await f.settle();
+  }
+  assert.equal(f.calls.starts, 1, "the cell growth asked for is kept, not started again");
+  assert.equal((await f.state.inspect()).filter((row) => row.phase === "ready").length, 2);
+  // Once the streams end nothing asks for it, and the idle cell leaves as before.
+  await Promise.all(held.map((response) => response.body!.cancel()));
+  await f.settle();
+  for (let pass = 9; pass <= 12; pass++) {
+    f.advance(200 + pass * upkeepCadenceMs);
+    await f.fleet.upkeep();
+    await f.settle();
+  }
+  assert.ok((await f.state.inspect()).filter((row) => row.phase === "ready").length < 2);
+  assert.equal(f.calls.starts, 1);
 });
 
 test("planned drain lets an accepted delayed response finish before a single retirement", async () => {
@@ -975,6 +1022,132 @@ test("a fence whose durable record could not be written holds calls no longer th
   assert.ok((await f.fleet.coldHoldMs()) < 0, "the fence's own start bounds it");
 });
 
+test("after a fresh slot's start is refused for the endpoint's deployment, growth draws again only at the next pass, and that start serves", async (context) => {
+  for (const method of ["error", "warn", "info"] as const)
+    context.mock.method(console, method, () => {});
+  const f = fixture(4, 1, {
+    ...fleetRouting,
+    primaryAvailable: () => true,
+    recentDemandUntil: async () => Number.POSITIVE_INFINITY,
+  });
+  // Growth's first draw is slot-2: its endpoint refuses the start before any send, for identity,
+  // as an object on another upload does.
+  const first = f.target();
+  const refused = f.cell({
+    ...first,
+    slotId: "slot-2",
+    instanceId: "instance-2",
+    homePeerOrdinal: 2,
+  });
+  refused.start = async () => {
+    const cause = new SlotRefused("identity");
+    throw retainRuntimeFailure(
+      runtimeErrorResponse(cause, "endpoint"),
+      new SlotRefused("uncertain"),
+    );
+  };
+  refused.unsent = async () => true;
+  refused.abandon = async () => true;
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.deepEqual(await f.state.inspect(), [], "the refused slot left");
+  const [end] = await f.state.recentEnds();
+  assert.equal(end?.slotId, "slot-2");
+  assert.equal(end?.left, "retired");
+  assert.equal(end?.reason, null);
+  // Its end says why, under a rule that never counts against a runtime.
+  assert.equal(readFailure(end?.failure)?.rule, "deployment");
+  // Past growth's own throttle but inside the pass, nothing more is drawn.
+  f.advance(200 + upkeepCadenceMs / 2);
+  await f.fleet.upkeep();
+  await f.settle();
+  assert.deepEqual(await f.state.inspect(), []);
+  assert.equal(f.calls.starts, 0);
+  // At the next pass the endpoint accepts, as once both run one release, and that start serves.
+  f.advance(200 + upkeepCadenceMs);
+  await f.fleet.upkeep();
+  await f.settle();
+  const rows = await f.state.inspect();
+  assert.equal(f.calls.starts, 1);
+  assert.deepEqual(
+    rows.map((row) => [row.target.slotId, row.phase]),
+    [["slot-3", "ready"]],
+  );
+});
+
+test("a full fleet grows again at the next pass once a deferred start frees its place", async (context) => {
+  for (const method of ["error", "warn", "info"] as const)
+    context.mock.method(console, method, () => {});
+  const f = fixture(1, 1, {
+    ...fleetRouting,
+    primaryAvailable: () => true,
+    recentDemandUntil: async () => Number.POSITIVE_INFINITY,
+  });
+  // Growth's first draw (slot-2) loses its start's reply, so its row goes uncertain and fills the
+  // fleet's one place. Its first observation finds nothing; its second retries the start, which the
+  // endpoint refuses for identity.
+  const first = f.target();
+  const lost = f.cell({ ...first, slotId: "slot-2", instanceId: "instance-2", homePeerOrdinal: 2 });
+  lost.start = async () => {
+    throw new Error("synthetic: reply lost");
+  };
+  let observations = 0;
+  lost.observe = async () => {
+    if (++observations === 1) return undefined;
+    throw retainRuntimeFailure(
+      runtimeErrorResponse(new SlotRefused("identity"), "endpoint"),
+      new SlotRefused("uncertain"),
+    );
+  };
+  lost.unsent = async () => true;
+  lost.abandon = async () => true;
+  const pass = async (index: number) => {
+    f.advance(200 + index * upkeepCadenceMs);
+    await f.fleet.upkeep();
+    await f.settle();
+    return (await f.state.inspect()).map((row) => [row.target.slotId, row.phase]);
+  };
+  assert.deepEqual(await pass(0), [["slot-2", "uncertain"]]);
+  // Growth finds the fleet full while the row holds its one place.
+  assert.deepEqual(await pass(1), [["slot-2", "uncertain"]]);
+  assert.deepEqual(await pass(2), [], "the deferred start left");
+  await pass(3);
+  assert.deepEqual(await pass(4), [["slot-3", "ready"]], "growth stayed off after the deferral");
+});
+
+test("a start refused for identity at any other step keeps its quarantine", async (context) => {
+  for (const method of ["error", "warn", "info"] as const)
+    context.mock.method(console, method, () => {});
+  const f = fixture(4, 1, {
+    ...fleetRouting,
+    primaryAvailable: () => true,
+    recentDemandUntil: async () => Number.POSITIVE_INFINITY,
+  });
+  const first = f.target();
+  const refused = f.cell({
+    ...first,
+    slotId: "slot-2",
+    instanceId: "instance-2",
+    homePeerOrdinal: 2,
+  });
+  refused.start = async () => {
+    const cause = new SlotRefused("identity");
+    rememberRuntimeFailure("endpoint_identity", cause);
+    throw retainRuntimeFailure(
+      runtimeErrorResponse(cause, "endpoint"),
+      new SlotRefused("uncertain"),
+    );
+  };
+  refused.unsent = async () => true;
+  refused.abandon = async () => true;
+  await f.fleet.upkeep();
+  await f.settle();
+  const [row] = await f.state.inspect();
+  assert.equal(row?.phase, "quarantined");
+  assert.equal(row?.reason, "start_unproven");
+  assert.equal(readFailure(row?.failure)?.rule, "evidence");
+});
+
 test("a cell whose quarantine is still being written holds no call", async (context) => {
   context.mock.method(console, "error", () => {});
   const f = fixture(1, 25, { ...fleetRouting, primaryAvailable: () => true });
@@ -1591,13 +1764,13 @@ test("growth logs its refusal once per change of reason, and again after a launc
   assert.equal(f.calls.starts, 1);
 });
 
-test("growth keeps a provider refusal's closed code beside its class", async (context) => {
+test("growth keeps a provider refusal's closed code, read and reason beside its class", async (context) => {
   const f = fixture(3, 1);
   const log = context.mock.method(console, "warn", () => {});
   let refuse = true;
   const reserve = f.state.reserve.bind(f.state);
   context.mock.method(f.state, "reserve", async (...args: Parameters<typeof f.state.reserve>) => {
-    if (refuse) throw new ProviderObservationRefused("provider_fetch_failed");
+    if (refuse) throw new ProviderObservationRefused({ reason: "fetch_failed" });
     return reserve(...args);
   });
   f.pressure(3);
@@ -1612,10 +1785,11 @@ test("growth keeps a provider refusal's closed code beside its class", async (co
         "POOL_FLEET_GROWTH_REFUSED",
         {
           step: null,
-          reason: null,
+          reason: "fetch_failed",
           cause: null,
           error: "ProviderObservationRefused",
           provider: "provider_fetch_failed",
+          read: null,
         },
       ],
     ],
