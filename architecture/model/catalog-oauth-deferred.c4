@@ -1,7 +1,7 @@
 model {
   extend basalt.catalog {
     metadata {
-      constraint "An OAuth method the published catalog newly lists gets a deferred review until someone verifies one-click sign-in for it. A deferred decision only replaces the generic connect guidance with a sentence saying sign-in is not verified yet and that the person can connect with their own OAuth app; it never hides the method or blocks a connection."
+      constraint "An OAuth method the published catalog newly lists gets a deferred review until someone verifies one-click sign-in for it. A deferred decision only replaces the generic connect guidance with a sentence saying sign-in is not verified yet and that the person can connect with their own OAuth app; it never hides the method or blocks a connection. Published metadata that offers client registration or client ID metadata documents is not that verification: a method stays deferred until a sign-in through it has been shown to work. Each method an entry lists gets its own review, so a method newly listed beside a reviewed one is deferred the same way."
     }
   }
 }
