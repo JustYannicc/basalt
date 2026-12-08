@@ -253,6 +253,17 @@ test("native drain payloads retain terminal joins without changing bytes or inve
 
 test("large ignored scalars and nested content cannot desynchronize the producer's request count", async (t) => {
   const f = await fixture(t);
+  // FORCED ORDER (evidence only): the first request's caller identity settles after the second's.
+  const original = crypto.subtle.digest.bind(crypto.subtle);
+  const secondSettled = Promise.withResolvers<void>();
+  let calls = 0;
+  t.mock.method(crypto.subtle, "digest", async (...args: Parameters<SubtleCrypto["digest"]>) => {
+    const call = ++calls;
+    const hash = await original(...args);
+    if (call === 1) await secondSettled.promise;
+    else if (call === 2) secondSettled.resolve();
+    return hash;
+  });
   f.client.send('{"type":"response.create","input":' + "1".repeat(4096) + "}");
   f.client.send(
     '{"type":"response.create","input":' + "[".repeat(500) + "0" + "]".repeat(500) + "}",
