@@ -87,7 +87,9 @@ test("a started receipt is durable before destruction, and an unknown or failed 
     const result = f.recovery.run(f.approval);
     if (fail) await assert.rejects(result, /lost receipt write/);
     else assert.equal((await result).status, "failed");
-    const receipt = await new RuntimeRecovery(f.runtime, f.storage).run(f.approval);
+    // Reconstructed on the fixture's clock: on the real one the started receipt is days past its
+    // bound and reads expired.
+    const receipt = await new RuntimeRecovery(f.runtime, f.storage, () => start).run(f.approval);
     assert.equal(receipt.status, fail ? "started" : "failed");
     assert.equal(calls, 1);
     assert.ok(!JSON.stringify(receipt).includes("private-response-sentinel"));
