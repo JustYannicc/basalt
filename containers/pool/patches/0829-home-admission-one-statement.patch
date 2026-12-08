@@ -1,0 +1,904 @@
+diff --git a/internal/cluster/basalt_admission_one_statement.go b/internal/cluster/basalt_admission_one_statement.go
+new file mode 100644
+index 0000000..6ba432c
+--- /dev/null
++++ b/internal/cluster/basalt_admission_one_statement.go
+@@ -0,0 +1,208 @@
++package cluster
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/google/uuid"
++	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
++	"gorm.io/gorm"
++)
++
++// The admission of a credential without a concurrency policy, as one Postgres statement. It takes the
++// same row locks as the transaction, membership before Home (KEY SHARE on both), and holds them until
++// the statement commits, so the binding's compare-and-swap still commits with the lifetime check, and
++// a lifecycle transition (which takes FOR UPDATE first) waits for it or wins before it.
++//
++// The policy row is read, not locked: without a row the transaction locks nothing either. But one
++// statement reads it in the snapshot it took before any lock wait, while the transaction reads it
++// after. A first policy activation locks every active Home and writes it (concurrency_policy.go), so a
++// statement that waited on it gets its Home's newer version from the lock: the locked version differs
++// from the one in the snapshot, the snapshot may predate the policy, and the statement writes nothing
++// and hands the admission to the transaction.
++const admissionWithoutPolicySQL = `WITH member AS MATERIALIZED (
++	SELECT certificate_fingerprint FROM cpa_node_membership
++	WHERE certificate_fingerprint = @fingerprint AND connected_at = @connected_at AND state = @member_active
++		AND home_ip = @home_ip AND home_port = @home_port AND home_started_at = @home_started_at
++	FOR KEY SHARE
++), home AS MATERIALIZED (
++	SELECT h.state, h.ctid FROM home_process_incarnation h CROSS JOIN member
++	WHERE h.home_ip = @home_ip AND h.home_port = @home_port AND h.started_at = @home_started_at
++	FOR KEY SHARE OF h
++), home_seen AS MATERIALIZED (
++	SELECT ctid FROM home_process_incarnation
++	WHERE home_ip = @home_ip AND home_port = @home_port AND started_at = @home_started_at
++), policy AS MATERIALIZED (
++	SELECT credential_id FROM credential_concurrency_policies WHERE credential_id = @credential_id LIMIT 1
++), admit AS MATERIALIZED (
++	SELECT EXISTS (SELECT 1 FROM home WHERE state = @home_active)
++		AND (SELECT ctid FROM home) = (SELECT ctid FROM home_seen)
++		AND NOT EXISTS (SELECT 1 FROM policy) AS ok
++)%s
++SELECT EXISTS (SELECT 1 FROM member) AS member, COALESCE((SELECT state FROM home), '') AS home_state,
++	EXISTS (SELECT 1 FROM policy) AS policy,
++	COALESCE((SELECT ctid FROM home) <> (SELECT ctid FROM home_seen), false) AS stale, %s AS swapped`
++
++// The binding's compare-and-swap, as compareAndSwapSessionBindingTx writes it, made conditional on
++// the admission.
++const (
++	admissionBindingInsertSQL = `, swap AS (
++	INSERT INTO session_affinity ("key", credential_id, revision, expires_at)
++	SELECT @key, @credential_id, @revision, @expires_at WHERE (SELECT ok FROM admit)
++	ON CONFLICT ("key") DO NOTHING
++	RETURNING 1
++)`
++	admissionBindingUpdateSQL = `, swap AS (
++	UPDATE session_affinity SET credential_id = @credential_id,
++		revision = CASE WHEN credential_id = @credential_id AND expires_at > @now THEN revision ELSE @revision END,
++		expires_at = @expires_at
++	WHERE "key" = @key AND revision = @expected_revision%s AND (SELECT ok FROM admit)
++	RETURNING 1
++)`
++)
++
++// knownPolicyCredentialsCap bounds the credentials one Home remembers with a policy row: one user's
++// keys never grow a Home's memory past it. At the cap the set stops growing, and a credential with a
++// policy that is not in it pays one probe per admission.
++const knownPolicyCredentialsCap = 10_000
++
++// knownPolicyCredentials is the credentials this Home has seen with a concurrency policy row, whose
++// admissions go straight to the transaction instead of first trying the one statement. A credential
++// in the set takes today's path, which is correct for every credential, so a stale entry in either
++// direction costs time and never an answer: one in the set without a row runs the transaction, and one
++// with a row not in the set tries the statement, which finds the row and hands off. Policy rows are
++// never deleted (clearing the limits keeps the row), so entries are never removed.
++type knownPolicyCredentials struct {
++	ids   sync.Map
++	count atomic.Int64
++}
++
++func (k *knownPolicyCredentials) has(credentialID string) bool {
++	_, known := k.ids.Load(credentialID)
++	return known
++}
++
++func (k *knownPolicyCredentials) remember(credentialID string) {
++	if k.has(credentialID) {
++		return
++	}
++	for {
++		count := k.count.Load()
++		if count >= knownPolicyCredentialsCap {
++			return
++		}
++		if k.count.CompareAndSwap(count, count+1) {
++			break
++		}
++	}
++	if _, loaded := k.ids.LoadOrStore(credentialID, struct{}{}); loaded {
++		k.count.Add(-1)
++	}
++}
++
++// How often the one statement decides an admission, and why it hands one to the transaction: a fast
++// path that mostly hands off is a slow path with an extra statement. The measuring rig reads them;
++// nothing in Home serves them.
++var oneStatementAdmissions struct{ decided, policy, stale, known atomic.Int64 }
++
++// OneStatementAdmissionCounts is how many admissions the one statement decided since Home started, how
++// many it handed to the transaction for a policy row or for a Home that changed meanwhile, and how many
++// went to the transaction without trying it, for a credential already known to have a policy row.
++type OneStatementAdmissionCounts struct {
++	Decided          int64 `json:"decided"`
++	HandedOffPolicy  int64 `json:"handed_off_policy"`
++	HandedOffChanged int64 `json:"handed_off_changed"`
++	KnownPolicy      int64 `json:"known_policy"`
++}
++
++// ReadOneStatementAdmissionCounts reads the counts since Home started.
++func ReadOneStatementAdmissionCounts() OneStatementAdmissionCounts {
++	return OneStatementAdmissionCounts{
++		Decided: oneStatementAdmissions.decided.Load(), HandedOffPolicy: oneStatementAdmissions.policy.Load(),
++		HandedOffChanged: oneStatementAdmissions.stale.Load(), KnownPolicy: oneStatementAdmissions.known.Load(),
++	}
++}
++
++// admitWithoutPolicyPostgres admits, in one statement, a request for a credential that has no
++// concurrency policy row. It reports handled=false, having written nothing, when the credential has
++// a policy row, when the Home changed while the statement waited for it, or without an id, so the
++// caller runs the transaction that applies the limits. Its refusals are the transaction's, in the
++// transaction's order.
++func (r *Repository) admitWithoutPolicyPostgres(ctx context.Context, db *gorm.DB, credentialID string, req ConcurrencyAdmissionRequest) (bool, error) {
++	if credentialID == "" {
++		return false, nil
++	}
++	if r.policyCredentials.has(credentialID) {
++		oneStatementAdmissions.known.Add(1)
++		return false, nil
++	}
++	lifetime := req.Lifetime
++	if !concurrencyLifetimeComplete(lifetime) {
++		return true, newAdmissionError("concurrency_node_unavailable", ErrConcurrencyNodeUnavailable)
++	}
++	args := map[string]any{
++		"fingerprint": strings.TrimSpace(lifetime.Fingerprint), "connected_at": lifetime.ConnectedAt,
++		"member_active": MembershipStateActive, "home_ip": strings.TrimSpace(lifetime.Home.IP),
++		"home_port": lifetime.Home.Port, "home_started_at": lifetime.Home.StartedAt,
++		"home_active": HomeIncarnationActive, "credential_id": credentialID,
++	}
++	swap, swapped := "", "0"
++	var affinityErr error
++	if commit := req.SessionAffinity; commit != nil {
++		switch {
++		case commit.AuthID != credentialID:
++			affinityErr = fmt.Errorf("session affinity credential does not match admission")
++		case len(commit.Key) != 64 || commit.AuthID == "" || commit.TTL <= 0:
++			affinityErr = fmt.Errorf("invalid session affinity commit")
++		default:
++			now := time.Now().UTC()
++			args["key"], args["revision"], args["expires_at"] = commit.Key, uuid.NewString(), now.Add(commit.TTL)
++			if commit.ExpectedRevision == "" {
++				swap = admissionBindingInsertSQL
++			} else {
++				args["now"], args["expected_revision"] = now, commit.ExpectedRevision
++				expired := ""
++				if !commit.ExpiredAt.IsZero() {
++					args["expired_at"], expired = commit.ExpiredAt.UTC(), " AND expires_at = @expired_at"
++				}
++				swap = fmt.Sprintf(admissionBindingUpdateSQL, expired)
++			}
++			swapped = "(SELECT count(*) FROM swap)"
++		}
++	}
++	var row struct {
++		Member    bool
++		HomeState string
++		Policy    bool
++		Stale     bool
++		Swapped   int64
++	}
++	errAdmit := db.WithContext(contextOrBackground(ctx)).Raw(fmt.Sprintf(admissionWithoutPolicySQL, swap, swapped), args).Scan(&row).Error
++	// The transaction's first statement is the membership lock, and any error there is this refusal.
++	if errAdmit != nil || !row.Member || row.HomeState != HomeIncarnationActive {
++		oneStatementAdmissions.decided.Add(1)
++		return true, newAdmissionError("concurrency_node_unavailable", errors.Join(ErrConcurrencyNodeUnavailable, errAdmit))
++	}
++	if row.Policy {
++		oneStatementAdmissions.policy.Add(1)
++		r.policyCredentials.remember(credentialID)
++		return false, nil
++	}
++	if row.Stale {
++		oneStatementAdmissions.stale.Add(1)
++		return false, nil
++	}
++	oneStatementAdmissions.decided.Add(1)
++	if affinityErr != nil {
++		return true, affinityErr
++	}
++	if req.SessionAffinity != nil && row.Swapped != 1 {
++		return true, coreauth.ErrSessionAffinityConflict
++	}
++	return true, nil
++}
+diff --git a/internal/cluster/basalt_admission_one_statement_postgres_test.go b/internal/cluster/basalt_admission_one_statement_postgres_test.go
+new file mode 100644
+index 0000000..6d73002
+--- /dev/null
++++ b/internal/cluster/basalt_admission_one_statement_postgres_test.go
+@@ -0,0 +1,560 @@
++package cluster
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
++	"github.com/router-for-me/CLIProxyAPIHome/internal/concurrency"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++	"gorm.io/gorm/logger"
++)
++
++var (
++	oneStatementKeyA = strings.Repeat("a", 64)
++	oneStatementKeyB = strings.Repeat("b", 64)
++)
++
++func newOneStatementAdmission(t *testing.T) (*Repository, ConcurrencyAdmissionRequest) {
++	t.Helper()
++	repo := newPostgresQuiescenceRepository(t)
++	seedConcurrencyAdmissionLifetime(t, repo, "fp-a", "home-a")
++	seedConcurrencyAdmissionAuth(t, repo, "cred-1")
++	return repo, ConcurrencyAdmissionRequest{
++		CredentialID: "cred-1", Model: "gpt", ProtocolVersion: 1, Lifetime: concurrencyAdmissionLifetime(t, repo, "fp-a", "home-a"),
++	}
++}
++
++func seedOneStatementBinding(t *testing.T, repo *Repository, key string, credentialID string) string {
++	t.Helper()
++	revision, _ := seedOneStatementBindingUntil(t, repo, key, credentialID, time.Now().UTC().Add(time.Hour))
++	return revision
++}
++
++// seedOneStatementBindingUntil returns the binding's revision and its expiry as the database keeps it.
++func seedOneStatementBindingUntil(t *testing.T, repo *Repository, key string, credentialID string, expiresAt time.Time) (string, time.Time) {
++	t.Helper()
++	record := SessionAffinityRecord{Key: key, CredentialID: credentialID, Revision: "rev-seed", ExpiresAt: expiresAt}
++	if errCreate := repo.db.Create(&record).Error; errCreate != nil {
++		t.Fatal(errCreate)
++	}
++	var stored SessionAffinityRecord
++	if errFind := repo.db.Where(`"key" = ?`, key).Take(&stored).Error; errFind != nil {
++		t.Fatal(errFind)
++	}
++	return stored.Revision, stored.ExpiresAt
++}
++
++// admitThroughTransaction runs the admission as the transaction always ran it: the reference.
++func admitThroughTransaction(ctx context.Context, repo *Repository, req ConcurrencyAdmissionRequest) (ConcurrencyAdmissionResult, error) {
++	db, errDB := repo.database()
++	if errDB != nil {
++		return ConcurrencyAdmissionResult{}, errDB
++	}
++	credentialID := strings.TrimSpace(req.CredentialID)
++	model, _ := concurrency.ValidCanonicalConcurrencyModelKey(req.Model)
++	return repo.admitCredentialConcurrencyInTransaction(ctx, db, credentialID, model, req, ConcurrencyAdmissionResult{CredentialID: credentialID, Model: model})
++}
++
++type oneStatementOutcome struct {
++	accounted, nodeUnavailable, conflict, saturated bool
++	concurrencyType, message                        string
++	binding                                         string
++}
++
++func observeOneStatementOutcome(t *testing.T, repo *Repository, result ConcurrencyAdmissionResult, errAdmit error) oneStatementOutcome {
++	t.Helper()
++	outcome := oneStatementOutcome{
++		accounted: result.Accounted, nodeUnavailable: errors.Is(errAdmit, ErrConcurrencyNodeUnavailable),
++		conflict: errors.Is(errAdmit, coreauth.ErrSessionAffinityConflict), saturated: IsConcurrencySaturated(errAdmit),
++	}
++	var admissionErr *ConcurrencyAdmissionError
++	if errors.As(errAdmit, &admissionErr) {
++		outcome.concurrencyType = admissionErr.ConcurrencyType()
++	}
++	if errAdmit != nil {
++		outcome.message = errAdmit.Error()
++	}
++	var bindings []SessionAffinityRecord
++	if errFind := repo.db.Order(`"key"`).Find(&bindings).Error; errFind != nil {
++		t.Fatal(errFind)
++	}
++	for _, binding := range bindings {
++		outcome.binding += fmt.Sprintf("%s=%s(seed revision %v) ", binding.Key[:1], binding.CredentialID, binding.Revision == "rev-seed")
++	}
++	return outcome
++}
++
++// Without a policy row, an admission is one statement on the database, with or without the
++// session binding; with a policy row it costs the transaction's statements and one probe.
++func TestHomeDBPoolAdmissionWithoutAPolicyIsOneStatement(t *testing.T) {
++	for _, testCase := range []struct {
++		name   string
++		policy bool
++		limits bool
++		commit func(t *testing.T, repo *Repository) *coreauth.SessionAffinityCommit
++		want   int64
++	}{
++		{name: "no policy, no binding", want: 1},
++		{name: "no policy, new binding", want: 1, commit: func(*testing.T, *Repository) *coreauth.SessionAffinityCommit {
++			return &coreauth.SessionAffinityCommit{Key: oneStatementKeyA, AuthID: "cred-1", TTL: time.Hour}
++		}},
++		{name: "no policy, renewed binding", want: 1, commit: func(t *testing.T, repo *Repository) *coreauth.SessionAffinityCommit {
++			return &coreauth.SessionAffinityCommit{Key: oneStatementKeyA, AuthID: "cred-1", TTL: time.Hour, ExpectedRevision: seedOneStatementBinding(t, repo, oneStatementKeyA, "cred-1")}
++		}},
++		// The probe, then the transaction: membership, Home, policy and its model policies.
++		{name: "policy without limits", policy: true, want: 5},
++		// The probe, then the limited transaction's six (concurrency_sql_budget_test.go).
++		{name: "policy with limits", policy: true, limits: true, want: 7},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			repo, req := newOneStatementAdmission(t)
++			if testCase.policy {
++				var global *int64
++				var models map[string]int64
++				if testCase.limits {
++					global, models = int64Pointer(10), map[string]int64{"gpt": 10}
++				}
++				seedConcurrencyAdmissionPolicy(t, repo, "cred-1", global, models)
++			}
++			if testCase.commit != nil {
++				req.SessionAffinity = testCase.commit(t, repo)
++			}
++			counter := &lifecycleSQLCounter{Interface: logger.Default.LogMode(logger.Silent)}
++			repo.db = repo.db.Session(&gorm.Session{Logger: counter})
++			before := ReadOneStatementAdmissionCounts()
++			result, errAdmit := repo.AdmitCredentialConcurrency(t.Context(), req)
++			if errAdmit != nil || result.Accounted != testCase.limits {
++				t.Fatalf("admission=(%#v,%v)", result, errAdmit)
++			}
++			if count := counter.statements.Load(); count != testCase.want {
++				t.Fatalf("SQL statements=%d, want %d", count, testCase.want)
++			}
++			after := ReadOneStatementAdmissionCounts()
++			decided, handedOff := after.Decided-before.Decided, after.HandedOffPolicy-before.HandedOffPolicy
++			if (testCase.policy && (decided != 0 || handedOff != 1)) || (!testCase.policy && (decided != 1 || handedOff != 0)) {
++				t.Fatalf("decided %d, handed off for a policy %d", decided, handedOff)
++			}
++		})
++	}
++}
++
++// Every refusal the transaction makes, the one statement makes the same way: the same outcome,
++// error and binding rows, with no policy row, with one without limits and with one at its limit.
++func TestHomeDBPoolAdmissionRefusesAsTheTransactionDoes(t *testing.T) {
++	newCommit := func(key, authID string) *coreauth.SessionAffinityCommit {
++		return &coreauth.SessionAffinityCommit{Key: key, AuthID: authID, TTL: time.Hour}
++	}
++	cases := []struct {
++		name  string
++		setup func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest)
++	}{
++		{"admitted", func(*testing.T, *Repository, *ConcurrencyAdmissionRequest) {}},
++		{"admitted with a new binding", func(_ *testing.T, _ *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++		}},
++		{"admitted with a renewed binding", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpectedRevision = seedOneStatementBinding(t, repo, oneStatementKeyA, "cred-1")
++		}},
++		{"membership missing", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			req.Lifetime.Fingerprint = "fp-unknown"
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++		}},
++		{"membership closed", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			if errUpdate := repo.db.Model(&CPANodeMembershipRecord{}).Where("certificate_fingerprint = ?", "fp-a").Update("state", MembershipStateClosed).Error; errUpdate != nil {
++				t.Fatal(errUpdate)
++			}
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++		}},
++		{"membership of another connection", func(_ *testing.T, _ *Repository, req *ConcurrencyAdmissionRequest) {
++			req.Lifetime.ConnectedAt = req.Lifetime.ConnectedAt.Add(time.Second)
++		}},
++		{"home retired", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			if errUpdate := repo.db.Model(&HomeProcessIncarnationRecord{}).Where("home_ip = ?", "home-a").Update("state", HomeIncarnationRetired).Error; errUpdate != nil {
++				t.Fatal(errUpdate)
++			}
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++		}},
++		{"lifetime not controlled", func(_ *testing.T, _ *Repository, req *ConcurrencyAdmissionRequest) {
++			req.Lifetime.Controlled = false
++		}},
++		{"lifetime without its Home", func(_ *testing.T, _ *Repository, req *ConcurrencyAdmissionRequest) {
++			req.Lifetime.Home.Port = 0
++		}},
++		{"admitted renewing a binding at its expiry", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpectedRevision, req.SessionAffinity.ExpiredAt = seedOneStatementBindingUntil(t, repo, oneStatementKeyA, "cred-1", time.Now().UTC().Add(time.Hour))
++		}},
++		{"admitted renewing an expired binding (a new revision)", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpectedRevision, req.SessionAffinity.ExpiredAt = seedOneStatementBindingUntil(t, repo, oneStatementKeyA, "cred-1", time.Now().UTC().Add(-time.Minute))
++		}},
++		{"admitted rebinding from another credential (a new revision)", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpectedRevision = seedOneStatementBinding(t, repo, oneStatementKeyA, "cred-2")
++		}},
++		{"binding held by another credential", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			seedOneStatementBinding(t, repo, oneStatementKeyA, "cred-2")
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++		}},
++		{"binding revision moved", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			seedOneStatementBinding(t, repo, oneStatementKeyA, "cred-1")
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpectedRevision = "rev-other"
++		}},
++		{"binding expired at another time", func(t *testing.T, repo *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpectedRevision = seedOneStatementBinding(t, repo, oneStatementKeyA, "cred-1")
++			req.SessionAffinity.ExpiredAt = time.Unix(2, 0)
++		}},
++		{"binding for another credential", func(_ *testing.T, _ *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit(oneStatementKeyB, "cred-2")
++		}},
++		{"binding commit invalid", func(_ *testing.T, _ *Repository, req *ConcurrencyAdmissionRequest) {
++			req.SessionAffinity = newCommit("short", "cred-1")
++		}},
++	}
++	policies := []struct {
++		name  string
++		apply func(t *testing.T, repo *Repository)
++	}{
++		{"no policy row", func(*testing.T, *Repository) {}},
++		{"policy without limits", func(t *testing.T, repo *Repository) { seedConcurrencyAdmissionPolicy(t, repo, "cred-1", nil, nil) }},
++		{"policy at its limit", func(t *testing.T, repo *Repository) {
++			seedConcurrencyAdmissionPolicy(t, repo, "cred-1", int64Pointer(1), nil)
++			seedReleaseCounter(t, repo, "cred-1", "gpt", "fp-a", 1, 0)
++		}},
++	}
++	for _, policy := range policies {
++		for _, testCase := range cases {
++			t.Run(policy.name+"/"+testCase.name, func(t *testing.T) {
++				outcomes := make([]oneStatementOutcome, 0, 2)
++				for _, admit := range []func(context.Context, *Repository, ConcurrencyAdmissionRequest) (ConcurrencyAdmissionResult, error){
++					func(ctx context.Context, repo *Repository, req ConcurrencyAdmissionRequest) (ConcurrencyAdmissionResult, error) {
++						return repo.AdmitCredentialConcurrency(ctx, req)
++					},
++					admitThroughTransaction,
++				} {
++					repo, req := newOneStatementAdmission(t)
++					policy.apply(t, repo)
++					testCase.setup(t, repo, &req)
++					result, errAdmit := admit(t.Context(), repo, req)
++					outcomes = append(outcomes, observeOneStatementOutcome(t, repo, result, errAdmit))
++				}
++				if outcomes[0] != outcomes[1] {
++					t.Fatalf("one statement %+v, transaction %+v", outcomes[0], outcomes[1])
++				}
++			})
++		}
++	}
++}
++
++// A lifecycle transition locks the membership or the Home FOR UPDATE before it changes it. An
++// admission that arrives meanwhile waits for it on both paths: refused when the row ended, admitted
++// with its binding when it did not.
++func TestHomeDBPoolAdmissionWaitsForALifecycleChange(t *testing.T) {
++	type change struct {
++		name string
++		lock func(tx *gorm.DB) error
++		end  func(tx *gorm.DB) error
++	}
++	changes := []change{
++		{"membership", func(tx *gorm.DB) error {
++			var membership CPANodeMembershipRecord
++			return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&membership, "certificate_fingerprint = ?", "fp-a").Error
++		}, func(tx *gorm.DB) error {
++			return tx.Model(&CPANodeMembershipRecord{}).Where("certificate_fingerprint = ?", "fp-a").Update("state", MembershipStateClosed).Error
++		}},
++		{"home", func(tx *gorm.DB) error {
++			var home HomeProcessIncarnationRecord
++			return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&home, "home_ip = ?", "home-a").Error
++		}, func(tx *gorm.DB) error {
++			return tx.Model(&HomeProcessIncarnationRecord{}).Where("home_ip = ?", "home-a").Update("state", HomeIncarnationRetired).Error
++		}},
++	}
++	for _, rowChange := range changes {
++		testLifecycleChangeWait(t, rowChange.name, rowChange.lock, rowChange.end)
++	}
++}
++
++func testLifecycleChangeWait(t *testing.T, row string, lock func(*gorm.DB) error, end func(*gorm.DB) error) {
++	for _, path := range []struct {
++		name  string
++		admit func(context.Context, *Repository, ConcurrencyAdmissionRequest) (ConcurrencyAdmissionResult, error)
++	}{
++		{"one statement", func(ctx context.Context, repo *Repository, req ConcurrencyAdmissionRequest) (ConcurrencyAdmissionResult, error) {
++			return repo.AdmitCredentialConcurrency(ctx, req)
++		}},
++		{"transaction", admitThroughTransaction},
++	} {
++		for _, ends := range []bool{true, false} {
++			t.Run(fmt.Sprintf("%s/%s ends %v", path.name, row, ends), func(t *testing.T) {
++				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
++				defer cancel()
++				repo, req := newOneStatementAdmission(t)
++				req.SessionAffinity = &coreauth.SessionAffinityCommit{Key: oneStatementKeyA, AuthID: "cred-1", TTL: time.Hour}
++				holder := repo.db.WithContext(ctx).Begin()
++				if errLock := lock(holder); errLock != nil {
++					t.Fatal(errLock)
++				}
++				var holderPID int
++				if errPID := holder.Raw("SELECT pg_backend_pid()").Scan(&holderPID).Error; errPID != nil {
++					t.Fatal(errPID)
++				}
++				done := make(chan error, 1)
++				go func() {
++					_, errAdmit := path.admit(ctx, repo, req)
++					done <- errAdmit
++				}()
++				waitForABackendBlockedBy(t, ctx, repo, holderPID)
++				if ends {
++					if errEnd := end(holder); errEnd != nil {
++						t.Fatal(errEnd)
++					}
++				}
++				if errCommit := holder.Commit().Error; errCommit != nil {
++					t.Fatal(errCommit)
++				}
++				errAdmit := <-done
++				var bindings int64
++				if errCount := repo.db.Model(&SessionAffinityRecord{}).Count(&bindings).Error; errCount != nil {
++					t.Fatal(errCount)
++				}
++				if ends && (!errors.Is(errAdmit, ErrConcurrencyNodeUnavailable) || bindings != 0) {
++					t.Fatalf("%s ended: err=%v bindings=%d, want node unavailable and none", row, errAdmit, bindings)
++				}
++				if !ends && (errAdmit != nil || bindings != 1) {
++					t.Fatalf("%s kept: err=%v bindings=%d, want admitted with its binding", row, errAdmit, bindings)
++				}
++			})
++		}
++	}
++}
++
++// Two admissions binding one new session key at once: one binds it, the other is told the binding
++// moved, on both paths.
++func TestHomeDBPoolAdmissionsRaceForOneSessionKey(t *testing.T) {
++	for _, oneStatement := range []bool{true, false} {
++		t.Run(fmt.Sprintf("one statement %v", oneStatement), func(t *testing.T) {
++			repo, req := newOneStatementAdmission(t)
++			req.SessionAffinity = &coreauth.SessionAffinityCommit{Key: oneStatementKeyA, AuthID: "cred-1", TTL: time.Hour}
++			start := make(chan struct{})
++			errs := make([]error, 2)
++			var wg sync.WaitGroup
++			for i := range errs {
++				wg.Add(1)
++				go func() {
++					defer wg.Done()
++					<-start
++					if oneStatement {
++						_, errs[i] = repo.AdmitCredentialConcurrency(t.Context(), req)
++					} else {
++						_, errs[i] = admitThroughTransaction(t.Context(), repo, req)
++					}
++				}()
++			}
++			close(start)
++			wg.Wait()
++			admitted, conflicts := 0, 0
++			for _, errAdmit := range errs {
++				switch {
++				case errAdmit == nil:
++					admitted++
++				case errors.Is(errAdmit, coreauth.ErrSessionAffinityConflict):
++					conflicts++
++				default:
++					t.Fatalf("unexpected error %v", errAdmit)
++				}
++			}
++			if admitted != 1 || conflicts != 1 {
++				t.Fatalf("admitted=%d conflicts=%d, want 1 and 1", admitted, conflicts)
++			}
++		})
++	}
++}
++
++func waitForABackendBlockedBy(t *testing.T, ctx context.Context, repo *Repository, holderPID int) {
++	t.Helper()
++	waitForBackendsBlockedBy(t, ctx, repo, holderPID, 1)
++}
++
++func waitForBackendsBlockedBy(t *testing.T, ctx context.Context, repo *Repository, holderPID int, want int64) {
++	t.Helper()
++	sqlDB, errDB := repo.db.DB()
++	if errDB != nil {
++		t.Fatal(errDB)
++	}
++	ticker := time.NewTicker(10 * time.Millisecond)
++	defer ticker.Stop()
++	for {
++		var blocked sql.NullInt64
++		errQuery := sqlDB.QueryRowContext(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))", holderPID).Scan(&blocked)
++		if errQuery != nil {
++			t.Fatalf("query blocked backends: %v", errQuery)
++		}
++		if blocked.Int64 >= want {
++			return
++		}
++		select {
++		case <-ticker.C:
++		case <-ctx.Done():
++			t.Fatalf("%d of %d admissions waited on the holder's lock before the deadline: %v", blocked.Int64, want, ctx.Err())
++		}
++	}
++}
++
++// A credential's first policy is activated while calls for it arrive: the activation holds every
++// active Home FOR UPDATE, then writes the policy. Admissions that waited on it are counted against
++// the new limit, as the transaction counts them: one admitted and accounted, one refused at the limit.
++func TestHomeDBPoolAdmissionCountsCallsThatRaceTheFirstPolicy(t *testing.T) {
++	repo := newPostgresQuiescenceRepository(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	cfg, errConfig := repo.EnsureLifecycleConfig(ctx, DefaultHeartbeatTimeout())
++	if errConfig != nil {
++		t.Fatal(errConfig)
++	}
++	home, errHome := repo.RegisterHomeIncarnation(ctx, "home-a", 8317, []string{credentialConcurrencyLimitsCapability})
++	if errHome != nil {
++		t.Fatal(errHome)
++	}
++	member, errMember := repo.SubscribeMembership(ctx, SubscribeMembershipRequest{
++		Fingerprint: "fp-a", NodeID: "node-a", Home: home, ProtocolVersion: 1, LifecycleConfigRevision: cfg.Revision,
++	})
++	if errMember != nil {
++		t.Fatal(errMember)
++	}
++	seedConcurrencyAdmissionAuth(t, repo, "cred-1")
++	lifetime := ConnectionLifetime{Fingerprint: member.CertificateFingerprint, ConnectedAt: member.ConnectedAt, Home: home, Controlled: true}
++
++	activationPID := make(chan postgresBackendPIDResult, 1)
++	atPolicy, release := make(chan struct{}), make(chan struct{})
++	var releaseOnce sync.Once
++	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
++	patchCtx := context.WithValue(ctx, concurrencyContenderBackendPIDContextKey{}, postgresContenderBackendPIDHook(activationPID))
++	patchCtx = context.WithValue(patchCtx, concurrencyPolicyLockOrderContextKey{}, func(step string) {
++		if step == "policy" {
++			close(atPolicy)
++			<-release
++		}
++	})
++	patchDone := make(chan error, 1)
++	go func() {
++		_, errPatch := repo.PatchCredentialConcurrencyPolicy(patchCtx, "cred-1", ConcurrencyPolicyPatch{MaxInFlight: OptionalLimit{Set: true, Value: 1}}, nil)
++		patchDone <- errPatch
++	}()
++	select {
++	case <-atPolicy:
++	case <-ctx.Done():
++		t.Fatal("the activation did not lock the Homes")
++	}
++	holderPID := waitForPostgresBackendPID(t, ctx, activationPID, "activation")
++
++	type admitted struct {
++		result ConcurrencyAdmissionResult
++		err    error
++	}
++	results := make(chan admitted, 2)
++	for range 2 {
++		go func() {
++			result, errAdmit := repo.AdmitCredentialConcurrency(ctx, ConcurrencyAdmissionRequest{CredentialID: "cred-1", Model: "gpt", Lifetime: lifetime, ProtocolVersion: 1})
++			results <- admitted{result, errAdmit}
++		}()
++	}
++	waitForBackendsBlockedBy(t, ctx, repo, holderPID, 2)
++	before := ReadOneStatementAdmissionCounts()
++	releaseOnce.Do(func() { close(release) })
++	if errPatch := <-patchDone; errPatch != nil {
++		t.Fatalf("activation: %v", errPatch)
++	}
++	accounted, refused := 0, 0
++	for range 2 {
++		got := <-results
++		switch {
++		case got.err == nil && got.result.Accounted:
++			accounted++
++		case IsConcurrencySaturated(got.err):
++			refused++
++		default:
++			t.Fatalf("admission=(%#v,%v), want accounted or refused at the limit", got.result, got.err)
++		}
++	}
++	if accounted != 1 || refused != 1 {
++		t.Fatalf("accounted=%d refused=%d, want 1 and 1", accounted, refused)
++	}
++	if total := countConcurrencyAdmissionCounters(t, repo); total != 1 {
++		t.Fatalf("counter total=%d, want 1", total)
++	}
++	// Both waited on the activation's Home lock, saw the Home change and handed off.
++	if changed := ReadOneStatementAdmissionCounts().HandedOffChanged - before.HandedOffChanged; changed != 2 {
++		t.Fatalf("handed off for a changed Home %d, want 2", changed)
++	}
++}
++
++// A credential found with a policy row is remembered: its next admission goes straight to the
++// transaction, without the probe.
++func TestHomeDBPoolAdmissionRemembersACredentialWithAPolicy(t *testing.T) {
++	repo, req := newOneStatementAdmission(t)
++	seedConcurrencyAdmissionPolicy(t, repo, "cred-1", int64Pointer(10), map[string]int64{"gpt": 10})
++	counter := &lifecycleSQLCounter{Interface: logger.Default.LogMode(logger.Silent)}
++	repo.db = repo.db.Session(&gorm.Session{Logger: counter})
++	for i, want := range []int64{7, 6} {
++		counter.statements.Store(0)
++		before := ReadOneStatementAdmissionCounts()
++		result, errAdmit := repo.AdmitCredentialConcurrency(t.Context(), req)
++		if errAdmit != nil || !result.Accounted {
++			t.Fatalf("admission %d=(%#v,%v)", i, result, errAdmit)
++		}
++		if count := counter.statements.Load(); count != want {
++			t.Fatalf("admission %d: SQL statements=%d, want %d", i, count, want)
++		}
++		after := ReadOneStatementAdmissionCounts()
++		probed, known := after.HandedOffPolicy-before.HandedOffPolicy, after.KnownPolicy-before.KnownPolicy
++		if (i == 0 && (probed != 1 || known != 0)) || (i == 1 && (probed != 0 || known != 1)) {
++			t.Fatalf("admission %d: handed off for a policy %d, known %d", i, probed, known)
++		}
++	}
++}
++
++// A stale hint costs time, never an answer: a credential in the set without a policy row is admitted
++// by the transaction as today, and one with a row that is not in the set is found and counted.
++func TestHomeDBPoolAdmissionStaleHintsGiveTodaysAnswers(t *testing.T) {
++	t.Run("in the set without a policy row", func(t *testing.T) {
++		outcomes := make([]oneStatementOutcome, 0, 2)
++		for _, hinted := range []bool{true, false} {
++			repo, req := newOneStatementAdmission(t)
++			req.SessionAffinity = &coreauth.SessionAffinityCommit{Key: oneStatementKeyA, AuthID: "cred-1", TTL: time.Hour}
++			var result ConcurrencyAdmissionResult
++			var errAdmit error
++			if hinted {
++				repo.policyCredentials.remember("cred-1")
++				result, errAdmit = repo.AdmitCredentialConcurrency(t.Context(), req)
++			} else {
++				result, errAdmit = admitThroughTransaction(t.Context(), repo, req)
++			}
++			outcomes = append(outcomes, observeOneStatementOutcome(t, repo, result, errAdmit))
++		}
++		if outcomes[0] != outcomes[1] {
++			t.Fatalf("hinted %+v, transaction %+v", outcomes[0], outcomes[1])
++		}
++	})
++	t.Run("a policy row not in the set", func(t *testing.T) {
++		repo, req := newOneStatementAdmission(t)
++		seedConcurrencyAdmissionPolicy(t, repo, "cred-1", int64Pointer(1), nil)
++		result, errAdmit := repo.AdmitCredentialConcurrency(t.Context(), req)
++		if errAdmit != nil || !result.Accounted || !repo.policyCredentials.has("cred-1") {
++			t.Fatalf("admission=(%#v,%v), known %v", result, errAdmit, repo.policyCredentials.has("cred-1"))
++		}
++		if _, errSecond := repo.AdmitCredentialConcurrency(t.Context(), req); !IsConcurrencySaturated(errSecond) {
++			t.Fatalf("second admission at the limit: %v, want refused", errSecond)
++		}
++	})
++}
+diff --git a/internal/cluster/basalt_admission_one_statement_test.go b/internal/cluster/basalt_admission_one_statement_test.go
+new file mode 100644
+index 0000000..fd7181d
+--- /dev/null
++++ b/internal/cluster/basalt_admission_one_statement_test.go
+@@ -0,0 +1,21 @@
++package cluster
++
++import (
++	"fmt"
++	"testing"
++)
++
++// The set of credentials known to have a policy stops growing at its cap.
++func TestKnownPolicyCredentialsStopAtTheirCap(t *testing.T) {
++	var known knownPolicyCredentials
++	for i := range knownPolicyCredentialsCap + 5 {
++		known.remember(fmt.Sprintf("cred-%05d", i))
++	}
++	known.remember("cred-00000")
++	if got := known.count.Load(); got != knownPolicyCredentialsCap {
++		t.Fatalf("count=%d, want %d", got, knownPolicyCredentialsCap)
++	}
++	if !known.has("cred-00000") || known.has(fmt.Sprintf("cred-%05d", knownPolicyCredentialsCap)) {
++		t.Fatal("the first credentials are kept and the ones past the cap are not")
++	}
++}
+diff --git a/internal/cluster/concurrency_admission.go b/internal/cluster/concurrency_admission.go
+index 5bfe2c8..1e3c096 100644
+--- a/internal/cluster/concurrency_admission.go
++++ b/internal/cluster/concurrency_admission.go
+@@ -159,6 +159,12 @@ func (r *Repository) LockActiveConcurrencyLifetimeTx(ctx context.Context, tx *go
+ 	return nil
+ }
+ 
++// concurrencyLifetimeComplete is LockActiveConcurrencyLifetimeTx's check of the lifetime's own fields.
++func concurrencyLifetimeComplete(lifetime ConnectionLifetime) bool {
++	return lifetime.Controlled && strings.TrimSpace(lifetime.Fingerprint) != "" && !lifetime.ConnectedAt.IsZero() &&
++		strings.TrimSpace(lifetime.Home.IP) != "" && lifetime.Home.Port > 0 && !lifetime.Home.StartedAt.IsZero()
++}
++
+ // AdmitCredentialConcurrency atomically checks configured limits and records one admitted request.
+ func (r *Repository) AdmitCredentialConcurrency(ctx context.Context, req ConcurrencyAdmissionRequest) (ConcurrencyAdmissionResult, error) {
+ 	credentialID := strings.TrimSpace(req.CredentialID)
+@@ -172,6 +178,18 @@ func (r *Repository) AdmitCredentialConcurrency(ctx context.Context, req Concurr
+ 	if errDB != nil {
+ 		return result, errDB
+ 	}
++	// Without a policy row there are no limits to count, so Postgres admits in one statement.
++	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
++		if handled, errAdmit := r.admitWithoutPolicyPostgres(ctx, db, credentialID, req); handled {
++			return result, errAdmit
++		}
++	}
++	return r.admitCredentialConcurrencyInTransaction(ctx, db, credentialID, model, req, result)
++}
++
++// admitCredentialConcurrencyInTransaction is the admission as one transaction, for a credential with
++// a policy row, for SQLite, and as the reference the one-statement admission is tested against.
++func (r *Repository) admitCredentialConcurrencyInTransaction(ctx context.Context, db *gorm.DB, credentialID string, model string, req ConcurrencyAdmissionRequest, result ConcurrencyAdmissionResult) (ConcurrencyAdmissionResult, error) {
+ 	errTransaction := withConcurrencyTransaction(ctx, db, func(tx *gorm.DB) error {
+ 		if errLifetime := r.LockActiveConcurrencyLifetimeTx(ctx, tx, req.Lifetime); errLifetime != nil {
+ 			return newAdmissionError("concurrency_node_unavailable", errLifetime)
+diff --git a/internal/cluster/concurrency_policy.go b/internal/cluster/concurrency_policy.go
+index 5868543..c663ea0 100644
+--- a/internal/cluster/concurrency_policy.go
++++ b/internal/cluster/concurrency_policy.go
+@@ -460,6 +460,12 @@ func verifyConcurrencyPolicyActivation(ctx context.Context, tx *gorm.DB, nodeHea
+ 	if errFind := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("state = ?", HomeIncarnationActive).Find(&homes).Error; errFind != nil {
+ 		return errFind
+ 	}
++	// Under the FOR UPDATE above this write is a key update, so a one-statement admission holding or
++	// waiting for KEY SHARE with a snapshot from before this policy follows its Home to the new
++	// version, sees that it changed and hands off to the transaction (basalt_admission_one_statement.go).
++	if errTouch := tx.Model(&HomeProcessIncarnationRecord{}).Where("state = ?", HomeIncarnationActive).UpdateColumn("state", gorm.Expr("state")).Error; errTouch != nil {
++		return errTouch
++	}
+ 	for _, home := range homes {
+ 		if !homeHasConcurrencyLimiterCapability(home) {
+ 			return ErrConcurrencyHomeCapabilityMissing
+diff --git a/internal/cluster/concurrency_sql_budget_test.go b/internal/cluster/concurrency_sql_budget_test.go
+index db52b29..caf6348 100644
+--- a/internal/cluster/concurrency_sql_budget_test.go
++++ b/internal/cluster/concurrency_sql_budget_test.go
+@@ -94,9 +94,15 @@ func TestConcurrencySQLBudgets(t *testing.T) {
+ 				if errAdmit != nil || !result.Accounted {
+ 					t.Fatalf("%s admission=(%#v,%v)", phase, result, errAdmit)
+ 				}
+-				// GORM traces business SQL, not database/sql Begin/Commit calls.
+-				if count := counter.statements.Load(); count != 6 {
+-					t.Fatalf("%s SQL statements=%d, want 6", phase, count)
++				// GORM traces business SQL, not database/sql Begin/Commit calls. On Postgres the
++				// one-statement admission first finds the policy row and hands off; after that this
++				// Home knows the credential has one and goes straight to the transaction.
++				wantAdmission := int64(6)
++				if backend.name == "postgres" && phase == "create counter" {
++					wantAdmission = 7
++				}
++				if count := counter.statements.Load(); count != wantAdmission {
++					t.Fatalf("%s SQL statements=%d, want %d", phase, count, wantAdmission)
+ 				}
+ 			}
+ 			release := ConcurrencyReleaseRequest{CredentialID: request.CredentialID, Model: request.Model, ReleaseSeq: 1, Lifetime: request.Lifetime}
+@@ -115,7 +121,7 @@ func TestConcurrencySQLBudgets(t *testing.T) {
+ 					t.Fatalf("%s SQL statements=%d, want %d", phase.name, count, phase.want)
+ 				}
+ 			}
+-			t.Log("aggregate: 1 SQL statement; limited admission: 6; release: 5; duplicate release: 4")
++			t.Log("aggregate: 1 SQL statement; limited admission: 6 (7 on postgres); release: 5; duplicate release: 4")
+ 		})
+ 	}
+ }
+diff --git a/internal/cluster/repository.go b/internal/cluster/repository.go
+index 84ad7e1..dfb66ce 100644
+--- a/internal/cluster/repository.go
++++ b/internal/cluster/repository.go
+@@ -31,6 +31,7 @@ type Repository struct {
+ 	inFlightFastPaths  map[inFlightLifetime]struct{}
+ 	sessionRootCacheMu sync.RWMutex
+ 	sessionRootCache   map[string]string
++	policyCredentials  knownPolicyCredentials
+ }
+ 
+ type UpsertResult string
