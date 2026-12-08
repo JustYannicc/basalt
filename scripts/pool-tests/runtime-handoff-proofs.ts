@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { Schema } from "effect";
-import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
 import { RuntimeSlotStorage } from "../../src/pool/runtime-slots/storage.ts";
 import {
   VerifiedRuntimeAttestation,
@@ -15,7 +17,7 @@ import type { RuntimeSqlite } from "./runtime-handoff-storage.ts";
 import { runtimeProviderFixture } from "./runtime-provider-fixture.ts";
 
 export const runtimeFixtureCode = {
-  candidate: productionOpsRelease,
+  candidate: poolWorkerCandidate,
   workerInput: poolWorkerRevision,
 };
 export async function selectionProof(storage: RuntimeSqlite) {
