@@ -68,7 +68,7 @@ for (const transition of ["none", "open", "orphan"] as const) {
         if (path.includes("/pulls?state=all")) return pull ? [structuredClone(pull)] : [];
         if (path === `repos/${repository}/commits/${encodeURIComponent(branch)}`) {
           if (pushedHead) return { sha: pushedHead };
-          throw missing();
+          throw noCommitForRef();
         }
         if (path.startsWith(`repos/${repository}/labels/`)) {
           const name = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
@@ -324,4 +324,9 @@ function git(root: string, args: string[]): string {
 
 function missing(): Error & { status: number } {
   return Object.assign(new Error("missing"), { status: 404 });
+}
+
+// GitHub answers a missing ref on its commits endpoint with 422 "No commit found for SHA", not 404.
+function noCommitForRef(): Error & { status: number } {
+  return Object.assign(new Error("No commit found for SHA"), { status: 422 });
 }
