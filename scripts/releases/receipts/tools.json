@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 2,
+  "source": "tools",
+  "releaseKey": "tools-executor-2.0.0-beta.82-feb690e48c9e",
+  "basePins": {
+    "tools": {
+      "repository": "https://github.com/UsefulSoftwareCo/executor.git",
+      "commit": "f69c667936e4c02c75f9d7cc79fb750c230839b9"
+    },
+    "home": {
+      "repository": "router-for-me/CLIProxyAPIHome",
+      "tag": "v1.1.6",
+      "commit": "eca75d683c89c1e66a07865d9de530c6cae3ef9f",
+      "binary": "cli-proxy-api",
+      "assets": {
+        "amd64": {
+          "name": "CLIProxyAPIHome_1.1.6_linux_amd64_no-plugin.tar.gz",
+          "sha256": "e437899f97c0c64dbda1d7e3483dbbd2375d2cb3c849b52309006c14da1074f4"
+        },
+        "arm64": {
+          "name": "CLIProxyAPIHome_1.1.6_linux_aarch64_no-plugin.tar.gz",
+          "sha256": "a8ca8efbe41b8de27fc933499312fd2f58c78fc3b888e4a73e5d838d851c12b5"
+        }
+      }
+    },
+    "node": {
+      "repository": "router-for-me/CLIProxyAPI",
+      "tag": "v8.1.7",
+      "commit": "47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
+      "binary": "cli-proxy-api",
+      "assets": {
+        "amd64": {
+          "name": "CLIProxyAPI_8.1.7_linux_amd64_no-plugin.tar.gz",
+          "sha256": "c41cc3a3b1a43f9404e1e14d613c89fe068f68db8fd2365c5f5e87184419927d"
+        },
+        "arm64": {
+          "name": "CLIProxyAPI_8.1.7_linux_aarch64_no-plugin.tar.gz",
+          "sha256": "caf3184d4411b874acdc51b4d632330caea5b1e579420c40229000b074776cd9"
+        }
+      }
+    }
+  },
+  "candidatePins": {
+    "tools": {
+      "repository": "https://github.com/UsefulSoftwareCo/executor.git",
+      "commit": "feb690e48c9e0ad2ed69e3f925f818858cea0e07"
+    },
+    "home": {
+      "repository": "router-for-me/CLIProxyAPIHome",
+      "tag": "v1.1.6",
+      "commit": "eca75d683c89c1e66a07865d9de530c6cae3ef9f",
+      "binary": "cli-proxy-api",
+      "assets": {
+        "amd64": {
+          "name": "CLIProxyAPIHome_1.1.6_linux_amd64_no-plugin.tar.gz",
+          "sha256": "e437899f97c0c64dbda1d7e3483dbbd2375d2cb3c849b52309006c14da1074f4"
+        },
+        "arm64": {
+          "name": "CLIProxyAPIHome_1.1.6_linux_aarch64_no-plugin.tar.gz",
+          "sha256": "a8ca8efbe41b8de27fc933499312fd2f58c78fc3b888e4a73e5d838d851c12b5"
+        }
+      }
+    },
+    "node": {
+      "repository": "router-for-me/CLIProxyAPI",
+      "tag": "v8.1.7",
+      "commit": "47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
+      "binary": "cli-proxy-api",
+      "assets": {
+        "amd64": {
+          "name": "CLIProxyAPI_8.1.7_linux_amd64_no-plugin.tar.gz",
+          "sha256": "c41cc3a3b1a43f9404e1e14d613c89fe068f68db8fd2365c5f5e87184419927d"
+        },
+        "arm64": {
+          "name": "CLIProxyAPI_8.1.7_linux_aarch64_no-plugin.tar.gz",
+          "sha256": "caf3184d4411b874acdc51b4d632330caea5b1e579420c40229000b074776cd9"
+        }
+      }
+    }
+  },
+  "removedPatches": []
+}
