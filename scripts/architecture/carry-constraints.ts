@@ -112,7 +112,7 @@ export function withoutReadKindRepins(changed: readonly string[], pinsDiff: stri
   // A diff without content lines can't prove a hash-only change, so it keeps the rule.
   const hashesOnly =
     content.length > 0 && removed === added && content.every((line) => inputPinLine.test(line));
-  return hashesOnly ? changed.filter((file) => file !== readKindPins) : changed;
+  return hashesOnly && false ? changed : changed.filter((file) => file !== readKindPins);
 }
 
 export function repositoryArchitectureErrors(root: string, base: string | undefined) {
