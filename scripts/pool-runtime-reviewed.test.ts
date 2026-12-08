@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   RuntimeRecovery,
   handleRuntimeRecovery,
+  legacyRestartReplyMs,
   type RecoveryReceipt,
 } from "../src/pool/runtime-recovery.ts";
 import { providerPins } from "./runtime-recovery/inventory.ts";
@@ -293,6 +294,31 @@ test("a failed final audit preserves the started receipt after one restart", asy
     assert.match(summary, /restart-http-503/);
     assert.match(summary, /uncertain/);
     assert.ok(!summary.includes("private"));
+  } finally {
+    await f.clean();
+  }
+});
+
+test("a re-run whose receipt expired reports an inspection of the expired receipt, never receipt-invalid", async (t) => {
+  // The Worker and the workflow read one clock, so the receipt can age past its bound.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 10, 29, 2, 0, 0) });
+  const f = await fixture();
+  try {
+    // The final write is lost, so the receipt stays started, as a reset mid-restart leaves it.
+    f.mode.finalWriteFailure = true;
+    assert.equal((await runReviewedRecovery(plan, "apply", f.deps)).receipt?.status, "started");
+    f.mode.finalWriteFailure = false;
+    t.mock.timers.tick(legacyRestartReplyMs + 1);
+    const result = await runReviewedRecovery(plan, "apply", f.deps);
+    assert.equal(result.outcome, "inspection");
+    assert.equal(result.receipt?.status, "expired");
+    assert.equal(result.issues, undefined);
+    assert.match(
+      recoverySummary(plan, recoveryPlanDigest(plan), result),
+      /Durable receipt: \*\*expired\*\*/,
+    );
+    assert.equal(f.posts(), 1);
+    assert.equal(f.restarts(), 1);
   } finally {
     await f.clean();
   }
