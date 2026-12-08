@@ -259,10 +259,8 @@ test("large ignored scalars and nested content cannot desynchronize the producer
   );
   f.client.close();
   await f.drain();
-  assert.deepEqual(
-    f.starts.map((value) => value.requestId),
-    [first, second],
-  );
+  // Each start waits for its caller's identity, so the two can be recorded in either order.
+  assert.deepEqual(f.starts.map((value) => value.requestId).sort(), [first, second]);
 });
 
 test("terminal observation preserves the upstream retry close code and reason", async (t) => {
