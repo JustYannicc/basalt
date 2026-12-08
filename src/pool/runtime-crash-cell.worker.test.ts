@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fleetWorkerFixture } from "../../scripts/pool-tests/runtime-fleet-worker.ts";
 import { runtimeFixtureCode } from "../../scripts/pool-tests/runtime-handoff-proofs.ts";
 import { deploymentReadinessPrefix } from "./deployment-readiness.ts";
@@ -20,7 +21,7 @@ type Fleet = Awaited<ReturnType<typeof fleetWorkerFixture>>;
 /** One ready cell beside the primary. The cell's Home answers its topology read with `topology`. */
 async function ready(
   context: TestContext,
-  topology: () => Response = () => Response.json(null),
+  topology: () => Response | Promise<Response> = () => Response.json(null),
   runtimeBindings?: Readonly<Record<string, string>>,
 ) {
   const f = await fleetWorkerFixture(runtimeBindings ? { runtimeBindings } : {});
@@ -179,6 +180,32 @@ test(
     assert.equal(after.status, 200);
     await after.body?.cancel();
     assert.deepEqual(cell.calls.signals, [9]);
+  },
+);
+
+test(
+  "a follower cell whose own reads are slow at peak is still killed inside the capacity proof",
+  { timeout: 20_000 },
+  async (context) => {
+    // Release 52 at peak: the target's health and Home reads took a few hundred ms each and run
+    // twice around the audit, longer together than the 1 s a sibling's capacity proof may live.
+    const { f, cell, command, events } = await ready(context, async () => {
+      await delay(450);
+      return Response.json(followerTopology());
+    });
+    const health = cell.hooks.health;
+    cell.hooks.health = async () => {
+      await delay(300);
+      await health();
+    };
+    const response = await crash(f, command);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(cell.calls.signals, [9]);
+    assert.deepEqual(f.old.calls.signals, []);
+    // Both rounds of the cell's own checks ran, the second after the audit was armed.
+    assert.deepEqual(events, ["health", "topology", "health", "topology", "signal"]);
+    const audit = await cell.storage.get<{ status: string }>(crashAuditKey(command.nonce));
+    assert.equal(audit?.status, "signalled");
   },
 );
 
