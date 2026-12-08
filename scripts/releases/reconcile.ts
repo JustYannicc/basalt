@@ -363,7 +363,8 @@ async function getBranchSha(api: Pick<GitHubApi, "get">, repository: string, bra
     const commit = await api.get<{ sha: string }>(`repos/${repoPath(repository)}/commits/${encodeURIComponent(branch)}`);
     return commit.sha;
   } catch (error) {
-    if (typeof error === "object" && error !== null && "status" in error && error.status === 404) return undefined;
+    // The commits endpoint answers a branch that doesn't exist with 422 "No commit found for SHA".
+    if (typeof error === "object" && error !== null && "status" in error && (error.status === 404 || error.status === 422)) return undefined;
     throw error;
   }
 }

@@ -45,7 +45,7 @@ test(`reconciles ${transition === "none" ? "an idempotent current branch" : `a l
       if (path.includes("/pulls?state=all")) return pull ? [structuredClone(pull)] : [];
       if (path === `repos/${repository}/commits/${encodeURIComponent(branch)}`) {
         if (pushedHead) return { sha: pushedHead };
-        throw missing();
+        throw noCommitForRef();
       }
       if (path.startsWith(`repos/${repository}/labels/`)) {
         const name = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
@@ -209,4 +209,9 @@ function git(root: string, args: string[]): string {
 
 function missing(): Error & { status: number } {
   return Object.assign(new Error("missing"), { status: 404 });
+}
+
+// GitHub's commits endpoint answers a ref that doesn't exist with 422 "No commit found for SHA", not 404.
+function noCommitForRef(): Error & { status: number } {
+  return Object.assign(new Error("No commit found for SHA"), { status: 422 });
 }
