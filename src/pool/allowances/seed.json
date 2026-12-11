@@ -1,5 +1,5 @@
 {
-  "attribution": "Includes adapted PlanYield open dataset, https://planyield.dev/data/, CC BY 4.0. Vendor evidence checked 2026-12-07. Seeds expire; they are not a permanent entitlement table.",
+  "attribution": "Includes adapted PlanYield open dataset, https://planyield.dev/data/, CC BY 4.0. Vendor evidence checked 2026-12-11. Seeds expire; they are not a permanent entitlement table.",
   "entries": [
     {
       "vendor": "anthropic",
@@ -15,10 +15,10 @@
       "sources": [
         "https://support.claude.com/en/articles/11049741-what-is-the-max-plan"
       ],
-      "checkedAt": 1796674494879,
-      "fetchedAt": 1796674494879,
+      "checkedAt": 1797033472597,
+      "fetchedAt": 1797033472597,
       "detail": "Session and weekly allowance stated by the vendor",
-      "expiresAt": 1797884094879,
+      "expiresAt": 1798243072597,
       "revision": "2026-10-30",
       "sourceId": "claude-max"
     },
@@ -36,10 +36,10 @@
       "sources": [
         "https://support.claude.com/en/articles/11049741-what-is-the-max-plan"
       ],
-      "checkedAt": 1796674494879,
-      "fetchedAt": 1796674494879,
+      "checkedAt": 1797033472597,
+      "fetchedAt": 1797033472597,
       "detail": "Session and weekly allowance stated by the vendor",
-      "expiresAt": 1797884094879,
+      "expiresAt": 1798243072597,
       "revision": "2026-11-09",
       "sourceId": "claude-max"
     },
@@ -57,10 +57,10 @@
       "sources": [
         "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
       ],
-      "checkedAt": 1796674494879,
-      "fetchedAt": 1796674494879,
+      "checkedAt": 1797033472597,
+      "fetchedAt": 1797033472597,
       "detail": "Pool policy: Max 20x counts as twenty Pro-eq; the vendor names it the plan that became Ultra",
-      "expiresAt": 1797884094879,
+      "expiresAt": 1798243072597,
       "revision": "2026-10-30",
       "sourceId": "claude-ultra"
     },
@@ -78,10 +78,10 @@
       "sources": [
         "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
       ],
-      "checkedAt": 1796674494879,
-      "fetchedAt": 1796674494879,
+      "checkedAt": 1797033472597,
+      "fetchedAt": 1797033472597,
       "detail": "Pool policy: Max 20x counts as twenty Pro-eq; the vendor names it the plan that became Ultra",
-      "expiresAt": 1797884094879,
+      "expiresAt": 1798243072597,
       "revision": "2026-11-09-max20x-20",
       "sourceId": "claude-ultra"
     },
@@ -99,10 +99,10 @@
       "sources": [
         "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
       ],
-      "checkedAt": 1796674494879,
-      "fetchedAt": 1796674494879,
+      "checkedAt": 1797033472597,
+      "fetchedAt": 1797033472597,
       "detail": "Weekly; verified Ultra accounts have no five-hour cap",
-      "expiresAt": 1797884094879,
+      "expiresAt": 1798243072597,
       "revision": "2026-11-09",
       "sourceId": "claude-ultra"
     },
@@ -121,10 +121,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://claude.com/pricing"
       ],
-      "checkedAt": 1795392000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; published; “5x Pro per 5h session and per week”",
-      "expiresAt": 1796601600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-10-30",
       "sourceId": "dataset"
     },
@@ -143,10 +143,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://claude.com/pricing"
       ],
-      "checkedAt": 1795392000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; published; “5x Pro per 5h session and per week”",
-      "expiresAt": 1796601600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-11-09",
       "sourceId": "dataset"
     },
@@ -165,10 +165,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://claude.com/pricing"
       ],
-      "checkedAt": 1795392000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; baseline; “5x Pro per 5h session and per week” (Claude Max row)",
-      "expiresAt": 1796601600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-10-30",
       "sourceId": "dataset"
     },
@@ -187,10 +187,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://claude.com/pricing"
       ],
-      "checkedAt": 1795392000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; baseline; “5x Pro per 5h session and per week” (Claude Max row)",
-      "expiresAt": 1796601600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-10-30",
       "sourceId": "dataset"
     },
@@ -209,11 +209,11 @@
         "https://planyield.dev/data/calculator.json",
         "https://claude.com/pricing"
       ],
-      "checkedAt": 1795392000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; published; “10x Pro per week”",
       "unlimited": true,
-      "expiresAt": 1796601600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:2f226aeecbe6aa048e0ccc30f0bfb88e95053b142d9d842b3a49a4e30a569755",
       "sourceId": "dataset"
     },
@@ -232,10 +232,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://claude.com/pricing"
       ],
-      "checkedAt": 1795392000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; published; “10x Pro per week”",
-      "expiresAt": 1796601600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-11-09",
       "sourceId": "dataset"
     },
@@ -254,10 +254,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; baseline; “Pro 500 50x Plus” (ChatGPT Pro row)",
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-10-30",
       "sourceId": "dataset"
     },
@@ -276,10 +276,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; baseline; “Pro 500 50x Plus” (ChatGPT Pro row)",
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "2026-10-30",
       "sourceId": "dataset"
     },
@@ -298,11 +298,11 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; reported; “Pro 200 20x Plus”",
       "unlimited": true,
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:84242e816f76d7dec668967f4ca988af74b322512c1d8fc2e091a8c97db3bdb4",
       "sourceId": "dataset"
     },
@@ -321,10 +321,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; reported; “Pro 200 20x Plus”",
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:a1663dee95dfd331dea1f32534342c4f4bd990f4ec716ba8ffdf87854004bfd8",
       "sourceId": "dataset"
     },
@@ -343,11 +343,11 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; reported; “Pro 100 10x Plus”",
       "unlimited": true,
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:0888a2a695236be0f9b7851313ed4167f07c158e791c59f87942c086aba717d1",
       "sourceId": "dataset"
     },
@@ -366,10 +366,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; reported; “Pro 100 10x Plus”",
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:1e156b49356bbf6632396826c6d46f29017825d91a27d10ef0b1870be68dafb2",
       "sourceId": "dataset"
     },
@@ -388,11 +388,11 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; reported; “Pro 500 50x Plus”",
       "unlimited": true,
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:218c5f974ec1b01ef6c19673ccbb05293c160d6d3c0da94bcd06beb92e32e190",
       "sourceId": "dataset"
     },
@@ -411,10 +411,10 @@
         "https://planyield.dev/data/calculator.json",
         "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
       ],
-      "checkedAt": 1794960000000,
-      "fetchedAt": 1795881375558,
+      "checkedAt": 1796688000000,
+      "fetchedAt": 1797033472597,
       "detail": "PlanYield CC BY 4.0; reported; “Pro 500 50x Plus”",
-      "expiresAt": 1796169600000,
+      "expiresAt": 1797897600000,
       "revision": "allowance-v1:427840d08e90d14d454dd1df937a66c55706d2d203811d97ab384ee52ca9959a",
       "sourceId": "dataset"
     },
