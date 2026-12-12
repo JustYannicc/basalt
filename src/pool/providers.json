@@ -35,6 +35,10 @@
     "site": "devin.ai"
   },
   {
+    "id": "copilot",
+    "name": "Copilot"
+  },
+  {
     "id": "meta",
     "name": "Meta",
     "site": "meta.ai"
