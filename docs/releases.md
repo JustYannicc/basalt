@@ -50,6 +50,8 @@ Existing runs from the earlier encryption patch must be drained before deploying
 
 Each carried patch is applied against the one pinned upstream source. Pure upstream carries can retire when their complete equivalents are included by a later pin. Basalt-only and mixed overlays require a reviewed manual change; adopting a generic part never retires their operator-specific content.
 
+A carry that patches the deploy library is not tooling only while a production Worker bundles that library. Before its text says it has no plan row of its own, read which Workers upload the patched modules: the Worker startup check (`npm run check:startup`, in the production build job's summary) prints one line per Worker naming the deploy library modules it uploads, or none. A Worker that names a patched module can change bytes and plan an update. A line that ends "no readable source map for …" names the uploaded modules it could not read, so it cannot rule those out.
+
 ## Release updates
 
 The release workflow checks the tools service's v2 releases and the Home and node releases separately. Each candidate has one stable update branch and pull request. Repeated checks reuse that PR and refresh it against current `main`. The pins stay immutable; the pool image downloads and verifies released binaries without modifying them.
