@@ -649,3 +649,177 @@ test("selected traffic accounts share the 32-key protocol budget with common and
     assert.equal(duplicate.status, 200, "the budget counts distinct account keys");
     assert.equal((await duplicate.json()).revisions.length, 32);
   }));
+
+test("a member who may use an account but not read it watches no traffic key for it", (context) =>
+  fixture(context, async (f) => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* f.sql`alter table hosted_account_access add column creator_id text,
+        add column kind text, add column personal_user_id text, add column revision text`;
+        yield* f.sql`alter table hosted_account_observation_access add column read_audience jsonb,
+        add column refresh_audience jsonb, add column revision text`;
+        yield* f.sql`insert into executor_accounts (id,owner,provider,method,label,encrypted_credentials,created_at)
+        values ('acc_r','organization:team-a','prv_a','key','Readable',${new Uint8Array([2])},now())`;
+        // Both are shared with everyone for use by another member; only acc_r lets everyone read.
+        for (const account of ["acc_a", "acc_r"])
+          yield* f.sql`insert into hosted_account_access
+          (account_id,organization_id,audience,creator_id,kind,personal_user_id,revision)
+          values (${account},'team-a','everyone','someone-else','shared',null,'1')`;
+        yield* f.sql`insert into hosted_account_observation_access
+          (account_id,organization_id,read_audience,refresh_audience,revision)
+          values ('acc_r','team-a','{"kind":"everyone"}'::jsonb,'{"kind":"owners"}'::jsonb,'1')`;
+        yield* migrateAccountTrafficChanges;
+      }).pipe(Effect.provideService(SqlClient.SqlClient, f.sql)),
+    );
+    const response = await f.request(`${path}/current?account=acc_a&account=acc_r`);
+    assert.equal(response.status, 200, "an account the member may use is not refused");
+    const receipt = (await response.json()) as {
+      readonly revisions: readonly { readonly topic: string; readonly resource: string }[];
+    };
+    assert.deepEqual(
+      receipt.revisions
+        .filter(({ topic }) => topic === "account-traffic")
+        .map(({ resource }) => resource),
+      ["acc_r"],
+      "the unreadable account's calls never move a head the member can see",
+    );
+  }));
+
+test("a watched account that stops being readable ends the stream with a resync, not a revocation", (context) =>
+  fixture(context, async (f) => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* f.sql`alter table hosted_account_access add column creator_id text,
+        add column kind text, add column personal_user_id text, add column revision text`;
+        yield* f.sql`alter table hosted_account_observation_access add column read_audience jsonb,
+        add column refresh_audience jsonb, add column revision text`;
+        yield* f.sql`insert into executor_accounts (id,owner,provider,method,label,encrypted_credentials,created_at)
+        values ('acc_r','organization:team-a','prv_a','key','Readable',${new Uint8Array([2])},now())`;
+        yield* f.sql`insert into hosted_account_access
+          (account_id,organization_id,audience,creator_id,kind,personal_user_id,revision)
+          values ('acc_r','team-a','everyone','someone-else','shared',null,'1')`;
+        yield* f.sql`insert into hosted_account_observation_access
+          (account_id,organization_id,read_audience,refresh_audience,revision)
+          values ('acc_r','team-a','{"kind":"everyone"}'::jsonb,'{"kind":"owners"}'::jsonb,'1')`;
+        yield* migrateAccountTrafficChanges;
+      }).pipe(Effect.provideService(SqlClient.SqlClient, f.sql)),
+    );
+    await f.deliver();
+    const narrow = f.sql`update hosted_account_observation_access
+      set read_audience = '{"kind":"owners"}'::jsonb where account_id = 'acc_r'`.pipe(
+      Effect.asVoid,
+    );
+    const stream = frames(await f.request(`${path}?account=acc_r`));
+    try {
+      assert.match((await stream.next()) ?? "", /"topic":"account-traffic","resource":"acc_r"/);
+      await Effect.runPromise(narrow);
+      await Effect.runPromise(
+        makeAccountTrafficStore(f.sql).record({
+          accounts: [AccountId.make("acc_r")],
+          at: Date.now(),
+          ok: true,
+        }),
+      );
+      await f.deliver();
+      const next = (await stream.next()) ?? "";
+      assert.match(next, /^event: resync\n/, "the client watches again without the account");
+      assert.doesNotMatch(next, /acc_r/, "no event of the account it may no longer read");
+    } finally {
+      await stream.cancel();
+    }
+  }));
+
+const seedReadable = (f: Fixture, read: string) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* f.sql`alter table hosted_account_access add column creator_id text,
+        add column kind text, add column personal_user_id text, add column revision text`;
+      yield* f.sql`alter table hosted_account_observation_access add column read_audience jsonb,
+        add column refresh_audience jsonb, add column revision text`;
+      yield* f.sql`insert into executor_accounts (id,owner,provider,method,label,encrypted_credentials,created_at)
+        values ('acc_r','organization:team-a','prv_a','key','Readable',${new Uint8Array([2])},now())`;
+      yield* f.sql`insert into hosted_account_access
+          (account_id,organization_id,audience,creator_id,kind,personal_user_id,revision)
+          values ('acc_r','team-a','everyone','someone-else','shared',null,'1')`;
+      yield* f.sql`insert into hosted_account_observation_access
+          (account_id,organization_id,read_audience,refresh_audience,revision)
+          values ('acc_r','team-a',${read}::jsonb,'{"kind":"owners"}'::jsonb,'1')`;
+      yield* migrateAccountTrafficChanges;
+    }).pipe(Effect.provideService(SqlClient.SqlClient, f.sql)),
+  );
+const setReadAudience = (f: Fixture, read: string) =>
+  f.sql`update hosted_account_observation_access set read_audience = ${read}::jsonb
+    where account_id = 'acc_r'`.pipe(Effect.asVoid);
+const everyone = '{"kind":"everyone"}';
+const owners = '{"kind":"owners"}';
+
+test("a read that sees a readability change between its heads and its recheck answers 503, and the next settles", (context) =>
+  fixture(context, async (f) => {
+    await seedReadable(f, everyone);
+    f.state.beforeHead = setReadAudience(f, owners);
+    const raced = await f.request(`${path}/current?account=acc_r`);
+    assert.equal(raced.status, 503);
+    assert.equal(await raced.text(), "");
+    const settled = await f.request(`${path}/current?account=acc_r`);
+    assert.equal(settled.status, 200);
+    const body = (await settled.json()) as { revisions: { topic: string; resource: string }[] };
+    assert.deepEqual(
+      body.revisions.filter((r) => r.topic === "account-traffic"),
+      [],
+    );
+  }));
+
+test("a requested account that becomes readable ends the stream with a resync, and the next watches it", (context) =>
+  fixture(context, async (f) => {
+    await seedReadable(f, owners);
+    await f.deliver();
+    const stream = frames(await f.request(`${path}?account=acc_r`));
+    try {
+      const first = (await stream.next()) ?? "";
+      assert.match(first, /^event: current\n/);
+      assert.doesNotMatch(first, /acc_r/);
+      await Effect.runPromise(setReadAudience(f, everyone));
+      await f.deliver();
+      const next = (await stream.next()) ?? "";
+      assert.match(next, /^event: resync\n/, `got ${next}`);
+    } finally {
+      await stream.cancel();
+    }
+    f.state.subscriptions.length = 0;
+    const again = frames(await f.request(`${path}?account=acc_r`));
+    try {
+      assert.match((await again.next()) ?? "", /"topic":"account-traffic","resource":"acc_r"/);
+    } finally {
+      await again.cancel();
+    }
+  }));
+
+test("a requested account that stays unreadable never ends the stream", (context) =>
+  fixture(context, async (f) => {
+    await seedReadable(f, owners);
+    await f.deliver();
+    const stream = frames(await f.request(`${path}?account=acc_r`));
+    try {
+      assert.doesNotMatch((await stream.next()) ?? "", /acc_r/);
+      // An org-wide change that leaves the read verdict alone, plus a call of the unread account.
+      await Effect.runPromise(
+        f.sql`update hosted_account_observation_access set refresh_audience = ${everyone}::jsonb
+          where account_id = 'acc_r'`.pipe(Effect.asVoid),
+      );
+      await Effect.runPromise(
+        makeAccountTrafficStore(f.sql).record({
+          accounts: [AccountId.make("acc_r")],
+          at: Date.now(),
+          ok: true,
+        }),
+      );
+      await f.deliver();
+      for (let i = 0; i < 2; i++) {
+        const next = (await stream.next()) ?? "";
+        assert.match(next, /^event: changed\n/, `got ${next}`);
+        assert.doesNotMatch(next, /acc_r/);
+      }
+    } finally {
+      await stream.cancel();
+    }
+  }));
