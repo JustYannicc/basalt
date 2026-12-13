@@ -356,6 +356,15 @@
             "mode": "manual",
             "requires": "Carry 0770 queues one forced quota reading for a Claude or Codex account whose call on a model was refused 429, so its reading shows the limit and the funding filter ranks it behind every account with quota left until its reset. Retire when the pinned Home refreshes a limited subscription account's quota reading on its 429 without making the report wait, at most once per account and model in 5 minutes once the collector accepted the reading and apart from the funding refusal's refresh, and passes the limit-reading, non-blocking-report, own-window, accepted-reading and per-model regressions."
           }
+        },
+        {
+          "identity": "cliproxy-home-usage-queue-stop-drain",
+          "file": "0842-home-usage-queue-stop-drain.patch",
+          "sha256": "78c6b63fab865eb25465010a9afd0a7bb4767a3eac25bd5462d7e44645ccfa48",
+          "retirement": {
+            "mode": "manual",
+            "requires": "Carry 0842 drains Home's usage queue before Home retires on a clean stop, beside the refresh drain and within its bound, so every usage payload a call handed over is written or counted on one stop line (written, lost, oldest age, failed writes, wait ended). A payload the queue refuses, past its bound in items and bytes or after it stopped, is counted, never accepted in silence, and a call is never blocked or failed by usage. A failed write is not retried, so a usage row is never written twice. A per-minute line gives the queue's depth and its oldest payload's age. A crash still loses what is queued. Retire when the pinned Home writes every queued usage payload before it retires and counts what it cannot, and passes the stop-drain, database-away, wait-ended, after-stop, bound and gauge regressions."
+          }
         }
       ]
     },
