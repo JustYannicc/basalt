@@ -109,11 +109,18 @@ const ON_RESOURCE = table({
   delete: table({ method: "DELETE", below: "", absent: false, body: false }),
 });
 /**
- * Two registry credentials a run, each minted only when first needed. Every read (the catalog, a
- * tag list, a manifest) goes to the pull credential, so the list that names an entry and the read
+ * Two registry credentials at a time, each minted only when first needed. Every read (the catalog,
+ * a tag list, a manifest) goes to the pull credential, so the list that names an entry and the read
  * that answers 404 for it are answered to the same credential: the list is the read's positive
  * control (registry.mjs). Only a delete goes to the push credential, so a run that only reads
  * never holds one.
+ *
+ * A credential lasts REGISTRY_CREDENTIAL_MS, and a run can outlast it: a deploy that builds an
+ * image can take longer. So a list or a delete mints again once the credential in hand has less
+ * than REGISTRY_CREDENTIAL_RESERVE_MS left, counted from before its mint was sent. A manifest read
+ * never mints: it goes to the credential its entry's tag list was answered to, whatever was minted
+ * since, and a read past that credential's life is answered 401, which counts as there and never as
+ * absent.
  */
 const PERMISSIONS = table({ pull: Object.freeze(["pull"]), push: Object.freeze(["pull", "push"]) });
 const REQUEST_FIELDS = Object.freeze(["kind", "operation", "target", "reference", "body"]);
@@ -129,6 +136,11 @@ const OPTIONS = Object.freeze([
 ]);
 /** The longest one request may take: its own abort deadline. */
 export const REQUEST_TIMEOUT_MS = 30_000;
+const REGISTRY_CREDENTIAL_MINUTES = 15;
+const REGISTRY_CREDENTIAL_MS = REGISTRY_CREDENTIAL_MINUTES * 60_000;
+// Four whole request timeouts: far more than the reads that follow one list take. It stays short so a
+// run's budget never spends a request on a new credential the one in hand would still have covered.
+const REGISTRY_CREDENTIAL_RESERVE_MS = 4 * REQUEST_TIMEOUT_MS;
 /** Every field a step has, each set here, so none is ever looked up anywhere else. */
 const STEP = table({
   label: "",
@@ -260,6 +272,8 @@ export function stageRequests(options) {
       kind === "applications" ? recordedConfiguration(ownField(row, "configuration")) : undefined;
     entry.tags = Object.freeze([]);
     entry.digests = new Set();
+    // The registry credential this entry's latest tag list was answered to; its reads go to it.
+    entry.listedWith = undefined;
     records.set(row, entry);
     return row;
   };
@@ -315,21 +329,24 @@ export function stageRequests(options) {
   const v4 = async (url, method, label, { absent = false, body } = {}) =>
     envelopeOf(await exchange(url, method, label, bearer(), body), { label, method, absent });
 
-  /** A registry authorization for `access`, minted once and never handed out. */
+  /**
+   * A registry authorization for `access`, never handed out: the one in hand, or a new one once
+   * that one is inside its reserve.
+   */
   function authorization(access) {
-    if (!minted.has(access))
-      minted.set(
-        access,
-        v4(
-          `${account}/containers/registries/${REGISTRY}/credentials`,
-          "POST",
-          "containers/registries",
-          {
-            body: { permissions: PERMISSIONS[access], expiration_minutes: 15 },
-          },
-        ).then(credentialsOf),
-      );
-    return minted.get(access);
+    const held = minted.get(access);
+    if (held && now() < held.renewAt) return held.value;
+    const renewAt = now() + REGISTRY_CREDENTIAL_MS - REGISTRY_CREDENTIAL_RESERVE_MS;
+    const value = v4(
+      `${account}/containers/registries/${REGISTRY}/credentials`,
+      "POST",
+      "containers/registries",
+      {
+        body: { permissions: PERMISSIONS[access], expiration_minutes: REGISTRY_CREDENTIAL_MINUTES },
+      },
+    ).then(credentialsOf);
+    minted.set(access, { value, renewAt });
+    return value;
   }
 
   /**
@@ -449,7 +466,12 @@ export function stageRequests(options) {
     if (planned === null) return null;
     if (planned.registry) {
       const headers = Object.create(null);
-      headers.Authorization = await authorization(planned.registry);
+      // A manifest read goes to the credential its entry's tag list was answered to (PERMISSIONS).
+      headers.Authorization =
+        operation === "manifest" && planned.entry.listedWith
+          ? planned.entry.listedWith
+          : await authorization(planned.registry);
+      if (operation === "tags") planned.entry.listedWith = headers.Authorization;
       if (planned.accept) headers.Accept = planned.accept;
       if (operation === "tags") return readTags(planned, headers);
       const answered = await exchange(
