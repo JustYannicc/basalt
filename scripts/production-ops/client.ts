@@ -23,6 +23,8 @@ export interface OpsInput {
   readonly recipient: string;
   readonly planSha256: string;
   readonly go: string;
+  /** Import completion's dry run only: seconds between calls. */
+  readonly paceSeconds?: string;
   readonly previous?: unknown;
   readonly continuation?: unknown;
 }
