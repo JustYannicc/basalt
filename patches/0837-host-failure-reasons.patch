@@ -1,0 +1,840 @@
+diff --git a/apps/hosted/server/src/contracts/tools.ts b/apps/hosted/server/src/contracts/tools.ts
+index fbdd0c0..37fb8d6 100644
+--- a/apps/hosted/server/src/contracts/tools.ts
++++ b/apps/hosted/server/src/contracts/tools.ts
+@@ -24,6 +24,7 @@ import {
+   OAuthReconnectRequired,
+   OAuthRenewalFailed,
+   StorageError,
++  AccessRefused,
+   RequestInvalid,
+   ToolBlocked,
+   ToolApprovalRequired,
+@@ -58,6 +59,7 @@ import {
+ const params = { organization: OrganizationReference, app: AppId };
+ export const discoveryErrors = [
+   StorageError,
++  AccessRefused,
+   CredentialsError,
+   AppNotFound,
+   AppNotDeployed,
+diff --git a/apps/hosted/server/src/implementation/account-source-authority.ts b/apps/hosted/server/src/implementation/account-source-authority.ts
+index 5fddab6..7168644 100644
+--- a/apps/hosted/server/src/implementation/account-source-authority.ts
++++ b/apps/hosted/server/src/implementation/account-source-authority.ts
+@@ -1,6 +1,7 @@
+ import { currentAccountFactReads } from "./account-fact-reads.ts";
+ import { CurrentUserId } from "../contracts/auth.ts";
+ import {
++  AccessRefused,
+   AccountId,
+   StorageError,
+   type AccountScope,
+@@ -90,13 +91,13 @@ export const authorizeAccountSourceCall = (
+       !(yield* registeredPool(input.app))
+     )
+       return false;
+-    if (call.tool !== dependency || call.kind !== "query") return yield* new StorageError();
++    if (call.tool !== dependency || call.kind !== "query") return yield* new AccessRefused();
+     const requested = yield* Schema.decodeUnknownEffect(Schema.Struct({ account: AccountId }))(
+       call.input,
+       { onExcessProperty: "error" },
+-    );
++    ).pipe(Effect.mapError(() => new AccessRefused()));
+     const ids = accountIds(call.accounts);
+-    if (!ids.includes(requested.account)) return yield* new StorageError();
++    if (!ids.includes(requested.account)) return yield* new AccessRefused();
+     const executor = yield* Effect.flatten(HostedExecutor);
+     const app = yield* executor.apps.get({ app: input.app, owner: input.owner });
+     const sql = yield* policyDatabase;
+@@ -164,9 +165,16 @@ export const authorizeAccountSourceCall = (
+         )
+           permitted = true;
+       }
+-      if (!permitted) return yield* new StorageError();
++      if (!permitted) return yield* new AccessRefused();
+     }
+     yield* requireAppAccess(input.app, "use");
+     yield* requireAppAccess(input.target, "use");
+     return true;
+-  }).pipe(Effect.mapError(() => new StorageError()));
++  }).pipe(
++    // A refusal, a removed app included, stays one; only a storage failure is a StorageError.
++    Effect.catchTags({
++      OrganizationForbidden: () => Effect.fail(new AccessRefused()),
++      AppNotFound: () => Effect.fail(new AccessRefused()),
++      SqlError: () => Effect.fail(new StorageError()),
++    }),
++  );
+diff --git a/apps/hosted/server/src/implementation/resource-lifecycle.ts b/apps/hosted/server/src/implementation/resource-lifecycle.ts
+index 93adbf6..3a20aed 100644
+--- a/apps/hosted/server/src/implementation/resource-lifecycle.ts
++++ b/apps/hosted/server/src/implementation/resource-lifecycle.ts
+@@ -30,6 +30,7 @@ import {
+   AccountId,
+   AccountScope,
+   AccessDependencyUnavailable,
++  AccessRefused,
+   StorageError,
+   StorageHost,
+   UncountedAccountWork,
+@@ -269,8 +270,11 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+         if (rows.length !== 1) return yield* new StorageError();
+         return user;
+       });
++    // A caller outside the owner's organization is refused; only a storage failure is a
++    // StorageError.
+     const authority = (owner: OwnerId) =>
+       Effect.gen(function* () {
++        if (!owner.startsWith("organization:")) return yield* new AccessRefused();
+         const organization = yield* organizationOf(owner);
+         const user = yield* CurrentUserId;
+         const facts = yield* currentAccountFactReads;
+@@ -281,7 +285,7 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+         const role = (yield* Schema.decodeUnknownEffect(
+           Schema.Array(Schema.Struct({ role: Schema.Literals(["owner", "admin", "member"]) })),
+         )(rows))[0]?.role;
+-        if (role === undefined) return yield* new StorageError();
++        if (role === undefined) return yield* new AccessRefused();
+         return { organization, owner, role };
+       }).pipe(
+         Effect.catchTags({
+@@ -289,17 +293,26 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+           SchemaError: () => new StorageError(),
+         }),
+       );
++    const inOrganization =
++      <A, E, R>(work: Effect.Effect<A, E, R | CurrentOrganization | GroupDatabase>) =>
++      (organization: Effect.Success<ReturnType<typeof authority>>) =>
++        work.pipe(
++          Effect.provideService(CurrentOrganization, organization),
++          Effect.provideService(GroupDatabase, Effect.succeed(sql)),
++        );
++    /** Run `work` as the owner's organization; a caller outside it is `AccessRefused`. */
++    const asOwnerOrRefused = <A, E, R>(
++      owner: OwnerId,
++      work: Effect.Effect<A, E, R | CurrentOrganization | GroupDatabase>,
++    ) => authority(owner).pipe(Effect.flatMap(inOrganization(work)));
++    /** {@link asOwnerOrRefused} for callers that report a refused caller as a storage failure. */
+     const asOwner = <A, E, R>(
+       owner: OwnerId,
+       work: Effect.Effect<A, E, R | CurrentOrganization | GroupDatabase>,
+     ) =>
+       authority(owner).pipe(
+-        Effect.flatMap((organization) =>
+-          work.pipe(
+-            Effect.provideService(CurrentOrganization, organization),
+-            Effect.provideService(GroupDatabase, Effect.succeed(sql)),
+-          ),
+-        ),
++        Effect.catchTag("AccessRefused", () => Effect.fail(new StorageError())),
++        Effect.flatMap(inOrganization(work)),
+       );
+     const lifecycle: ResourceLifecycle = {
+       accountFailureTitle: (input) =>
+@@ -322,13 +335,13 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+           Effect.mapError(() => new StorageError()),
+         ),
+       appCallAs: (input, work) =>
+-        asOwner(
++        asOwnerOrRefused(
+           input.owner,
+           Effect.gen(function* () {
+             if (input.caller !== undefined)
+               yield* requireAppAccess(input.app, "use").pipe(
+                 Effect.provideService(CurrentUserId, input.caller),
+-                Effect.mapError(() => new StorageError()),
++                Effect.catchTag("OrganizationForbidden", () => Effect.fail(new AccessRefused())),
+               );
+             return yield* Effect.gen(function* () {
+               const accountView = yield* authorizeAccountSourceCall(input).pipe(
+@@ -346,10 +359,10 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+               );
+               if (!accountView)
+                 yield* requireAppAccess(input.app, input.scope === "app" ? "manage" : "use").pipe(
+-                  Effect.mapError(() => new StorageError()),
++                  Effect.catchTag("OrganizationForbidden", () => Effect.fail(new AccessRefused())),
+                 );
+               yield* requireAppAccess(input.target, "use").pipe(
+-                Effect.mapError(() => new StorageError()),
++                Effect.catchTag("OrganizationForbidden", () => Effect.fail(new AccessRefused())),
+               );
+               // Presenting a selected account to its viewer is not work the account served. Every
+               // hop states its own value, so work nested in a presentation call is still counted.
+@@ -413,7 +426,9 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+                 { id: automatic.account, owner: automatic.owner },
+               ])).has(automatic.account))
+           )
+-            return yield* new StorageError();
++            return yield* new AccessRefused();
++          // An app outside an organization is never authorized here, whatever storage holds.
++          if (!app.owner.startsWith("organization:")) return yield* new AccessRefused();
+           const user = yield* CurrentUserId;
+           const organization = yield* organizationOf(app.owner);
+           // The SDK resolved each account with its owner; only the product's policy is checked here.
+@@ -444,7 +459,8 @@ export const hostedResourceLifecycle = Effect.gen(function* () {
+             (select count(*)::int from (${access}) access) as access,
+             ${users} as accounts, ${linkRows} as "appLinks"`;
+           const checked = (yield* Schema.decodeUnknownEffect(Schema.Array(AppRecheck))(rows))[0];
+-          if (checked === undefined || checked.access !== 1) return yield* new StorageError();
++          if (checked === undefined) return yield* new StorageError();
++          if (checked.access !== 1) return yield* new AccessRefused();
+           return passedEvery(
+             accounts,
+             appUses,
+diff --git a/apps/hosted/web/src/contracts/errors.ts b/apps/hosted/web/src/contracts/errors.ts
+index 0254e33..c77e1c2 100644
+--- a/apps/hosted/web/src/contracts/errors.ts
++++ b/apps/hosted/web/src/contracts/errors.ts
+@@ -240,6 +240,8 @@ const errorMessage = Match.type<HostedError>().pipe(
+     WebhookFailed: () =>
+       "The webhook could not run. Check its definition, settings, and connected accounts.",
+     StorageError: () => "Your data could not load. Try again.",
++    AccessRefused: () =>
++      "You don't have access to this app or an account it uses. Ask whoever manages it.",
+     AccountNotFound: () => "This account is no longer available in this organization.",
+     CatalogUnavailable: () => "The app catalog could not be reached. Try again.",
+     CatalogUpdateUnavailable: ({ reason }) =>
+diff --git a/apps/local/server/src/contracts/dashboard.ts b/apps/local/server/src/contracts/dashboard.ts
+index d132e6f..ea3863d 100644
+--- a/apps/local/server/src/contracts/dashboard.ts
++++ b/apps/local/server/src/contracts/dashboard.ts
+@@ -26,6 +26,7 @@ import { AccountChoiceUnsupported, ToolKind, ToolKindMismatch } from "@executor-
+ import {
+   AppRemovalUnavailable,
+   AccessDependencyUnavailable,
++  AccessRefused,
+   AppWorkflowsActive,
+   AccountWorkflowsActive,
+ } from "@executor-js/sdk/core";
+@@ -554,6 +555,7 @@ export const LiveSnapshot = <S extends Schema.Top, E extends Schema.Top>(value:
+ const liveErrors = Schema.Union([DashboardUnauthorized, AuthStorageError]);
+ const toolErrors = [
+   StorageError,
++  AccessRefused,
+   CredentialsError,
+   AppNotFound,
+   AppNotDeployed,
+@@ -812,6 +814,7 @@ export const DashboardApi = HttpApi.make("local-dashboard").add(
+         success: BrowserToolRun,
+         error: [
+           StorageError,
++          AccessRefused,
+           CredentialsError,
+           AppNotFound,
+           AppNotDeployed,
+diff --git a/apps/local/web/src/contracts/errors.ts b/apps/local/web/src/contracts/errors.ts
+index ee2b20a..0b2c9a3 100644
+--- a/apps/local/web/src/contracts/errors.ts
++++ b/apps/local/web/src/contracts/errors.ts
+@@ -313,6 +313,8 @@ const errorMessage = Match.type<DashboardError>().pipe(
+         )} Earlier tool actions may have completed.`,
+       ),
+     StorageError: () => message("Data could not load", "Check the local server, then retry."),
++    AccessRefused: () =>
++      message("Access refused", "This app or one of its accounts doesn't allow this here."),
+     CredentialsError: () =>
+       message(
+         "The selected account could not load",
+diff --git a/e2e/tests/mcp-execute-failures.spec.ts b/e2e/tests/mcp-execute-failures.spec.ts
+index 8151281..108b741 100644
+--- a/e2e/tests/mcp-execute-failures.spec.ts
++++ b/e2e/tests/mcp-execute-failures.spec.ts
+@@ -435,6 +435,7 @@ const beforeTheApp = [
+   "Unauthorized",
+   "Forbidden",
+   "OrganizationForbidden",
++  "AccessRefused",
+   "AuthenticationUnavailable",
+   "AccountChoiceUnsupported",
+   "AppNotFound",
+diff --git a/packages/sdk/src/contracts/access-refused.ts b/packages/sdk/src/contracts/access-refused.ts
+new file mode 100644
+index 0000000..1287392
+--- /dev/null
++++ b/packages/sdk/src/contracts/access-refused.ts
+@@ -0,0 +1,30 @@
++import { UserFacingError } from "@executor-js/utils/user-facing-error";
++
++import { callPresentation, MayHaveWritten } from "./call-presentation.ts";
++
++/**
++ * The current access refuses this, and stays refused until a person changes it. Kept apart from
++ * StorageError, which says storage failed and a retry may help, so an app can tell "you may not"
++ * from "we failed" and never retries a refusal or marks it as a failed read. A call that may have
++ * written before the refusal still records it, as StorageError does.
++ */
++export const AccessRefused = /* @__PURE__ */ (() =>
++  UserFacingError.define({
++    tag: "AccessRefused",
++    status: 403,
++    fields: { mayHaveWritten: MayHaveWritten },
++    recorded: () => "The current access does not allow this.",
++    presentation: callPresentation(() => ({
++      title: "Access refused",
++      description: "The current access to this app or its accounts does not allow this.",
++      recovery: {
++        action:
++          "Check who may use this app and the accounts it uses. Copy the fix prompt into your agent to find the missing access.",
++        instructions:
++          "Check the access the failed operation needed: the app's access, each account's link to the app, and the actor's use of each account. Identify the missing grant and the supported way to give it. Do not bypass authorization or change the integration to work around a refusal.",
++      },
++      retryable: false,
++    })),
++  }))();
++/** Parsed AccessRefused failure. */
++export type AccessRefused = typeof AccessRefused.Type;
+diff --git a/packages/sdk/src/contracts/app-data.ts b/packages/sdk/src/contracts/app-data.ts
+index 0f00ba8..9113715 100644
+--- a/packages/sdk/src/contracts/app-data.ts
++++ b/packages/sdk/src/contracts/app-data.ts
+@@ -4,6 +4,7 @@ import { ApiError } from "@executor-js/utils/api-error";
+ import { Context, Schema } from "effect";
+ import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
+ import { AppId, VersionId, Json, StorageError, CredentialsError } from "./shared.ts";
++import { AccessRefused } from "./access-refused.ts";
+ import {
+   AppAccounts,
+   AppNotFound,
+@@ -60,6 +61,7 @@ export type AppDataFailed = typeof AppDataFailed.Type;
+ 
+ const errors = [
+   StorageError,
++  AccessRefused,
+   CredentialsError,
+   AppNotFound,
+   AppNotDeployed,
+diff --git a/packages/sdk/src/contracts/executor.ts b/packages/sdk/src/contracts/executor.ts
+index 54fe7f3..c4fd572 100644
+--- a/packages/sdk/src/contracts/executor.ts
++++ b/packages/sdk/src/contracts/executor.ts
+@@ -1,3 +1,4 @@
++import { type AccessRefused } from "./access-refused.ts";
+ import { AccountTargetsHost, type MachineAccounts } from "./account-target.ts";
+ import { AppCallsHost } from "./app-calls.ts";
+ import { InteractiveHost } from "./interactive-accounts.ts";
+@@ -205,7 +206,7 @@ export interface ResourceLifecycle {
+       };
+     },
+     work: Effect.Effect<A, E, R>,
+-  ) => Effect.Effect<A, E | StorageError, R>;
++  ) => Effect.Effect<A, E | StorageError | AccessRefused, R>;
+   readonly appConnectionAuthorizing?: (input: {
+     readonly app: AppId;
+     readonly owner: OwnerId;
+@@ -278,7 +279,8 @@ export interface ResourceLifecycle {
+    * scopes appears in both and must pass both checks; an actor who can use an account does not
+    * keep an app link to it. App-scope work, such as an app schedule or an app-account webhook, has
+    * no actor and no user accounts. Returns the IDs of the accounts that passed every
+-   * check asked of them; the SDK refuses the others. Fail to refuse the evaluation. It receives
++   * check asked of them; the SDK refuses the others. Fail with AccessRefused to refuse the
++   * evaluation; StorageError says only that storage failed. It receives
+    * each account's ID and owner only: a tool call may run it beside its account read, with the
+    * owner it expects, and uses the result only when the accounts it read match.
+    */
+@@ -286,7 +288,7 @@ export interface ResourceLifecycle {
+     app: { readonly id: AppId; readonly owner: OwnerId },
+     accounts: readonly Pick<Account, "id" | "owner">[],
+     appUses: readonly AppAccountUse[],
+-  ) => Effect.Effect<ReadonlySet<AccountId>, StorageError>;
++  ) => Effect.Effect<ReadonlySet<AccountId>, StorageError | AccessRefused>;
+   /**
+    * Recheck authority to remove what an app registered upstream, such as a webhook registration,
+    * with the accounts it registered with, before acquiring their credentials and again after any
+diff --git a/packages/sdk/src/contracts/schedules.ts b/packages/sdk/src/contracts/schedules.ts
+index 68def9f..a85b72a 100644
+--- a/packages/sdk/src/contracts/schedules.ts
++++ b/packages/sdk/src/contracts/schedules.ts
+@@ -25,6 +25,7 @@ import { AccountId } from "./shared.ts";
+ import { VersionNotFound } from "./version.ts";
+ import { OAuthReconnectRequired, OAuthRenewalFailed } from "./oauth.ts";
+ import { CredentialsError } from "./shared.ts";
++import { AccessRefused } from "./access-refused.ts";
+ import { AppProviderFailed, AppEvaluationFailed, ToolInvocation } from "./tools.ts";
+ 
+ /** Stable configured schedule address, independent of app versions. */
+@@ -215,6 +216,7 @@ export const ScheduleInputs = {
+ /** Live discovery preserves existing account and source failures rather than returning an empty catalog. */
+ export const ScheduleErrors = [
+   StorageError,
++  AccessRefused,
+   RequestInvalid,
+   ScheduleNotFound,
+   ScheduleConflict,
+diff --git a/packages/sdk/src/contracts/skills.ts b/packages/sdk/src/contracts/skills.ts
+index 1a2237b..e24ed26 100644
+--- a/packages/sdk/src/contracts/skills.ts
++++ b/packages/sdk/src/contracts/skills.ts
+@@ -4,6 +4,7 @@ import { Schema } from "effect";
+ import { ApiError } from "@executor-js/utils/api-error";
+ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
+ import { AppId, VersionId, OwnerId, RequestInvalid, StorageError } from "./shared.ts";
++import { AccessRefused } from "./access-refused.ts";
+ import { AccountNotFound } from "./account.ts";
+ import { CredentialsError } from "./shared.ts";
+ import { OAuthReconnectRequired, OAuthRenewalFailed } from "./oauth.ts";
+@@ -117,6 +118,7 @@ export const AppSkillErrors = [
+   AppNotDeployed,
+   VersionNotFound,
+   StorageError,
++  AccessRefused,
+   RequestInvalid,
+   SkillDefinitionInvalid,
+   SkillRevisionChanged,
+diff --git a/packages/sdk/src/contracts/tools.ts b/packages/sdk/src/contracts/tools.ts
+index 00360a5..e91e74c 100644
+--- a/packages/sdk/src/contracts/tools.ts
++++ b/packages/sdk/src/contracts/tools.ts
+@@ -33,6 +33,7 @@ import {
+   type ElicitationHandler,
+ } from "apps/contracts";
+ import { StorageError, CredentialsError, RequestInvalid } from "./shared.ts";
++import { AccessRefused } from "./access-refused.ts";
+ import type { CatalogReadOptions } from "./declarations.ts";
+ import type { Executor } from "./executor.ts";
+ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
+@@ -1594,8 +1595,8 @@ export type ToolPolicyFailed = typeof ToolPolicyFailed.Type;
+ 
+ /**
+  * Every error a failed tool call reports to its caller once the call reached the app's code,
+- * including a failure of Executor's own storage after it. Each records `mayHaveWritten` for a call
+- * that may have written, and presents it through `callPresentation`.
++ * including a failure of Executor's own storage or a refusal after it. Each records
++ * `mayHaveWritten` for a call that may have written, and presents it through `callPresentation`.
+  */
+ export const CallFailure = /* @__PURE__ */ (() =>
+   Schema.Union([
+@@ -1610,6 +1611,7 @@ export const CallFailure = /* @__PURE__ */ (() =>
+     ToolApprovalRequired,
+     ToolPolicyFailed,
+     StorageError,
++    AccessRefused,
+     CredentialsError,
+   ]))();
+ export type CallFailure = typeof CallFailure.Type;
+@@ -1642,6 +1644,7 @@ export const callFailurePresentation = (failure: CallFailure): ErrorPresentation
+       ToolElicitationFailed: presented,
+       ToolBlocked: presented,
+       StorageError: presented,
++      AccessRefused: presented,
+       CredentialsError: presented,
+     }),
+   );
+@@ -1734,6 +1737,7 @@ const toolCallErrors = [
+   AccountDeviceOffline,
+   AccountExecutionUnavailable,
+   StorageError,
++  AccessRefused,
+   CredentialsError,
+   AppNotFound,
+   AppNotDeployed,
+@@ -1886,6 +1890,7 @@ export const ToolsGroup = /* @__PURE__ */ (() =>
+         success: ToolPage,
+         error: [
+           StorageError,
++          AccessRefused,
+           CredentialsError,
+           AppNotFound,
+           AppNotDeployed,
+@@ -1913,6 +1918,7 @@ export const ToolsGroup = /* @__PURE__ */ (() =>
+         success: ToolIndex,
+         error: [
+           StorageError,
++          AccessRefused,
+           CredentialsError,
+           AppNotFound,
+           AppNotDeployed,
+@@ -1940,6 +1946,7 @@ export const ToolsGroup = /* @__PURE__ */ (() =>
+         success: Tool,
+         error: [
+           StorageError,
++          AccessRefused,
+           CredentialsError,
+           AppNotFound,
+           AppNotDeployed,
+diff --git a/packages/sdk/src/contracts/webhooks.ts b/packages/sdk/src/contracts/webhooks.ts
+index bd0eddb..9da9dc1 100644
+--- a/packages/sdk/src/contracts/webhooks.ts
++++ b/packages/sdk/src/contracts/webhooks.ts
+@@ -1,6 +1,7 @@
+ import { withLegacyKeys } from "@executor-js/utils/legacy-keys";
+ import { ApiError } from "@executor-js/utils/api-error";
+ import { AppProviderFailed } from "./tools.ts";
++import { AccessRefused } from "./access-refused.ts";
+ /** Durable, account-bound webhook subscriptions. Products authorize management; callbacks authenticate in app code. */
+ import { Schema, type Effect } from "effect";
+ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
+@@ -122,6 +123,7 @@ export type WebhookFailed = typeof WebhookFailed.Type;
+ export const WebhookErrors = [
+   AppProviderFailed,
+   StorageError,
++  AccessRefused,
+   CredentialsError,
+   RequestInvalid,
+   AppNotFound,
+diff --git a/packages/sdk/src/contracts/workflows.ts b/packages/sdk/src/contracts/workflows.ts
+index 3aef147..3a61106 100644
+--- a/packages/sdk/src/contracts/workflows.ts
++++ b/packages/sdk/src/contracts/workflows.ts
+@@ -13,6 +13,7 @@ import {
+   WorkflowValue,
+ } from "apps/contracts";
+ import { AppId, StorageError, CredentialsError, RequestInvalid } from "./shared.ts";
++import { AccessRefused } from "./access-refused.ts";
+ import {
+   AppAccounts,
+   AppAccountsQuery,
+@@ -77,6 +78,7 @@ export const ListWorkflowRuns = /* @__PURE__ */ (() =>
+ /** Expected failures remain safe and typed at every serving boundary. */
+ export const WorkflowErrors = [
+   StorageError,
++  AccessRefused,
+   CredentialsError,
+   RequestInvalid,
+   AppNotFound,
+diff --git a/packages/sdk/src/core.ts b/packages/sdk/src/core.ts
+index 96978e9..52c9d58 100644
+--- a/packages/sdk/src/core.ts
++++ b/packages/sdk/src/core.ts
+@@ -85,6 +85,7 @@ export {
+ export * from "./contracts/account-read.ts";
+ 
+ export * from "./contracts/selected-account-read.ts";
++export * from "./contracts/access-refused.ts";
+ export { observationDeadline } from "./implementation/account-observation-state.ts";
+ 
+ export { withSelectionReadFacts } from "./implementation/selection-read-facts.ts";
+diff --git a/packages/sdk/src/implementation/account-health.ts b/packages/sdk/src/implementation/account-health.ts
+index 06c431b..19c29bb 100644
+--- a/packages/sdk/src/implementation/account-health.ts
++++ b/packages/sdk/src/implementation/account-health.ts
+@@ -436,7 +436,10 @@ export const makeAccountHealth = (
+         // Renew once when the service refused the credentials, as tool calls do. Secrets accounts
+         // and grants without a refresh token return the same fields, so there is nothing to retry.
+         const fields = Redacted.value(credential.fields);
+-        const renewed = yield* oauth.renewRejected({ kind: "check" }, account, definition, fields);
++        const renewed = yield* oauth
++          .renewRejected({ kind: "check" }, account, definition, fields)
++          // A refusal is the storage failure an account check has always reported to its caller.
++          .pipe(Effect.catchTag("AccountUseRefused", () => Effect.fail(new StorageError())));
+         if (sameFields(Redacted.value(renewed.fields), fields)) return yield* Effect.fail(refused);
+         return yield* attempt(renewed);
+       }).pipe(Effect.timeout(checkMillis), Effect.result);
+diff --git a/packages/sdk/src/implementation/account-targets.ts b/packages/sdk/src/implementation/account-targets.ts
+index 592cd70..cc0f94c 100644
+--- a/packages/sdk/src/implementation/account-targets.ts
++++ b/packages/sdk/src/implementation/account-targets.ts
+@@ -9,6 +9,7 @@ import {
+   type MachineAccounts,
+ } from "../contracts/account-target.ts";
+ import { StorageError, type AccountId, type OwnerId } from "../contracts/shared.ts";
++import type { AccessRefused } from "../contracts/access-refused.ts";
+ import { storedAccount } from "./accounts.ts";
+ import { query, transaction, type Query } from "./database.ts";
+ import { decodeAccountTarget, type AccountTargetRead } from "./account-target-read.ts";
+@@ -201,7 +202,7 @@ export const makeAccountTargets = (db: Query, host: MachineAccounts | undefined)
+       readonly owner: OwnerId;
+       readonly credentialGeneration: number;
+     }[];
+-    readonly authorize: Effect.Effect<void, StorageError>;
++    readonly authorize: Effect.Effect<void, StorageError | AccessRefused>;
+     readonly reads?: readonly AccountTargetRead[];
+   }) =>
+     Effect.gen(function* () {
+diff --git a/packages/sdk/src/implementation/app-calls.ts b/packages/sdk/src/implementation/app-calls.ts
+index 29cd12a..5da01d8 100644
+--- a/packages/sdk/src/implementation/app-calls.ts
++++ b/packages/sdk/src/implementation/app-calls.ts
+@@ -6,13 +6,25 @@ import { UserFacingError } from "@executor-js/utils/user-facing-error";
+ import { Validator } from "@cfworker/json-schema";
+ import { Context, Effect, Schema, type Crypto } from "effect";
+ import { AppCallCommand, AppCallFailed, AppDependency, type AppCallHost } from "apps/contracts";
+-import { AppId, BuildId, ToolName, type Json } from "../contracts/shared.ts";
++import { AppId, BuildId, StorageError, ToolName, type Json } from "../contracts/shared.ts";
++import { ToolCallFailed } from "../contracts/tools.ts";
+ import { CurrentActor, type Executor, type ResourceLifecycle } from "../contracts/executor.ts";
+ import { storedApp, storedVersion } from "./apps.ts";
+ import type { AppCallHooks, AppCallWorkflowIdentity } from "../contracts/app-calls.ts";
+ import type { Query } from "./database.ts";
+ import type { makeAppConnections } from "./app-connections.ts";
+ const AppCallDepth = Context.Reference<number>("executor/AppCallDepth", { defaultValue: () => 0 });
++/**
++ * A query's failure that says nothing about access: storage failed, or the account read the
++ * target's tool rests on failed. The caller may report it and read again. Every other failure,
++ * a refusal above all, stays one. A call that may write keeps its own outcomes.
++ */
++const unknownQueryOutcome = (error: unknown) =>
++  Schema.is(StorageError)(error) ||
++  (Schema.is(ToolCallFailed)(error) &&
++    error.failure?.source === "app" &&
++    error.failure.errorName === "SelectedAccountReadFailed" &&
++    error.failure.fields?.reason === "failed");
+ export const makeAppCalls = (options: {
+   readonly db: Query;
+   readonly crypto: Crypto.Crypto;
+@@ -203,15 +215,17 @@ export const makeAppCalls = (options: {
+       Effect.mapError((error) =>
+         Schema.is(AppCallFailed)(error)
+           ? error
+-          : new AppCallFailed({
+-              retryable: false,
+-              reason:
+-                UserFacingError.is(error) &&
+-                error.code === "AccountDeviceOffline" &&
+-                !("mayHaveWritten" in error)
+-                  ? "device_offline"
+-                  : "denied",
+-            }),
++          : raw.kind === "query" && unknownQueryOutcome(error)
++            ? new AppCallFailed({ retryable: false, reason: "outcome_unknown" })
++            : new AppCallFailed({
++                retryable: false,
++                reason:
++                  UserFacingError.is(error) &&
++                  error.code === "AccountDeviceOffline" &&
++                  !("mayHaveWritten" in error)
++                    ? "device_offline"
++                    : "denied",
++              }),
+       ),
+     );
+   const forInvocation = (identity: {
+diff --git a/packages/sdk/src/implementation/create.ts b/packages/sdk/src/implementation/create.ts
+index 8b0cad6..8b0b8f2 100644
+--- a/packages/sdk/src/implementation/create.ts
++++ b/packages/sdk/src/implementation/create.ts
+@@ -71,6 +71,7 @@ import {
+   NotImplemented,
+   StorageError,
+ } from "../contracts/shared.ts";
++import { AccessRefused } from "../contracts/access-refused.ts";
+ import { makeWebhooks } from "./webhooks.ts";
+ import { makeAppData } from "./app-storage.ts";
+ import { makeInteractiveAccounts } from "./interactive-accounts.ts";
+@@ -548,6 +549,8 @@ export const createExecutor = (
+           })),
+           Effect.catch((error) => {
+             if (Schema.is(StorageError)(error)) return Effect.fail(error);
++            // A refused caller can't tell whether the tools load; the check stops as it always has.
++            if (Schema.is(AccessRefused)(error)) return Effect.fail(new StorageError());
+             const reason = toolsFailure(error);
+             return Effect.succeed(reason === undefined ? undefined : { reason });
+           }),
+diff --git a/packages/sdk/src/implementation/declarations.ts b/packages/sdk/src/implementation/declarations.ts
+index e1c4c77..9b465f0 100644
+--- a/packages/sdk/src/implementation/declarations.ts
++++ b/packages/sdk/src/implementation/declarations.ts
+@@ -16,6 +16,7 @@ import {
+ } from "../contracts/declarations.ts";
+ import type { ResourceLifecycle } from "../contracts/executor.ts";
+ import { type AccountId, StorageError } from "../contracts/shared.ts";
++import { AccessRefused } from "../contracts/access-refused.ts";
+ import type { makeOAuth } from "./oauth.ts";
+ import { makeHandoff } from "./handoff.ts";
+ import { resolve, type InvocationSnapshot } from "./tools.ts";
+@@ -143,7 +144,7 @@ export const makeDeclarations = (options: {
+       const permitted = (allowed: ReadonlySet<AccountId>) =>
+         accounts.every((account) => allowed.has(account.id))
+           ? Effect.void
+-          : Effect.fail(new StorageError());
++          : Effect.fail(new AccessRefused());
+       // The actor's use of the app and of every account is one read, alongside the grant checks.
+       yield* Effect.all(
+         [
+diff --git a/packages/sdk/src/implementation/interactive-check.ts b/packages/sdk/src/implementation/interactive-check.ts
+index ba089b3..439bc29 100644
+--- a/packages/sdk/src/implementation/interactive-check.ts
++++ b/packages/sdk/src/implementation/interactive-check.ts
+@@ -40,7 +40,10 @@ export const checkInteractiveAccount = (
+       accounts,
+       connecting: acquired.slot,
+     });
+-    const context = yield* resolve(state, resolveAccount);
++    const context = yield* resolve(state, resolveAccount).pipe(
++      // A refusal is the caller's, as a storage failure is: a check never records it on the account.
++      Effect.catchTag("AccessRefused", () => Effect.fail(new StorageError())),
++    );
+     const result = yield* runtime.connect({
+       ...context,
+       app,
+diff --git a/packages/sdk/src/implementation/oauth.ts b/packages/sdk/src/implementation/oauth.ts
+index 163d91b..f789333 100644
+--- a/packages/sdk/src/implementation/oauth.ts
++++ b/packages/sdk/src/implementation/oauth.ts
+@@ -3663,7 +3663,7 @@ export const makeOAuth = (
+       : lifecycle.accountsResolving(Arr.map(accounts, accountMetadata));
+   /** Fail unless the product still authorizes every one of `accounts` in `current`. */
+   const enforced = (
+-    current: Effect.Effect<ReadonlySet<AccountId> | undefined, StorageError>,
++    current: Effect.Effect<ReadonlySet<AccountId> | undefined, StorageError | AccountUseRefused>,
+     accounts: readonly StoredAccount[],
+   ) =>
+     Effect.flatMap(current, (allowed) =>
+@@ -3767,11 +3767,14 @@ export const makeOAuth = (
+     use: CredentialUse,
+     accounts: readonly StoredAccount[],
+     appUses: ReadonlyArray<AppAccountUse> = [],
+-  ): Effect.Effect<ReadonlySet<AccountId> | undefined, StorageError> =>
++  ): Effect.Effect<ReadonlySet<AccountId> | undefined, StorageError | AccountUseRefused> =>
+     lifecycle === undefined
+       ? Effect.succeed(undefined)
+       : use.kind === "run"
+-        ? lifecycle.appResolving(use.app, accounts, appUses)
++        ? lifecycle
++            .appResolving(use.app, accounts, appUses)
++            // A refused evaluation refuses every account in it, as a refused account does.
++            .pipe(Effect.catchTag("AccessRefused", () => Effect.fail(new AccountUseRefused())))
+         : use.kind === "removal"
+           ? accounts.length === 0 && appUses.length === 0
+             ? Effect.succeed(undefined)
+@@ -3823,10 +3826,10 @@ export const makeOAuth = (
+         readonly provider: ProviderDefinition;
+       } & AccountUses
+     >,
+-    authority: Effect.Effect<ReadonlySet<AccountId> | undefined, StorageError> = selectionAuthority(
+-      use,
+-      selected,
+-    ),
++    authority: Effect.Effect<
++      ReadonlySet<AccountId> | undefined,
++      StorageError | AccountUseRefused
++    > = selectionAuthority(use, selected),
+     discovery = false,
+   ) =>
+     Effect.flatMap(authority, (checked) =>
+@@ -3918,11 +3921,9 @@ export const makeOAuth = (
+     ],
+   ) => {
+     const recheck = selectionAuthorized(use, selection);
++    // A refused use stays `AccountUseRefused`: each caller says what it means to its own caller.
+     return Effect.flatMap(recheck, () =>
+       resolveAuthorized(account, provider, undefined, { contested: false }, rejected, recheck),
+-    ).pipe(
+-      // A refusal is the storage failure callers that do not distinguish it have always seen.
+-      Effect.catchTag("AccountUseRefused", () => Effect.fail(new StorageError())),
+     );
+   };
+   /**
+diff --git a/packages/sdk/src/implementation/selected-account-read.ts b/packages/sdk/src/implementation/selected-account-read.ts
+index 5fa092c..b6f620b 100644
+--- a/packages/sdk/src/implementation/selected-account-read.ts
++++ b/packages/sdk/src/implementation/selected-account-read.ts
+@@ -45,6 +45,8 @@ export const selectedAccountRead =
+       const selected = selection?.accounts.find((account) => account.id === command.account);
+       if (selected === undefined)
+         return yield* new SelectedAccountReadFailed({ reason: "invalid_input", retryable: false });
++      const stale = new SelectedAccountReadFailed({ reason: "stale", retryable: false });
++      const failed = new SelectedAccountReadFailed({ reason: "failed", retryable: false });
+       const protectedCall = yield* AppCallProtection;
+       const parents = yield* SelectedAccountReadParents;
+       const check = Effect.gen(function* () {
+@@ -98,7 +100,21 @@ export const selectedAccountRead =
+           yield* recheckAppCallAuthority({ db, connections }, call);
+       }).pipe(
+         Effect.provideService(CurrentActor, state.actor),
+-        Effect.mapError(() => new SelectedAccountReadFailed({ reason: "stale", retryable: false })),
++        // Only a storage fault is a failed read, which an app may report and read again. A refusal,
++        // a parent call's recheck, and an app, version or account that moved stay stale: they last
++        // until a person or the selection changes, so reading again cannot help. Each tag is named,
++        // so a new one is a type error here rather than a guess.
++        Effect.catchTags({
++          StorageError: () => Effect.fail(failed),
++          AccessRefused: () => Effect.fail(stale),
++          AppCallFailed: () => Effect.fail(stale),
++          AppNotFound: () => Effect.fail(stale),
++          AppNotDeployed: () => Effect.fail(stale),
++          VersionNotFound: () => Effect.fail(stale),
++          AccountNotFound: () => Effect.fail(stale),
++          AccountRequired: () => Effect.fail(stale),
++          AccountSelectionInvalid: () => Effect.fail(stale),
++        }),
+       );
+       yield* check;
+       const inspect = yield* SelectedAccountInspection;
+diff --git a/packages/sdk/src/implementation/tools.ts b/packages/sdk/src/implementation/tools.ts
+index 59f17a7..d6d681e 100644
+--- a/packages/sdk/src/implementation/tools.ts
++++ b/packages/sdk/src/implementation/tools.ts
+@@ -119,6 +119,7 @@ import { makeToolApprovals } from "./tool-approvals.ts";
+ import { gotApp, storedVersion } from "./apps.ts";
+ import { database, query, type Query } from "./database.ts";
+ import type { OwnerId } from "../contracts/shared.ts";
++import { AccessRefused } from "../contracts/access-refused.ts";
+ import { invocationAccounts } from "./linked-accounts.ts";
+ import {
+   accountAuthority,
+@@ -248,7 +249,7 @@ export interface RecheckAhead {
+    * `ResourceLifecycle.appResolving`.
+    */
+   readonly appUses: readonly AppAccountUse[];
+-  readonly result: Exit.Exit<ReadonlySet<AccountId>, StorageError>;
++  readonly result: Exit.Exit<ReadonlySet<AccountId>, StorageError | AccessRefused>;
+ }
+ 
+ /**
+@@ -421,7 +422,7 @@ const appAccountReconnect =
+ /**
+  * Resolve current credentials, to run the app, without holding a database transaction open. It
+  * rechecks the actor's app access. `ahead` stands in for the app recheck only when it succeeded,
+- * for the app, actor and accounts this state holds. A refused account use is a `StorageError`.
++ * for the app, actor and accounts this state holds. A refused account use is `AccessRefused`.
+  */
+ export const resolve = (
+   state: Effect.Success<ReturnType<typeof snapshot>>,
+@@ -429,7 +430,7 @@ export const resolve = (
+   ahead?: RecheckAhead,
+ ) =>
+   resolveFor(state, resolveAccount, "run", ahead).pipe(
+-    Effect.catchTag("AccountUseRefused", () => Effect.fail(new StorageError())),
++    Effect.catchTag("AccountUseRefused", () => Effect.fail(new AccessRefused())),
+   );
+ 
+ /** Keep healthy dependencies while another slot connects, without passing failed bindings to it. */
+@@ -476,7 +477,7 @@ function resolveFor(
+       ahead !== undefined &&
+       Exit.isSuccess(ahead.result) &&
+       recheckedFor(ahead, state, user, appUses)
+-        ? resolveAccount({ kind: "run", app }, selected, ahead.result)
++        ? resolveAccount({ kind: "run", app }, selected, Effect.succeed(ahead.result.value))
+         : // Discovery's per-account result already rechecks the whole selection's authority.
+           // Connecting consumes its failures here; none reaches the app runtime.
+           resolveAccount({ kind: use, app }, selected, undefined, connecting !== undefined)
+@@ -594,7 +595,10 @@ const renewRefused = (
+         usedFields,
+         selection,
+       )
+-      .pipe(Effect.mapError(appAccountReconnect(selection)));
++      .pipe(
++        Effect.catchTag("AccountUseRefused", () => Effect.fail(new AccessRefused())),
++        Effect.mapError(appAccountReconnect(selection)),
++      );
+     if (sameFields(Redacted.value(renewed.fields), usedFields)) return undefined;
+     yield* Effect.annotateCurrentSpan("executor.account.credentials_renewed", accountId);
+     // Rebuilt from the renewed credential itself, so whether it is managed is whatever the
+@@ -786,6 +790,7 @@ const callFailure =
+             ToolApprovalRequired: (failure) => mayHaveWritten(ToolApprovalRequired, failure),
+             ToolPolicyFailed: (failure) => mayHaveWritten(ToolPolicyFailed, failure),
+             StorageError: (failure) => mayHaveWritten(StorageError, failure),
++            AccessRefused: (failure) => mayHaveWritten(AccessRefused, failure),
+             CredentialsError: (failure) => mayHaveWritten(CredentialsError, failure),
+           }),
+         );
+@@ -861,6 +866,9 @@ export const makeTools = (
+   /** Renew an account the service refused without repeating what it refused; undefined when none was. */
+   const renewOnce = (state: InvocationSnapshot, context: InvocationContext, error: unknown) =>
+     renewRefused(oauth, clients, sitePolicy, state, context, error).pipe(
++      // A call that may write reports its renewal as it always has: a refused renewal is a
++      // StorageError there, since its recorded renewal failure has no refusal.
++      Effect.catchTag("AccessRefused", () => Effect.fail(new StorageError())),
+       Effect.result,
+       Effect.map((renewed): Renewal | undefined =>
+         Result.isFailure(renewed)
+@@ -1721,7 +1729,7 @@ export const makeTools = (
+                 authority.app,
+               );
+               if (!distinctSelection(state).every(({ account }) => allowed.has(account.id)))
+-                return yield* new StorageError();
++                return yield* new AccessRefused();
+             }),
+           }) ?? Effect.void
+         );
