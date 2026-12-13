@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 
 from .home_peer import pipe_local, pipe_peer
-from .home_peer_wire import PeerRefused, PeerWire
+from .home_peer_wire import PeerRefused, PeerWire, forwarding
 
 ROUTE_HOST = "route-peer.internal"
 ROUTE_PORT = 20990
@@ -41,7 +41,7 @@ class RouteWire(PeerWire):
 
     @classmethod
     def open(cls, route_id: str, host: str = ROUTE_HOST, port: int = 80) -> "RouteWire":
-        connection = socket.create_connection((host, port), timeout=10)
+        connection = forwarding(socket.create_connection((host, port), timeout=10))
         wire = cls(connection)
         try:
             nonce = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -200,6 +200,7 @@ class RoutePeers:
     def serve(self, client: socket.socket) -> None:
         local = remote = relayed = None
         try:
+            forwarding(client)
             client.settimeout(HANDSHAKE_SECONDS)
             route_id = authenticate(client)
             command, request = read_connect(client)
