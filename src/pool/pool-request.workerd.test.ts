@@ -132,8 +132,8 @@ test("real workerd records one wide event per pool request with the time spent a
   assert.equal(first.boot, "11111111-1111-4111-8111-111111111111");
   assert.match(String(first.traceId), /^[0-9a-f]{32}$/);
 
-  // The key lookup held the request in the Worker; the runtime held it before its first byte.
-  assert.ok(Number(first.workerMs) >= 25, `workerMs ${first.workerMs}`);
+  // The runtime held the request before its first byte. (Where the key lookup's time lands is
+  // checked below, against the lookup's own marks.)
   assert.ok(Number(first.firstByteMs) >= 35, `firstByteMs ${first.firstByteMs}`);
   // Without model history nothing reads the body, so no stream time is claimed.
   assert.equal(first.streamMs, undefined);
@@ -173,7 +173,7 @@ test("real workerd records one wide event per pool request with the time spent a
   const [lookupStart, lookupEnd] = marks.lookups[0]!;
   const [firstReceived, firstCalled] = hop(first.traceId, "pool.worker");
   assert.ok(
-    firstReceived <= lookupStart && lookupEnd <= firstCalled,
+    firstReceived <= lookupStart && lookupStart < lookupEnd && lookupEnd <= firstCalled,
     `lookup ${lookupStart}-${lookupEnd} outside the Worker hop ${firstReceived}-${firstCalled}`,
   );
   // The second call's queue ends exactly where the object's handler began, and on the object's
