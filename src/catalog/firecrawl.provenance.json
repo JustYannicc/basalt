@@ -2,8 +2,8 @@
   "package": "@executor.sh/firecrawl",
   "publishedUrl": "https://catalog.executor.sh/apps/firecrawl.json",
   "publishedSha256": "0be68fcd08e0bf43c19405771b86c475a047e00c0160f373be6228310fe85ca5",
-  "carriedSha256": "6bbbdcb62d16e556a2ecb6abff044b14d59efec99def57b28ea709c63b48b6a6",
-  "patchSha256": "bd434d9decf07b0ea2cf1719a7d7298c22b923eb52a10a5ccae6c53a2c73f29d",
+  "carriedSha256": "0bd75eb30c7674f5bd6ac255f54cfcb5031280019be9fe21c68ab263401fe1ab",
+  "patchSha256": "e09fe419c18654c737382897c32442ec90808575367a85cdb66ea89b60f6d6fc",
   "license": "Not declared in the published package",
   "contribution": {
     "state": "POST reads classed as queries by operationId, retained as a replayable patch; publication not claimed"

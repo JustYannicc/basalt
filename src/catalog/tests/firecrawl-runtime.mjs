@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Effect } from "effect";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -77,6 +78,8 @@ try {
     }
     const byId = Object.fromEntries(tools.map((tool) => [tool.operationId, tool]));
     const reads = [
+      { dismissCookies: false, dismissPopups: false },
+      { formats: [{ type: "images", enrich: ["dimensions", "classification"] }] },
       { url: "https://example.com", formats: ["markdown", { type: "json" }] },
       { url: "https://example.com", headers: { cookie: "synthetic" }, lockdown: false },
       {
@@ -86,6 +89,8 @@ try {
       { url: "https://example.com", profile: { name: "reader", saveChanges: false } },
     ];
     const actsOrPersists = [
+      { dismissCookies: true },
+      { dismissPopups: true },
       { url: "https://example.com", actions: [{ type: "click", selector: "#submit" }] },
       { url: "https://example.com", actions: [{ type: "write", text: "synthetic" }] },
       { url: "https://example.com", actions: [{ type: "executeJavascript", script: "1" }] },
@@ -108,6 +113,76 @@ try {
         "user-approval",
         JSON.stringify(options),
       );
+    }
+    // A stale schema or a direct caller cannot turn a read into temporary image hosting.
+    for (const extra of [{}, { dismissCookies: true }]) {
+      const options = {
+        ...extra,
+        formats: ["markdown", { type: "images", enrich: ["dimensions", "file"] }],
+      };
+      assert.equal(await decide(byId.scrapeAndExtractFromUrl, { body: options }), "denied");
+      const search = { body: { query: "synthetic", scrapeOptions: options } };
+      assert.equal(await decide(byId.searchAndScrape, search), "denied");
+    }
+    // Compile the shared format union through the actual loader. A batch mutation still has
+    // the original choice, but the two read schemas offer only the metadata enrichments.
+    const { readSchemaCache } = await load(join(directory, "read-schema.ts"));
+    const { liveOpenapiRouter } = await load(join(framework, "implementation/openapi-source.ts"));
+    const { nativeRouter } = await load(join(framework, "implementation/router.ts"));
+    const definition = JSON.parse(document);
+    const enrich = {
+      type: "array",
+      items: { type: "string", enum: ["dimensions", "classification", "file"] },
+    };
+    definition.components.schemas = {
+      Formats: {
+        type: "array",
+        items: {
+          oneOf: [{ type: "string" }, { type: "object", properties: { enrich } }],
+        },
+      },
+      ScrapeOptions: {
+        type: "object",
+        properties: { formats: { $ref: "#/components/schemas/Formats" } },
+      },
+    };
+    const ref = { allOf: [{ $ref: "#/components/schemas/ScrapeOptions" }] };
+    for (const path of ["/scrape", "/search", "/batch/scrape"]) {
+      const media = definition.paths[path].post.requestBody.content["application/json"];
+      media.schema =
+        path === "/search" ? { type: "object", properties: { scrapeOptions: ref } } : ref;
+    }
+    const parts = new Map();
+    const cache = {
+      get: async ({ load }) =>
+        load({
+          cache,
+          signal: new AbortController().signal,
+          fetch: async (url) => {
+            assert.equal(String(url), options.source.url);
+            return Response.json(definition);
+          },
+        }),
+      read: async (key) => parts.get(JSON.stringify(key)),
+      readMany: async (keys) => keys.map((key) => parts.get(JSON.stringify(key))),
+      write: async (entries) => {
+        for (const { key, value } of entries) parts.set(JSON.stringify(key), value);
+      },
+    };
+    const router = nativeRouter(
+      liveOpenapiRouter({
+        ...options,
+        cache: readSchemaCache(cache),
+        account: { id: "fixture", method: "apiKey", fields: { token: "fixture" } },
+      }),
+    );
+    const listing = await Effect.runPromise(router.list());
+    for (const id of ["scrapeAndExtractFromUrl", "searchAndScrape", "scrapeAndExtractFromUrls"]) {
+      const { inputSchema } = listing.find((entry) => entry.name === byId[id].name);
+      const schema = JSON.stringify(inputSchema);
+      assert.match(schema, /"dimensions"/);
+      assert.match(schema, /"classification"/);
+      assert.equal(schema.includes('"file"'), id === "scrapeAndExtractFromUrls", id);
     }
     // Kinds are keyed by operationId and colliding tool names get longer, so a copy of a reviewed
     // read on another path is a query named scraping.scrapeAndExtractFromUrlExecute. Nobody

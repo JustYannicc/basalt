@@ -1,19 +1,22 @@
 --- a/README.md
 +++ b/README.md
-@@ -2,7 +2,7 @@
+@@ -2,7 +2,9 @@
  
  Web scraping and data extraction for agents: scrape, crawl, map and search the web, batch scrape, extract structured data, run Firecrawl agents and interactive browser sessions, manage monitors, and read team credit and token usage.
  
 -**Interface:** OpenAPI. Firecrawl's official v2 API document, https://docs.firecrawl.dev/api-reference/v2-openapi.json, served against https://api.firecrawl.dev/v2. Tools are generated live from it. Every mutation (POST, PUT, DELETE) asks for approval.
 +**Interface:** OpenAPI. Firecrawl's official v2 API document, https://docs.firecrawl.dev/api-reference/v2-openapi.json, served against https://api.firecrawl.dev/v2. Tools are generated live from it. Scrape, search, map, the developer and government index searches and the crawl-parameter preview are reads that Firecrawl models as POST; they are queries and run without approval, though scrapes and searches spend credits. A scrape or search still asks when its options can act on a site or persist state: browser actions other than wait, screenshot, scroll, scrape and pdf, change tracking, a browser profile that saves changes, or Alexandria provider tools. Every other POST, PUT, PATCH and DELETE (crawls, batch scrapes, extracts, agents, monitors, interactive browser sessions, file parsing, the support agent, feedback and settings) is a mutation and asks for approval.
++
++**Scrape and search options reviewed 2026-12-22** against the [Firecrawl v2 OpenAPI document](https://docs.firecrawl.dev/api-reference/v2-openapi.json). Enabling `dismissCookies` or `dismissPopups` asks for approval because Firecrawl may interact with a consent banner or dialog. Image enrichment allows `dimensions` and `classification`. The catalog excludes and denies `file` because Firecrawl hosts copies at signed URLs for 24 hours.
  
  **Auth:** API key. Create one in the Firecrawl dashboard at https://www.firecrawl.dev/app/api-keys (linked from the docs' introduction); it is sent as a bearer token. Firecrawl does publish OAuth metadata (https://www.firecrawl.dev/.well-known/oauth-authorization-server and /.well-known/oauth-protected-resource: public client, PKCE S256, dynamic client registration at /api/oauth/register, scopes firecrawl:global and offline_access, resource https://api.firecrawl.dev/), but OAuth is withheld: its auth.md page does not describe a standard OAuth flow, the other sources list only API keys, and it could not be verified here that an issued fco_ token works against api.firecrawl.dev/v2 or that Executor's connect flow can obtain a dynamically registered client. Revisit once that can be tested end to end.
  
 --- /dev/null
 +++ b/approvals.ts
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,69 @@
 +import { always } from "apps/operations/approval";
 +import { options } from "./openapi.js";
++import { imageDetails } from "./read-schema.js";
 +
 +// Browser actions that only read the page. Any other action (click, write, press,
 +// executeJavascript) can act on the target site, for example as a signed-in user.
@@ -22,10 +25,26 @@
 +const record = (value: unknown): Record<string, unknown> | undefined =>
 +  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
 +
++// Denial takes precedence over approval, including calls made with older generated schemas.
++const unsupportedEnrichment = (value: unknown): boolean => {
++  const formats = record(value)?.formats;
++  return (
++    Array.isArray(formats) &&
++    formats.some((format) => {
++      const enrich = record(format)?.enrich;
++      return (
++        enrich !== undefined &&
++        (!Array.isArray(enrich) || enrich.some((item) => !imageDetails.includes(item)))
++      );
++    })
++  );
++};
++
 +/** Scrape options that can act on a site or persist state, so the read is not side-effect free. */
 +const actsOrPersists = (value: unknown): boolean => {
 +  const options = record(value);
 +  if (options === undefined) return false;
++  if (options.dismissCookies === true || options.dismissPopups === true) return true;
 +  const actions = Array.isArray(options.actions) ? options.actions : [];
 +  if (actions.some((action) => !passiveActions.has(String(record(action)?.type)))) return true;
 +  const formats = Array.isArray(options.formats) ? options.formats : [];
@@ -57,6 +76,8 @@
 +  if (!sideEffectReads.has(leaf)) return undefined;
 +  return ({ toolInput }: { readonly toolInput: unknown }) => {
 +    const body = record(record(toolInput)?.body);
++    if (unsupportedEnrichment(body) || unsupportedEnrichment(body?.scrapeOptions))
++      return "denied" as const;
 +    return actsOrPersists(body) || actsOrPersists(body?.scrapeOptions)
 +      ? ("user-approval" as const)
 +      : ("approved" as const);
@@ -64,7 +85,7 @@
 +};
 --- a/index.ts
 +++ b/index.ts
-@@ -9,8 +9,8 @@ import {
+@@ -9,10 +9,11 @@ import {
    string,
    withApprovals,
  } from "apps";
@@ -73,18 +94,22 @@
 +import { approvalFor } from "./approvals.js";
  import { icons } from "./icon.js";
  import { options } from "./openapi.js";
++import { readSchemaCache } from "./read-schema.js";
  
-@@ -39,9 +39,7 @@ export default defineApp(
+ const firecrawl = defineProvider({
+   name: "Firecrawl",
+@@ -39,8 +40,9 @@ export default defineApp(
        await accountRouter(
          user?.accounts.firecrawl ?? [],
          (account) =>
 -          withApprovals(liveOpenapiRouter({ ...options, cache, fetch, signal, account }), (tool) =>
 -            tool.kind === "mutation" ? always() : undefined,
--          ),
-+          withApprovals(liveOpenapiRouter({ ...options, cache, fetch, signal, account }), approvalFor),
++          withApprovals(
++            liveOpenapiRouter({ ...options, cache: readSchemaCache(cache), fetch, signal, account }),
++            approvalFor,
+           ),
          { signal },
        ),
-       {
 --- a/openapi.ts
 +++ b/openapi.ts
 @@ -6,4 +6,16 @@ export const options = {
@@ -115,3 +140,106 @@
    },
    "executor": {
      "title": "Firecrawl"
+--- /dev/null
++++ b/read-schema.ts
+@@ -0,0 +1,100 @@
++import type { AppCache, CacheGetOptions } from "apps";
++import { options } from "./openapi.js";
++
++export const imageDetails = ["dimensions", "classification"];
++
++function object(value: unknown): Record<string, unknown> {
++  if (!value || typeof value !== "object" || Array.isArray(value))
++    throw new Error("Unexpected Firecrawl OpenAPI schema.");
++  return value as Record<string, unknown>;
++}
++
++// The SDK's static patches cannot select a variant inside oneOf. Give only the two reads a
++// narrower ScrapeOptions schema. Batch and crawl mutations keep the vendor's original definition.
++function restrictImages(document: unknown) {
++  const root = object(document);
++  const schemas = object(object(root.components).schemas);
++  const formats = structuredClone(object(schemas.Formats));
++  const variants = object(formats.items).oneOf;
++  if (!Array.isArray(variants)) throw new Error("Expected Firecrawl format variants.");
++  for (const variant of variants) {
++    const properties = object(variant).properties;
++    if (!properties || !Object.hasOwn(properties, "enrich")) continue;
++    const enrich = object(object(properties).enrich);
++    const items = object(enrich.items);
++    if (!Array.isArray(items.enum)) throw new Error("Expected Firecrawl image enrichments.");
++    items.enum = items.enum.filter((item) => imageDetails.includes(item));
++    enrich.description = "Include image dimensions or classification in imageDetails.";
++  }
++  const scrape = structuredClone(object(schemas.ScrapeOptions));
++  object(scrape.properties).formats = formats;
++  const paths = object(root.paths);
++  for (const path of ["/scrape", "/search"]) {
++    if (!Object.hasOwn(paths, path)) continue;
++    const post = object(object(paths[path]).post);
++    const content = object(object(post.requestBody).content);
++    const schema = object(object(content["application/json"]).schema);
++    const target = path === "/scrape" ? schema : object(object(schema.properties).scrapeOptions);
++    const parts = target.allOf;
++    if (!Array.isArray(parts)) throw new Error("Expected Firecrawl scrape options.");
++    const index = parts.findIndex((part) => part.$ref === "#/components/schemas/ScrapeOptions");
++    if (index < 0) throw new Error("Missing Firecrawl scrape options.");
++    parts[index] = scrape;
++  }
++  return root;
++}
++
++async function readDefinition(response: Response) {
++  if (!response.ok || !response.body) return response;
++  // Retain the SDK's document size limit before parsing.
++  const reader = response.body.getReader();
++  const decoder = new TextDecoder();
++  const chunks: string[] = [];
++  let bytes = 0;
++  try {
++    for (;;) {
++      const chunk = await reader.read();
++      if (chunk.done) break;
++      bytes += chunk.value.byteLength;
++      if (bytes > 40_000_000) throw new Error("Firecrawl OpenAPI document exceeds 40 MB.");
++      chunks.push(decoder.decode(chunk.value, { stream: true }));
++    }
++    chunks.push(decoder.decode());
++    return Response.json(restrictImages(JSON.parse(chunks.join(""))));
++  } finally {
++    await reader.cancel();
++  }
++}
++
++// The cache loader owns the document fetch, including background refreshes. Keep old compiled
++// schemas out of the read catalog even on a warm cache.
++export function readSchemaCache(cache: AppCache): AppCache {
++  const key = (value: CacheGetOptions<unknown>["key"]) => ["firecrawl-read-v1", value];
++  const wrap = <A>(input: CacheGetOptions<A>): CacheGetOptions<A> => ({
++    ...input,
++    key: key(input.key),
++    load: (context) =>
++      input.load({
++        ...context,
++        cache: readSchemaCache(context.cache),
++        fetch: async (input, init) => {
++          const response = await context.fetch(input, init);
++          const url = input instanceof Request ? input.url : String(input);
++          return url === options.source.url ? readDefinition(response) : response;
++        },
++      }),
++  });
++  return {
++    get: (input) => cache.get(wrap(input)),
++    revalidate: (input) => cache.revalidate(wrap(input)),
++    read: (value, schema) => cache.read(key(value), schema),
++    readMany: (values, schema) => cache.readMany(values.map(key), schema),
++    write: (entries, retention) =>
++      cache.write(
++        entries.map((entry) => ({ ...entry, key: key(entry.key) })),
++        retention,
++      ),
++    invalidate: (value) => cache.invalidate(key(value)),
++    forAccount: (account) => readSchemaCache(cache.forAccount(account)),
++  };
++}
