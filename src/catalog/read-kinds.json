@@ -47,7 +47,7 @@
         "tags": [
           "Scraping"
         ],
-        "inputSha256": "93d49a67dee3e64c7a9e58797c8339f795008617f1864e1702da6e7c56e4da28"
+        "inputSha256": "f301f71b4b3b98d23fe4b2a74ce0867d16e2b6cc313ec74fb9ae974d12e267d5"
       },
       "searchAndScrape": {
         "method": "post",
@@ -55,7 +55,7 @@
         "tags": [
           "Search"
         ],
-        "inputSha256": "eed7ed627bf30324b0243b917c68eca9140ac0014488eb40c2a2f24068e1be1d"
+        "inputSha256": "65438e366315a8c0fbefa6b7e9faa229536fbda4e5d7e7ae63f1092cc7832c37"
       },
       "mapUrls": {
         "method": "post",

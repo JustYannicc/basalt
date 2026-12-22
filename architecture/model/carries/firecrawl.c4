@@ -1,0 +1,7 @@
+model {
+  extend basalt.catalog {
+    metadata {
+      constraint "Firecrawl single-page scrape, search, map, index searches and crawl-parameter preview are POST queries. Scrape and search require approval for cookie or popup dismissal, non-passive browser actions, change tracking, profiles that save changes and provider tools. Dependency calls with these options are refused. Both reads omit temporary image hosting from their schemas and deny it even for callers using older schemas. Crawls, batch scrapes, extracts, agents, monitors, browser sessions, uploads, feedback and settings remain approval-gated mutations."
+    }
+  }
+}
