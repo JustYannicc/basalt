@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { Effect } from "effect";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -128,6 +127,7 @@ try {
     // the original choice, but the two read schemas offer only the metadata enrichments.
     const { readSchemaCache } = await load(join(directory, "read-schema.ts"));
     const { liveOpenapiRouter } = await load(join(framework, "implementation/openapi-source.ts"));
+    const { toPromise } = await load(join(framework, "implementation/authoring.ts"));
     const { nativeRouter } = await load(join(framework, "implementation/router.ts"));
     const definition = JSON.parse(document);
     const enrich = {
@@ -176,7 +176,7 @@ try {
         account: { id: "fixture", method: "apiKey", fields: { token: "fixture" } },
       }),
     );
-    const listing = await Effect.runPromise(router.list());
+    const listing = await toPromise(router.list)();
     for (const id of ["scrapeAndExtractFromUrl", "searchAndScrape", "scrapeAndExtractFromUrls"]) {
       const { inputSchema } = listing.find((entry) => entry.name === byId[id].name);
       const schema = JSON.stringify(inputSchema);
