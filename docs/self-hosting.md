@@ -36,6 +36,8 @@ The brand's own site is a separate Worker on the zone's apex ([src/site](../src/
 
 ## Deployment
 
+Before deploying Basalt, renew the [pool allowance seed](../src/pool/allowances/seed.json) from current sources with the [renewal workflow](../.github/workflows/allowance-seed.yml) and verify that the release commit includes the reviewed renewal.
+
 A successful Check run for a push to `main` triggers [Release](../.github/workflows/release.yml) on that exact commit. It fetches the pinned public source, applies carried patches, installs its locked dependencies, builds every Worker, then plans, checks, backs up and applies through Alchemy. Concurrent production releases are serialized. [Releases](releases.md#the-release-path) describes the checks, policies and rollback.
 
 Pull requests run secretless checks and builds through [Check](../.github/workflows/ci.yml). A patch that no longer applies or a failed build stops the deployment. The stack keeps Alchemy's Cloudflare state backend, so a new Actions runner sees the existing resources. Production Postgres and R2 resources are retained.
