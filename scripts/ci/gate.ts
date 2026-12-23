@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { heavyJobs } from "./areas.ts";
 import { routedJob } from "./box-router.ts";
+import { cancelJob } from "./cancel-superseded.ts";
 import { checkedOutIdentity, retainReuseEvidence, validReuseEvidence } from "./reuse.ts";
 
 export const fastJobs = [
@@ -54,7 +55,8 @@ export function startJobErrors(
 }
 // box-watch runs only in a Check that routed jobs to the box; it passes or is skipped. A run it
 // cancels still reaches this gate, which runs on always(), and fails here; box-rerun.yml re-runs it.
-export const conditionalJobs = ["workerd-assets", "box-watch"];
+// cancel-superseded runs only for this repository's pull requests, and nothing depends on its result.
+export const conditionalJobs = ["workerd-assets", "box-watch", cancelJob];
 
 // The long tier: jobs that start as soon as `select` finishes. Every other job the selector starts
 // also needs the trivial `long-started` job, so when a full Check queues more jobs than there are
@@ -110,6 +112,8 @@ export function gateErrors(
   if (Object.keys(needs).sort().join("\n") !== [...expected].sort().join("\n"))
     errors.push("Aggregate gate dependencies differ from the declared CI jobs");
   for (const job of expected) {
+    // Best effort: a superseded run left running costs runners, never a verdict.
+    if (job === cancelJob) continue;
     // box-watch runs when this Check routed jobs to the box; it may also be skipped, never fail.
     if (job === "box-watch") {
       const result = needs[job]?.result ?? "missing";

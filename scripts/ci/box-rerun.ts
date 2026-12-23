@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { cancelJob } from "./cancel-superseded.ts";
 import { checkMinutes, onLightRunners, queuedMinutes } from "./light-lane.ts";
 import { isCheckJob } from "./retry-history.ts";
 import {
@@ -114,7 +115,13 @@ export function rerunDecision(
     verdict.reason === "box-down" &&
     (job.labels ?? []).some((value) => value.toLowerCase() === label);
   const failed = jobs
-    .filter((job) => job.conclusion === "failure" && !isCheckJob(job.name) && !lostBox(job))
+    .filter(
+      (job) =>
+        job.conclusion === "failure" &&
+        !isCheckJob(job.name) &&
+        job.name !== cancelJob &&
+        !lostBox(job),
+    )
     .map((job) => job.name);
   if (failed.length)
     return {

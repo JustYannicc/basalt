@@ -377,7 +377,7 @@ export const runtimeReads = [
 
 /**
  * The scripts that select, route, gate and report on the Check's jobs, and their data. They run
- * in `select`, `fast`, `check`, `box-watch`, the re-run workflows or locally, and `fast` runs
+ * in `select`, `cancel-superseded`, `fast`, `check`, `box-watch`, the re-run workflows or locally, and `fast` runs
  * their tests (scripts/ci*.test.ts, through the owned unit suite) and actionlint in every Check,
  * so a change to them runs no heavy job. Heavy jobs touch one corner of them: preparation checks
  * declarations against `areas.ts` and `inputs.ts`, which `fast`'s preparation also runs on the
