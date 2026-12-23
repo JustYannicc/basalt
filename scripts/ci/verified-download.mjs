@@ -35,6 +35,8 @@ export function downloadVerified(url, integrity, path) {
         "10",
         "--max-time",
         "120",
+        "--retry",
+        "3",
         url,
         "--output",
         temporary,

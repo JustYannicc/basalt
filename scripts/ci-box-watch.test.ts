@@ -186,6 +186,15 @@ test("a box job GitHub cancelled with no runner, while the run goes on, gets the
     job({ id: 3, onBox: false, status: "completed", cancelled: true }),
   ];
   assert.notEqual(watch(all, 3, 0, planned).action, "cancel");
+  // cancel-superseded timing out ends as cancelled too, and says nothing about the run.
+  const timedOut = job({
+    id: 3,
+    name: "cancel-superseded",
+    onBox: false,
+    status: "completed",
+    cancelled: true,
+  });
+  assert.equal(watch([all[0]!, lost, timedOut], 3, 0, planned).action, "cancel");
   // A box job that ran and was then cancelled is not lost.
   const ran = [
     job({ id: 1, status: "in_progress" }),
@@ -401,6 +410,8 @@ test("with no real failure the stuck and cut-off jobs re-run; a real failure lea
   assert.deepEqual(decide(verdict), { action: "rerun", stuck: [11, 12] });
   const fastOnly = jobs.map((j) => (j.name === "check" ? { ...j, name: "check (fast-only)" } : j));
   assert.deepEqual(decide(verdict, fastOnly), { action: "rerun", stuck: [11, 12] });
+  const cancelling = [...jobs, { id: 15, name: "cancel-superseded", conclusion: "failure" }];
+  assert.deepEqual(decide(verdict, cancelling), { action: "rerun", stuck: [11, 12] });
   const failed = [...jobs, { id: 16, name: "pool-runtime", conclusion: "failure" }];
   assert.deepEqual(decide(verdict, failed), {
     action: "report",

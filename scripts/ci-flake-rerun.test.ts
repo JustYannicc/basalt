@@ -56,6 +56,13 @@ test("a job is re-run only when its log carries a listed flake's whole signature
     jobs: [{ id: 1, name: "pool-runtime (compatibility)", flake }],
     note: "Re-ran pool-runtime (compatibility) for listed flake go-race (#1656, until 22-12-2026)",
   });
+  // cancel-superseded is best effort: its own result never keeps a listed flake red.
+  for (const conclusion of ["failure", "cancelled"])
+    assert.equal(
+      decide([...jobs, { id: 9, name: "cancel-superseded", conclusion }]).action,
+      "rerun",
+      conclusion,
+    );
   // Half the signature, or none of it, is a failure for a person.
   for (const log of ["--- FAIL: TestRace (0.00s)", "panic: other", ""])
     assert.equal(decide(jobs, new Map([[1, log]])).action, "report", log);

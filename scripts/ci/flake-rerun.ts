@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { cancelJob } from "./cancel-superseded.ts";
 import { isCheckJob, shardJob } from "./retry-history.ts";
 import {
   attemptJobs,
@@ -134,7 +135,7 @@ export function flakeDecision(
     };
   if (jobs.some((job) => hasControl(job.name)))
     return { action: "none", why: "a job's name carries control characters" };
-  const jobsOf = jobs.filter((job) => !isCheckJob(job.name));
+  const jobsOf = jobs.filter((job) => !isCheckJob(job.name) && job.name !== cancelJob);
   // A cancelled or timed-out job is no flake's failure, and re-running failed jobs would re-run it.
   const other = jobsOf.filter(
     (job) => !["success", "skipped", "neutral", "failure"].includes(job.conclusion ?? ""),

@@ -6,6 +6,9 @@ import { github, pullRequestRuns, say, type GitHub, type PullRequestRun } from "
 // own older runs; this cancels the rest: any older unfinished run of an earlier head, and, from a
 // full run, the lane run of its own head. A lane run leaves a full run of its own head alone.
 
+/** This script's own job. Best effort: its result says nothing about the Check it runs in. */
+export const cancelJob = "cancel-superseded";
+
 export function supersededRuns(
   runs: readonly PullRequestRun[],
   current: { id: number; head: string; full: boolean; repository: string },

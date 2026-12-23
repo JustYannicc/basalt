@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { boxIsUp, githubObserver, waveSlowdown } from "./box-router.ts";
+import { cancelJob } from "./cancel-superseded.ts";
 
 // box-watch, in a Check's first attempt that routed jobs to the box: once every box job select
 // named has started, it is done. A job queued for the box can't move to GitHub's runners, so if the
@@ -123,7 +124,9 @@ export function watchDecision(
   const lost = names
     .map((name) => listed.get(name))
     .filter((job): job is WatchedJob => !!job && job.onBox && !!job.lost);
-  const runCancelled = input.jobs.some((job) => job.cancelled && !job.onBox);
+  const runCancelled = input.jobs.some(
+    (job) => job.cancelled && !job.onBox && job.name !== cancelJob,
+  );
   if (lost.length && !runCancelled)
     return {
       action: "cancel",
