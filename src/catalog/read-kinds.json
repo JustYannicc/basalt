@@ -7,7 +7,7 @@
         "method": "post",
         "path": "/search",
         "tags": null,
-        "inputSha256": "045f21242d088c004032a887f589aada052cd3b28bcecd69704f61b6595d75a7"
+        "inputSha256": "55fa77b168b842c6d4e9cc65cc6cb7fafd7cd3fd82a072f99183ba3c50b0f98e"
       },
       "getContents": {
         "method": "post",
