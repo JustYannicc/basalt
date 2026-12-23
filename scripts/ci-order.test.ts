@@ -14,9 +14,16 @@ const jobs = jobsOf(readFileSync(new URL("../.github/workflows/ci.yml", import.m
 const needsOf = (job: Job | undefined) => [job?.needs ?? []].flat();
 
 // These decide for themselves whether to run, so the start order does not apply: `select` comes
-// before it, `fast` and `fast-units` start beside `select`, `check` waits for everything, and
-// `cpa-pipeline` also runs on a reused Check, where `long-started` is skipped.
-const unordered = ["select", ...startJobs, "long-started", "cpa-pipeline", "check"];
+// before it, `fast`, `fast-units` and `cancel-superseded` start beside `select`, `check` waits for
+// everything, and `cpa-pipeline` also runs on a reused Check, where `long-started` is skipped.
+const unordered = [
+  "select",
+  "cancel-superseded",
+  ...startJobs,
+  "long-started",
+  "cpa-pipeline",
+  "check",
+];
 const ordered = Object.keys(jobs).filter((id) => !unordered.includes(id));
 const later = ordered.filter((id) => !longJobs.includes(id));
 

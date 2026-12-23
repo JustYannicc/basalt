@@ -41,7 +41,7 @@ export async function cancelSuperseded(api: GitHub, env = process.env) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url))
-  // Best effort: a failure here never fails selection; each group still cancels its own runs.
+  // Best effort: a failure here fails nothing; each group still cancels its own runs.
   await cancelSuperseded(github()).catch((error: Error) =>
     console.log(`::warning::Superseded Check runs were not cancelled: ${error.message}`),
   );

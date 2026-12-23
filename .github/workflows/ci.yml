@@ -7,7 +7,7 @@ on:
     branches: [main, "batch/**"]
 
 # A pull request's full runs and its other runs have separate groups, so a full run a label asks
-# for never waits behind the run it replaces; select cancels that one (scripts/ci/cancel-superseded.ts).
+# for never waits behind the run it replaces; cancel-superseded cancels that one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || ((startsWith(github.head_ref, 'batch/') && github.event.pull_request.head.repo.full_name != github.repository) || (!startsWith(github.head_ref, 'batch/') && (contains(github.event.pull_request.labels.*.name, 'ci:full') || contains(github.event.pull_request.labels.*.name, 'release-update')))) && 'pr-full' || 'pr' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -19,15 +19,41 @@ env:
   E2E_BUN_VERSION: 1.4.2
 
 jobs:
+  # Cancels this pull request's superseded runs (scripts/ci/cancel-superseded.ts). It can write to
+  # Actions, so it runs main's copy of the script, never the pull request's. Best effort: the
+  # aggregate waits for it but never fails for it.
+  cancel-superseded:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node
+        with:
+          node-version: 24.18.0
+      - name: Cancel the runs this one replaces
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FULL_SUITE: ${{ github.event_name != 'pull_request' || (startsWith(github.head_ref, 'batch/') && github.event.pull_request.head.repo.full_name != github.repository) || (!startsWith(github.head_ref, 'batch/') && (contains(github.event.pull_request.labels.*.name, 'ci:full') || contains(github.event.pull_request.labels.*.name, 'release-update'))) }}
+        run: node scripts/ci/cancel-superseded.ts
   # Decides batch reuse first, then selection. A reused Check selects nothing, so every job that
   # waits for selection skips; `fast` and `fast-units` start with the Check and run in every one.
   select:
     # Reads the box heartbeat, the hosted load and other Checks' box placements for
-    # scripts/ci/box-router.ts, finds a reusable batch Check, and cancels this pull request's
-    # superseded runs.
+    # scripts/ci/box-router.ts, and finds a reusable batch Check. It runs the pull request's own
+    # selection, so it only ever reads.
     permissions:
       contents: read
-      actions: write
+      actions: read
       checks: read
     # The light runners on the first attempt of a push to main (scripts/ci/light-lane.ts). It
     # can't read its own output, so it repeats that rule over the variable; hosted otherwise.
@@ -109,9 +135,7 @@ jobs:
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           GITHUB_TOKEN: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.token || '' }}
           FULL_SUITE: ${{ github.event_name != 'pull_request' || (startsWith(github.head_ref, 'batch/') && github.event.pull_request.head.repo.full_name != github.repository) || (!startsWith(github.head_ref, 'batch/') && (contains(github.event.pull_request.labels.*.name, 'ci:full') || contains(github.event.pull_request.labels.*.name, 'release-update'))) }}
-          HEAD_BRANCH: ${{ github.head_ref }}
         run: |
-          node scripts/ci/cancel-superseded.ts
           # A pull request runs the fast lane unless it is labelled for the full suite: every one
           # merges through a batch, whose push runs the full Check (2026-11-26: per-PR heavy jobs
           # held about a third of the 40 hosted job slots while batches waited).
@@ -142,7 +166,10 @@ jobs:
       actions: write
       contents: read
     steps:
+      # It can write to Actions, so for a pull request it runs main's copy of the scripts.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && 'main' || github.sha }}
       - uses: ./.github/actions/setup-node
         with:
           node-version: 24.18.0
@@ -2871,6 +2898,7 @@ jobs:
     name: ${{ (needs.select.outputs.reused == 'true' || needs.select.outputs.full_suite == 'true') && 'check' || needs.select.outputs.lane == 'affected' && 'check (affected)' || 'check (fast-only)' }}
     needs:
       [
+        cancel-superseded,
         select,
         box-watch,
         long-started,

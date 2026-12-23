@@ -934,9 +934,9 @@ test("no workflow names the box or release runner labels outside the heartbeat's
 
 test("select reads only the routing inputs it needs, and the aggregate holds every routed job", () => {
   const select = workflow.jobs.select;
-  // Write only to cancel this pull request's superseded runs (scripts/ci/cancel-superseded.ts);
-  // checks to read other Checks' box placements.
-  assert.deepEqual(select.permissions, { contents: "read", actions: "write", checks: "read" });
+  // It runs the pull request's own scripts, so nothing here may write; checks to read other
+  // Checks' box placements.
+  assert.deepEqual(select.permissions, { contents: "read", actions: "read", checks: "read" });
   // A reused Check skips the routing step; its empty list routes nothing and skips box-watch.
   assert.equal(
     select.outputs.box_jobs,

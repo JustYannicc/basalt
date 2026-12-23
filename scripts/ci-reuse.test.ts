@@ -223,7 +223,7 @@ test("workflow skips every suite job only through the verified reuse decision", 
   assert.equal(workflow.jobs.reuse, undefined);
   assert.equal(select.needs, undefined);
   assert.equal(select.if, undefined);
-  assert.equal(select.permissions.actions, "write");
+  assert.equal(select.permissions.actions, "read");
   // select decides reuse before anything else, and selects nothing once a batch Check stands in.
   const steps = select.steps as { id?: string; run?: string; if?: string; uses?: string }[];
   const decision = steps.findIndex((step) => step.id === "reuse");
@@ -248,7 +248,7 @@ test("workflow skips every suite job only through the verified reuse decision", 
     string,
     { needs?: string | string[]; if?: string },
   ][]) {
-    if (["select", "check", ...startJobs].includes(name)) continue;
+    if (["select", "cancel-superseded", "check", ...startJobs].includes(name)) continue;
     assert.ok([job.needs].flat().includes("select"), `${name} must depend on selection`);
     // Long-tier jobs skip on a reused Check's empty selection, the rest with long-started.
     if (![job.needs].flat().includes("long-started") && name !== "cpa-pipeline")

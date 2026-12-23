@@ -146,10 +146,7 @@ test("each event selects its lane, concurrency group, selection command and aggr
       assert.equal(laneOf(github), expected, name);
       assert.deepEqual(
         commands(github),
-        [
-          "scripts/ci/cancel-superseded.ts",
-          "scripts/ci/select-jobs.ts" + { full: " --all", fast: " --fast" }[expected],
-        ],
+        ["scripts/ci/select-jobs.ts" + { full: " --all", fast: " --fast" }[expected]],
         name,
       );
       assert.equal(checkName(github), { full: "check", fast: "check (fast-only)" }[expected], name);
@@ -169,6 +166,28 @@ test("each event selects its lane, concurrency group, selection command and aggr
   );
   // A same-repository batch pull request stays fast: its branch push runs the full suite.
   assert.equal(laneOf(pullRequest("synchronize", [], "batch/proof")), "fast");
+});
+
+test("a job that can write to Actions runs main's scripts for a pull request", () => {
+  const writers = Object.entries<{
+    permissions?: Record<string, string>;
+    steps: { uses?: string; with?: { ref?: string } }[];
+  }>(workflow.jobs).filter(([, job]) => Object.values(job.permissions ?? {}).includes("write"));
+  assert.deepEqual(writers.map(([id]) => id).sort(), ["box-watch", "cancel-superseded"]);
+  for (const [id, job] of writers) {
+    const checkouts = job.steps.filter((step) => step.uses?.startsWith("actions/checkout@"));
+    assert.equal(checkouts.length, 1, id);
+    assert.equal(job.steps[0], checkouts[0], id);
+    assert.match(
+      checkouts[0]!.with?.ref ?? "",
+      /^(?:main|\$\{\{ github\.event_name == 'pull_request' && 'main' \|\| github\.sha \}\})$/,
+      id,
+    );
+  }
+  // It cancels by the same lane select chose.
+  const cancel = workflow.jobs["cancel-superseded"];
+  assert.equal(cancel.steps.at(-1).run, "node scripts/ci/cancel-superseded.ts");
+  assert.equal(cancel.steps.at(-1).env.FULL_SUITE, lane);
 });
 
 test("every pull request event lands in the concurrency group of its own lane", () => {
