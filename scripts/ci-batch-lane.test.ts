@@ -170,14 +170,18 @@ test("each event selects its lane, concurrency group, selection command and aggr
 
 test("a job that can write to Actions runs main's scripts for a pull request", () => {
   const writers = Object.entries<{
-    permissions?: Record<string, string>;
+    permissions?: string | Record<string, string>;
     steps: { uses?: string; with?: { ref?: string } }[];
-  }>(workflow.jobs).filter(([, job]) => Object.values(job.permissions ?? {}).includes("write"));
+  }>(workflow.jobs).filter(([, job]) => JSON.stringify(job.permissions ?? {}).includes("write"));
+  // A job that names no permissions gets the workflow's.
+  assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.deepEqual(writers.map(([id]) => id).sort(), ["box-watch", "cancel-superseded"]);
   for (const [id, job] of writers) {
     const checkouts = job.steps.filter((step) => step.uses?.startsWith("actions/checkout@"));
     assert.equal(checkouts.length, 1, id);
     assert.equal(job.steps[0], checkouts[0], id);
+    // A cache a pull request's job wrote could replace main's files, so these jobs restore none.
+    assert.doesNotMatch(JSON.stringify(job.steps), /actions\/cache|\.\/\.github\/actions\//, id);
     assert.match(
       checkouts[0]!.with?.ref ?? "",
       /^(?:main|\$\{\{ github\.event_name == 'pull_request' && 'main' \|\| github\.sha \}\})$/,

@@ -26,6 +26,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    continue-on-error: true
     permissions:
       actions: write
       contents: read
@@ -34,9 +35,9 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: ./.github/actions/setup-node
-        with:
-          node-version: 24.18.0
+      # No cache here: a pull request's jobs can write the one this job would restore.
+      - name: Install main's pinned Node
+        run: node scripts/ci/setup-node.mjs install "$(jq -r .version scripts/ci/node-assets.json)"
       - name: Cancel the runs this one replaces
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -170,9 +171,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && 'main' || github.sha }}
-      - uses: ./.github/actions/setup-node
-        with:
-          node-version: 24.18.0
+      # No cache here: a pull request's jobs can write the one this job would restore.
+      - name: Install main's pinned Node
+        run: node scripts/ci/setup-node.mjs install "$(jq -r .version scripts/ci/node-assets.json)"
       - name: Wait until every box job has started
         id: watch
         env:
