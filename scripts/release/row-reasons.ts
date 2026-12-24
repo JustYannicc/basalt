@@ -73,6 +73,39 @@ const buildInput = (file: string) =>
     file,
   );
 
+/** A file inside a package by its module name: `Plan` for both `lib/Plan.js` and `src/Plan.ts`. */
+const packageModule = (file: string) =>
+  file.replace(/^(?:lib|src|dist|esm|cjs)\//u, "").replace(/\.[cm]?[jt]sx?$/u, "");
+
+/**
+ * The package a source map names by its install path, its version when the package store's folder
+ * records one (`.bun/<name>@<version>+<hash>/node_modules/<name>`), and the module inside it, with
+ * its build folder and extension dropped: `Util/data` for `…/alchemy/lib/Util/data.js`.
+ */
+export const dependencyModule = (file: string) => {
+  const parts = posix(file).split("/");
+  const at = parts.lastIndexOf("node_modules");
+  const first = parts[at + 1];
+  if (at < 0 || !first) return undefined;
+  const name = first.startsWith("@") && parts[at + 2] ? `${first}/${parts[at + 2]}` : first;
+  const inner = parts.slice(at + 1 + name.split("/").length);
+  if (!inner.length) return undefined;
+  const store =
+    parts[at - 2] === ".bun" ? /^(.+?)@([^@+]+)(?:\+.*)?$/u.exec(parts[at - 1] ?? "") : null;
+  const version = store && store[1]!.replace("+", "/") === name ? store[2] : undefined;
+  return { name, version, module: packageModule(inner.join("/")) };
+};
+
+/**
+ * The package a changed patch file patches, by Bun's `patches/<name>@<version>.patch` naming
+ * (a scope's slash written `+` or `%2F`); a carry's numbered patch names no package.
+ */
+export const patchedPackage = (file: string) => {
+  const match = /(?:^|\/)patches\/((?:@[^/@]+(?:\+|%2F))?[^/@]+)@([^/@]+)\.patch$/u.exec(file);
+  if (!match) return undefined;
+  return { file, name: match[1]!.replace(/^(@[^/@+%]+)(?:\+|%2F)/u, "$1/"), version: match[2]! };
+};
+
 /** The repository path of a file on disk: under the checkout, or `.upstream/…` in its prepared tree. */
 const repoPaths = (root: string) => {
   const real = (dir: string) => {
@@ -225,11 +258,8 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
     if (changed) {
       const id = (node as { resource?: { LogicalId?: string } }).resource?.LogicalId ?? row.fqn;
       // The folder the bundler writes it to (Workers/Sources/Rolldown.ts), which its map is relative to.
-      const sources = bundle
-        ? bundleSources(bundle, path.join(dotAlchemy, "bundles", id)).filter((file) =>
-            existsSync(file),
-          )
-        : [];
+      const mapped = bundle ? bundleSources(bundle, path.join(dotAlchemy, "bundles", id)) : [];
+      const sources = mapped.filter((file) => existsSync(file));
       const touched = changedPaths(sources);
       const reached = touched.filter((file) => !stamps.has(file));
       // Every release rewrites these, so a Worker that reaches one always changes; listed apart.
@@ -250,19 +280,64 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
       const configured = inputs.length
         ? `; dependencies or build configuration changed: ${listed(inputs)}`
         : "";
+      // A changed dependency patch reaches this Worker only through a module it both changes and
+      // the Worker uploads; every Worker can bundle the package. The map names a dependency by its
+      // store path relative to the bundle, which need not resolve on disk, so its shape names it.
+      const bundled = mapped.flatMap((file) => dependencyModule(file) ?? []);
+      const reaching: string[] = [];
+      const possible: string[] = [];
+      for (const patch of [...changed.files]
+        .flatMap((file) => patchedPackage(file) ?? [])
+        .sort((a, b) => a.file.localeCompare(b.file))) {
+        const uploaded = new Set(
+          bundled
+            .filter(
+              (dependency) =>
+                dependency.name === patch.name &&
+                (dependency.version === undefined || dependency.version === patch.version),
+            )
+            .map((dependency) => dependency.module),
+        );
+        if (!uploaded.size) continue;
+        const change = changed.dependencyPatches.get(patch.file);
+        const hit = [...new Set((change?.files ?? []).map(packageModule))]
+          .filter((module) => uploaded.has(module))
+          .sort();
+        if (hit.length)
+          reaching.push(
+            `${patch.file} (${patch.name}: ${listed(hit)}${change?.unknown ? "; which other modules it changes is not known" : ""})`,
+          );
+        // A patch changed outside any carry, or a carry line no file section places: say so.
+        else if (!change || change.unknown)
+          possible.push(`${patch.file} (which ${patch.name} modules it changes is not known)`);
+      }
+      const maybe = possible.length
+        ? `; a changed dependency patch may reach it: ${listed(possible)}`
+        : "";
+      const dependencyPatches =
+        (reaching.length ? `; a changed dependency patch reaches it: ${listed(reaching)}` : "") +
+        maybe;
       const vite = Boolean(("props" in node ? (node.props as WorkerProps) : {}).vite);
+      const named = row.changedProps.length > 0 || row.bindings.length > 0;
       lines.push(
-        !bundle
-          ? `${row.fqn}: ${vite ? "a vite Worker is not built at plan time" : "the plan built no bundle for it"}, so which changed files reach it is not known`
-          : !sources.length
-            ? `${row.fqn}: its bundle's source map names no file in this checkout, so which changed files reach it is not known`
-            : reached.length
-              ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}`
-              : stamped
-                ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
-                : inputs.length
-                  ? `${row.fqn}: no changed source file reaches this Worker${configured}`
-                  : `${row.fqn}: no changed file reaches this Worker`,
+        !bundle && !vite && named
+          ? // Its row already says what changed; the plan bundles only a Worker it must diff by code.
+            `${row.fqn}: plans on the props and bindings its row names; the plan built no bundle for it`
+          : !bundle
+            ? `${row.fqn}: ${vite ? "a vite Worker is not built at plan time" : "the plan built no bundle for it"}, so which changed files reach it is not known`
+            : !sources.length
+              ? `${row.fqn}: its bundle's source map names no file in this checkout, so which changed files reach it is not known`
+              : reached.length
+                ? `${row.fqn}: ${reached.length} changed ${reached.length === 1 ? "file reaches" : "files reach"} this Worker: ${listed(reached)}${stamped}${dependencyPatches}`
+                : reaching.length
+                  ? `${row.fqn}: a changed dependency patch reaches this Worker: ${listed(reaching)}${stamped}${maybe}${configured}`
+                  : possible.length
+                    ? `${row.fqn}: a changed dependency patch may reach this Worker: ${listed(possible)}${stamped}${configured}`
+                    : stamped
+                      ? `${row.fqn}: only the per-release stamp reaches this Worker${configured}`
+                      : inputs.length
+                        ? `${row.fqn}: no changed source file reaches this Worker${configured}`
+                        : `${row.fqn}: no changed file reaches this Worker`,
       );
     }
     if (row.action === "update" && !row.changedProps.length && !row.bindings.length)
@@ -272,7 +347,7 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
 
   const lines = [
     changed
-      ? `Changed files since the deployed commit ${changed.deployed.slice(0, 12)}: ${changed.files.size}` +
+      ? `Changed files since the deployed commit ${changed.deployed.slice(0, 12)}: ${changed.files.size} (${changeCounts(changed.counts)})` +
         (changed.upstreamPin
           ? "; the upstream pin moved too, so prepared files no changed carry names can differ as well"
           : "")
@@ -293,6 +368,14 @@ export async function rowReasons(input: ReasonInput): Promise<string[]> {
   }
   return lines;
 }
+
+/** The changed-file count by origin: "9 by commit, 3 per-release stamps", carries when any. */
+const changeCounts = (counts: ChangedFiles["counts"]) =>
+  [
+    `${counts.byCommit} by commit`,
+    ...(counts.fromCarries ? [`${counts.fromCarries} from changed carries`] : []),
+    `${counts.stamps} per-release ${counts.stamps === 1 ? "stamp" : "stamps"}`,
+  ].join(", ");
 
 /**
  * Which hash a Worker the provider alone changes differs in, State's value and the plan's, in the
