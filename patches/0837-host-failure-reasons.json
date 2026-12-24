@@ -1,0 +1,9 @@
+{
+  "identity": "basalt-host-failure-reasons",
+  "file": "0837-host-failure-reasons.patch",
+  "content_sha256": "ff20247ee5ae8305feb30e0c100daa30e8a097d08d377a79780d864e7135bc23",
+  "kind": "overlay",
+  "upstream_pull_request": null,
+  "database_sensitive": false,
+  "workflow_sensitive": true
+}

@@ -1,0 +1,7 @@
+model {
+  extend basalt.build {
+    metadata {
+      constraint "The host tells a refusal from its own failure. A refused app or account use is AccessRefused (HTTP 403) on tool calls, app data, listings, kept results, schedule runs and the requests that set up a webhook or start a workflow, and only a storage fault is StorageError (HTTP 500); webhook deliveries and workflow steps keep their own answers. A selected-account read reports a storage fault as failed and every refusal, including a parent call's recheck, as stale. An app call's query reports a storage fault, or its target's failed account read, as outcome_unknown and every refusal as denied; a mutation keeps its outcomes, so no caller is told a refused call may have written. Account checks and observations hand a refusal back to their caller as StorageError and never record it on the account. The target's own admission check still answers every failure as denied."
+    }
+  }
+}
