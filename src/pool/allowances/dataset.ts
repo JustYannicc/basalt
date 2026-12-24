@@ -22,12 +22,13 @@ export function datasetAllowances(input: unknown, now: number): PlanAllowance[] 
     date(input.as_of) > now
   )
     throw new Error("Invalid allowance dataset");
+  const asOf = date(input.as_of);
   return input.options.flatMap((row): PlanAllowance[] => {
     if (
       !object(row) ||
       typeof row.label !== "string" ||
       typeof row.id !== "string" ||
-      !["ok", "warn", "info"].includes(String(row.status_class)) ||
+      !["ok", "warn", "info", "stale"].includes(String(row.status_class)) ||
       !https(row.source) ||
       !object(row.multiple) ||
       row.multiple.floor !== "" ||
@@ -40,7 +41,16 @@ export function datasetAllowances(input: unknown, now: number): PlanAllowance[] 
       return [];
     const multiple = row.multiple;
     const checked = date(row.checked);
-    if (!Number.isFinite(checked) || checked > now || now - checked >= sourceMaxAge) return [];
+    // A row the source still states is not dropped for the age of its check, which would read as
+    // withdrawn. Its expiry makes it read as expired; the registry keeps such a row only when the
+    // source already held its value, and capacity/weights.ts then sizes the plan by it.
+    if (!Number.isFinite(checked) || checked > now) return [];
+    // A row the dataset itself marks stale is still stated, but no longer vouched for: it is kept,
+    // expired as of the dataset's own date, so a live row from any source decides over it.
+    const expiresAt =
+      row.status_class === "stale"
+        ? Math.max(checked + 1, Math.min(checked + sourceMaxAge, asOf))
+        : undefined;
     const vendor =
       row.tool === "codex" ? "openai" : row.tool === "claude-code" ? "anthropic" : null;
     if (!vendor) return [];
@@ -88,6 +98,7 @@ export function datasetAllowances(input: unknown, now: number): PlanAllowance[] 
           sources: [datasetUrl, String(row.source)],
           checkedAt: checked,
           fetchedAt: now,
+          ...(expiresAt === undefined ? {} : { expiresAt }),
           detail: `PlanYield CC BY 4.0; ${String(multiple.basis)}; ${String(multiple.source).slice(0, 256)}`,
           ...(unlimited ? { unlimited: true } : {}),
         }),
