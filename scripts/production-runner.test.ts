@@ -32,6 +32,8 @@ test("production operations take the release runner, never the queue CI fills", 
     };
     const jobs = Object.entries(workflow.jobs ?? {});
     if (!jobs.some(([, job]) => environmentOf(job) === "production-release")) continue;
+    // One time only: it copies secrets, so it takes a fresh hosted machine that is thrown away.
+    if (file === "move-secrets.yml") continue;
     for (const [id, job] of jobs) {
       assert.equal(job["runs-on"], releaseRunner, `${file} job ${id}`);
       for (const step of job.steps ?? [])

@@ -317,7 +317,13 @@ test("a job with secrets names a main-only environment, beyond the release previ
     [],
     "the cleanup holds nothing the preview doesn't",
   );
-  const without = ["release-cleanup.yml/cleanup", ...Object.keys(knownExposure)].sort();
+  const without = [
+    "release-cleanup.yml/cleanup",
+    // One time only; leaves with move-secrets.yml.
+    "move-secrets.yml/repository",
+    "move-secrets.yml/seal",
+    ...Object.keys(knownExposure),
+  ].sort();
   const mainOnly = ["emulated-upstream", "production-release", "release-keys"];
   const found = workflows.flatMap(({ name, workflow }) =>
     Object.entries(workflow.jobs)
