@@ -272,6 +272,10 @@ jobs:
     needs: android
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_run == ''
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -327,6 +331,10 @@ jobs:
     needs: [version, desktop]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_run == ''
     runs-on: macos-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     steps:
       - uses: actions/checkout@v4
         with:

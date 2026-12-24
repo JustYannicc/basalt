@@ -650,7 +650,7 @@ test("the workflow runs only from main, in the production-ops group, and gives r
   const { register, revoke } = workflow.jobs;
   assert.equal(register?.if, "github.ref == 'refs/heads/main' && inputs.action == 'register'");
   assert.equal(revoke?.if, "github.ref == 'refs/heads/main' && inputs.action == 'revoke'");
-  assert.equal(register?.environment, undefined);
+  assert.equal(register?.environment?.name, "release-keys");
   assert.equal(revoke?.environment?.name, "emulated-upstream");
   const envOf = (job: typeof register) =>
     Object.assign({}, ...job!.steps.map((step) => step.env ?? {}));

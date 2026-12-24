@@ -17,6 +17,10 @@ jobs:
     # It holds a release token, so a manual run from another branch must not start it.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

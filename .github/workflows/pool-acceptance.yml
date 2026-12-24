@@ -67,6 +67,10 @@ jobs:
     # The pool's signing and acceptance keys only ever run main's code.
     if: github.ref == 'refs/heads/main' && inputs.mode != 'load'
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 150
     steps:
       # Expressions compare case-insensitively, so a branch named MAIN would pass the job's condition.

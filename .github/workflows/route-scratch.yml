@@ -65,6 +65,10 @@ jobs:
     needs: gate
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.stage == 'test-route-scratch-1'
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 70
     env:
       ROUTE_SCRATCH_STAGE: ${{ needs.gate.outputs.stage }}

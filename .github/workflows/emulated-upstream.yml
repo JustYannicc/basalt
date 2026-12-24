@@ -136,7 +136,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # No key and no environment: an expiry only reads the lease and removes the stage by name.
+  # Never the emulated upstream's key: an expiry only reads the lease and removes the stage by name.
   expire:
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     concurrency:
@@ -147,6 +147,10 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 20
     env:
       EMULATED_MODE: expire
