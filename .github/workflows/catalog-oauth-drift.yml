@@ -47,6 +47,10 @@ jobs:
     # branch would run that branch's definition of this job with the secret.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.metadata.outputs.entries != '' && needs.metadata.outputs.entries != '[]' }}
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 10
     strategy:
       fail-fast: false

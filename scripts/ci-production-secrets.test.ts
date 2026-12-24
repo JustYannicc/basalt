@@ -307,6 +307,26 @@ function violations(files: File[], providers: Record<string, Provider> = mainCom
   return found;
 }
 
+test("a job with secrets names a main-only environment, beyond the release preview's own two", () => {
+  // A branch's changed workflow reads every repository secret, but no environment's. These two hold
+  // the release preview's keys until stages get credentials of their own.
+  const without = ["release-cleanup.yml/cleanup", ...Object.keys(knownExposure)].sort();
+  const mainOnly = ["emulated-upstream", "production-release", "release-keys"];
+  const found = workflows.flatMap(({ name, workflow }) =>
+    Object.entries(workflow.jobs)
+      .filter(([, job]) => {
+        const environment = job.environment as string | { name?: string } | undefined;
+        const named = typeof environment === "object" ? environment.name : environment;
+        return (
+          secretsOf(workflow, job).some((secret) => secret !== "GITHUB_TOKEN") &&
+          !mainOnly.includes(named ?? "")
+        );
+      })
+      .map(([id]) => `${name}/${id}`),
+  );
+  assert.deepEqual(found.sort(), without);
+});
+
 test("no job runs code other than main's with a secret, beyond the named exposure", () => {
   assert.deepEqual(violations(workflows), []);
   const check = workflows.find(({ name }) => name === "ci.yml");

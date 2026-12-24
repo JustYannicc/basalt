@@ -147,6 +147,10 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: emulated-upstream
+      deployment: false
     timeout-minutes: 20
     env:
       EMULATED_MODE: expire

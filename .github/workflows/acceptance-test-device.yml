@@ -45,6 +45,10 @@ jobs:
   register:
     if: github.ref == 'refs/heads/main' && inputs.action == 'register'
     runs-on: ${{ vars.BASALT_RELEASE_RUNNER || 'ubuntu-latest' }}
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 10
     steps:
       - name: Refuse every ref but main

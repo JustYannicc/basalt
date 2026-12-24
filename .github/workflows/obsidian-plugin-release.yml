@@ -28,6 +28,10 @@ jobs:
     # fork has no key to the plugin's repository.
     if: github.ref == 'refs/heads/main' && github.repository == 'JustYannicc/basalt'
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     permissions:
       contents: write
     steps:

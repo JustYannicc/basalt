@@ -16,6 +16,10 @@ jobs:
   update:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Only main may use it (docs/self-hosting.md).
+    environment:
+      name: release-keys
+      deployment: false
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
