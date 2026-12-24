@@ -33,9 +33,16 @@ import {
 import { rollupFigures } from "./summary-rollup-figures.ts";
 import type { HistoryReadStep } from "./read-failure.ts";
 
-/** One statement: the read's timeout, no JIT, and whether each rollup's tables exist yet. */
+/**
+ * One statement: the read's timeout, no JIT, no sort where another plan exists, and whether each
+ * rollup's tables exist yet. A materialized selection has no statistics, so Postgres takes a
+ * window's tens of thousands of groups for as many day groups and sorts them all, twice, where a
+ * hash of the thousand or so day groups there are costs a third of the figures' time. A sort the
+ * statement needs, for a window function or its order, still runs.
+ */
 export const summarySessionSettings = `SELECT set_config('statement_timeout','5s',true),
-  set_config('jit','off',true),to_regclass('basalt_model_usage_ready') IS NOT NULL AS rollup_tables,
+  set_config('jit','off',true),set_config('enable_sort','off',true),
+  to_regclass('basalt_model_usage_ready') IS NOT NULL AS rollup_tables,
   to_regclass('basalt_model_usage_people_ready') IS NOT NULL AS people_tables`;
 
 type Prices = (
@@ -117,6 +124,7 @@ export async function poolUsageSummary(
         heatmapFrom,
         heatmapTo,
         models: input.by === "model",
+        captureHours: target === "v16",
       });
     }
     mark("coverage");
@@ -184,6 +192,12 @@ export async function poolUsageSummary(
       readFrom,
       captureTo,
       rolled && target === "v16",
+      // The figures read v16's hours of the window in this snapshot. The check counts whole hours
+      // before captureTo's own, so it may end anywhere in the window's last hour; one that runs on
+      // past it, as one of a past window does, reads v16 for itself. Both are fixed-width UTC text.
+      rolled && target === "v16" && captureTo.slice(0, 13) <= input.to.slice(0, 13)
+        ? figures?.capture
+        : undefined,
     );
     const series: PoolUsageSeriesResult = {
       from: readFrom,

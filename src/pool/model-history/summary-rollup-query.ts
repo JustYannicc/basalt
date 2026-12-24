@@ -160,18 +160,44 @@ export function rollupAggregates(priced = true) {
 /**
  * Prices each group as the raw path prices each of its requests. Within one group the rate, the
  * formula and every clamp are fixed, so the cost of the group's sums is the sum of its costs.
- * `table` is the price table's parameter and `guard` which groups may be priced.
+ * `table` is the price table's parameter and `guard` which groups may be priced. `keyed` picks each
+ * distinct price key's rate once instead of once per group, for a selection read more than once.
  */
-export function rollupPricedSql(table = "$7", guard = "NOT s.counts_only") {
+export function rollupPricedSql(table = "$7", guard = "NOT s.counts_only", keyed = false) {
   const records = `ROWS FROM (jsonb_to_recordset(${table}::jsonb) AS (provider text,model text,currency text,input text,
     output text,cache_read text,cache_write text,request text,tier text,min_input text,as_of text,
     source text,version text,basis text,refresh_failed boolean)) WITH ORDINALITY AS x`;
-  // The price table is parsed once; each group then picks its rate from the parsed rows. Of two
-  // rows for the same tier and threshold the first wins, as on the raw series path.
+  // The price table is parsed once; each group, or with `keyed` each distinct price key, then picks
+  // its rate from the parsed rows. A group's rate depends only on its provider, model, tier and
+  // context band, and a summary window holds a few hundred keys against tens of thousands of
+  // groups. Of two rows for the same tier and threshold the first wins, as on the raw series path.
+  const pick = (provider: string, model: string, tier: string, band: string) => `
+        SELECT version AS price_version,as_of AS price_as_of,basis AS price_basis,refresh_failed AS price_refresh_failed,
+          input::numeric AS input_rate,output::numeric AS output_rate,cache_read::numeric AS cache_read_rate,
+          cache_write::numeric AS cache_write_rate,request::numeric AS request_rate
+        FROM price_rows x
+        WHERE x.provider=${provider} AND x.model=${model}
+          AND (x.tier='*' OR x.tier=${tier}) AND x.min_input_tokens<=${band}
+        ORDER BY (x.tier<>'*') DESC,x.min_input_tokens DESC,x.ordinality LIMIT 1`;
+  const tier = "coalesce(s.service_tier,'*')";
+  const picks = keyed
+    ? `, price_keys AS MATERIALIZED (
+      SELECT DISTINCT s.provider,s.model,${tier} AS tier,s.context_band FROM selected s WHERE ${guard}
+    ), price_picks AS MATERIALIZED (
+      SELECT k.provider AS key_provider,k.model AS key_model,k.tier AS key_tier,k.context_band AS key_band,p.*
+      FROM price_keys k CROSS JOIN LATERAL (${pick("k.provider", "k.model", "k.tier", "k.context_band")}
+      ) p
+    )`
+    : "";
+  const join = keyed
+    ? `LEFT JOIN price_picks p ON ${guard} AND p.key_provider=s.provider AND p.key_model=s.model
+        AND p.key_tier=${tier} AND p.key_band=s.context_band`
+    : `LEFT JOIN LATERAL (${pick("s.provider", "s.model", tier, "s.context_band")}
+      ) p ON ${guard}`;
   return `price_rows AS MATERIALIZED (
       SELECT x.*,x.min_input::numeric AS min_input_tokens FROM ${records}
       WHERE x.currency='USD' AND x.source='models.dev'
-    ), priced AS (
+    )${picks}, priced AS (
       SELECT s.*,p.price_version AS public_price_version,p.price_as_of AS public_price_as_of,
         p.price_basis AS public_price_basis,p.price_refresh_failed AS public_price_refresh_failed,
         (s.token_quality='legacy' AND coalesce(s.api_type,'') NOT IN ('responses','responses-compact','messages')) AS token_count_estimate,
@@ -196,15 +222,7 @@ export function rollupPricedSql(table = "$7", guard = "NOT s.counts_only") {
           + s.cache_write_tokens_sum*CASE WHEN p.cache_write_rate=0 THEN p.input_rate ELSE p.cache_write_rate END)/1000000
           + s.requests*p.request_rate
         END AS api_cost
-      FROM selected s LEFT JOIN LATERAL (
-        SELECT version AS price_version,as_of AS price_as_of,basis AS price_basis,refresh_failed AS price_refresh_failed,
-          input::numeric AS input_rate,output::numeric AS output_rate,cache_read::numeric AS cache_read_rate,
-          cache_write::numeric AS cache_write_rate,request::numeric AS request_rate
-        FROM price_rows x
-        WHERE x.provider=s.provider AND x.model=s.model
-          AND (x.tier='*' OR x.tier=coalesce(s.service_tier,'*')) AND x.min_input_tokens<=s.context_band
-        ORDER BY (x.tier<>'*') DESC,x.min_input_tokens DESC,x.ordinality LIMIT 1
-      ) p ON ${guard}
+      FROM selected s ${join}
     )`;
 }
 
@@ -216,11 +234,11 @@ export function rollupPricedSql(table = "$7", guard = "NOT s.counts_only") {
 export const maxSummaryRollupGroups = 200_000;
 
 /**
- * The summary's first statement. A pool whose rollup is ready reads its targets from the rollup,
- * behind a bounded count of its window's groups; any other pool keeps the raw read behind its
- * bounded window count. A pool ready on v16 reads v16 while its window fits the bound, else one
- * ready on v15 reads v15. A rollup
- * whose tables do not exist yet is never named. One row says which ran, its rollup in `provider`.
+ * The summary's first statement. A pool whose rollup is ready reads its targets from the rollup's
+ * selection of its window, read once and at most one group past the bound; any other pool keeps the
+ * raw read behind its bounded window count. A pool ready on v16 reads v16 while its window fits the
+ * bound, else one ready on v15 reads v15. A rollup whose tables do not exist yet is never named. One
+ * row says which ran, its rollup in `provider`.
  */
 export function summaryModeTargets(
   selection: Selection,
@@ -238,18 +256,17 @@ export function summaryModeTargets(
     ...(peopleTables ? ["v16" as const] : []),
     ...(rollupTables ? ["v15" as const] : []),
   ];
-  const bounded = (
-    target: UsageRollupTarget,
-  ) => `(SELECT 1 FROM ${usageRollupTargets[target].hourly} g
-        WHERE g.pool=$1 AND g.hour >= '${window.from}'::timestamptz AND g.hour < '${window.to}'::timestamptz
-        LIMIT ${rollupGroups + 1})`;
-  // v16's bounded count decides between v16 and v15 and is the read's group count when v16 is
-  // chosen, so it is counted once.
-  const counted = present.includes("v16") && present.includes("v15");
+  // The one read of a rollup's window: its count is the bound and its pairs are the targets, so no
+  // statement counts the window's groups and then reads them again.
+  const bounded = (target: UsageRollupTarget) =>
+    `bounded_${target} AS MATERIALIZED (
+      SELECT provider,model,counts_only FROM rolled_${target} LIMIT ${rollupGroups + 1}
+    )`;
+  const groups = (target: UsageRollupTarget) => `(SELECT count(*) FROM bounded_${target})`;
   // v16 multiplies v15's groups by the people and apps behind them, so a window v15 can serve may
   // be past the bound on v16: then the pool keeps reading v15 rather than refusing.
   const fits = (target: "v15" | "v16") =>
-    target === "v16" && counted ? ` AND (SELECT n FROM v16_groups) <= ${rollupGroups}` : "";
+    target === "v16" && present.includes("v15") ? ` AND ${groups("v16")} <= ${rollupGroups}` : "";
   const choice = present.length
     ? `CASE ${present
         .map(
@@ -258,12 +275,7 @@ export function summaryModeTargets(
         )
         .join(" ")} END`
     : "NULL::text";
-  const groups = (target: UsageRollupTarget) =>
-    target === "v16" && counted
-      ? "(SELECT n FROM v16_groups)"
-      : `(SELECT count(*) FROM ${bounded(target)} f)`;
-  const rolled = `${present.map((target) => `${rollupSelectionText(window, `rolled_${target}`, target)},`).join("\n")}
-    ${counted ? `v16_groups AS MATERIALIZED (SELECT count(*) AS n FROM ${bounded("v16")} f),` : ""}
+  const rolled = `${present.map((target) => `${rollupSelectionText(window, `rolled_${target}`, target)}, ${bounded(target)},`).join("\n")}
     ready AS MATERIALIZED (
       SELECT r.rollup IS NOT NULL AS rolled,r.rollup FROM (SELECT ${choice} AS rollup) r
     ), rolled_rows AS MATERIALIZED (
@@ -290,7 +302,7 @@ export function summaryModeTargets(
         ${present
           .map(
             (target) => `UNION ALL
-        SELECT provider,model,counts_only FROM rolled_${target}
+        SELECT provider,model,counts_only FROM bounded_${target}
         WHERE (SELECT rollup FROM ready)='${target}' AND (SELECT n FROM rolled_rows) <= ${rollupGroups}`,
           )
           .join("\n")}
