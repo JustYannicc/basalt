@@ -2062,7 +2062,7 @@
     {
       "entry": "google-calendar",
       "package": "@executor.sh/google-calendar",
-      "sourceSha256": "8c639a69f196ccebd7fb60858b0acc691f7fdf0b008f0840a88bef2f33e2b310",
+      "sourceSha256": "413b082e2585f0190a0ef5b22690d5583879934925c3b9b98450a4c6df413c9b",
       "methods": {
         "oauth": {
           "kind": "hosted",
@@ -2104,7 +2104,7 @@
     {
       "entry": "google-contacts",
       "package": "@executor.sh/google-contacts",
-      "sourceSha256": "2a7a5a357e1cd95503d8d466b7e4f465e1bddf7f31693fa4e06cde5d90202fd7",
+      "sourceSha256": "b146224862f7ecf04fd80ea87b9d2092904ec70fa6bc6d8d3f738ebdb085f0e4",
       "methods": {
         "oauth": {
           "kind": "hosted",
@@ -2138,7 +2138,7 @@
     {
       "entry": "google-drive",
       "package": "@executor.sh/google-drive",
-      "sourceSha256": "0a47e22dfb5d4a8bf364ea2a168f1e53796049f3dda0ea75210f224ca83e03e7",
+      "sourceSha256": "a8a6cc99e32e4664d5a3cdaade6e66e9c67bc492abb9a7599008290cd2476546",
       "methods": {
         "oauth": {
           "kind": "hosted",
@@ -2196,7 +2196,7 @@
     {
       "entry": "google-sheets",
       "package": "@executor.sh/google-sheets",
-      "sourceSha256": "6797fcf479f434c0fbe3114768ce057efb35c907e9e8ad82073923c9eda37e47",
+      "sourceSha256": "e4e8a34b1af3fa02cb92faa10e948659296394643d383c3bfa82d4b08c748c6a",
       "methods": {
         "oauth": {
           "kind": "hosted",
@@ -2220,7 +2220,7 @@
     {
       "entry": "google-tasks",
       "package": "@executor.sh/google-tasks",
-      "sourceSha256": "4a5e6eaccfd518aa8dfaa5c60952410220b6d8b4e5dc7e8b4ae508985f8a3b4a",
+      "sourceSha256": "ae5162bdda12ea6b9a845a4436ea215dd0434d68f7b81ba58cf8360a4a2aebf9",
       "methods": {
         "oauth": {
           "kind": "hosted",
@@ -2386,6 +2386,16 @@
         "oauth": {
           "kind": "deferred",
           "message": "Signalbox has not verified one-click sign-in for HighLevel yet. You can connect with your own OAuth app."
+        }
+      }
+    },
+    {
+      "entry": "highseat",
+      "package": "@executor.sh/highseat",
+      "methods": {
+        "oauth": {
+          "kind": "deferred",
+          "message": "Signalbox has not verified one-click sign-in for Highseat yet. You can connect with your own OAuth app."
         }
       }
     },
@@ -2672,6 +2682,16 @@
         "oauth": {
           "kind": "deferred",
           "message": "Signalbox has not verified one-click sign-in for Klaviyo yet. You can connect with your own OAuth app."
+        }
+      }
+    },
+    {
+      "entry": "kling-ai",
+      "package": "@executor.sh/kling-ai",
+      "methods": {
+        "oauth": {
+          "kind": "deferred",
+          "message": "Signalbox has not verified one-click sign-in for Kling AI yet. You can connect with your own OAuth app."
         }
       }
     },
@@ -3104,6 +3124,16 @@
         "oauth": {
           "kind": "deferred",
           "message": "Signalbox has not verified one-click sign-in for Modem yet. You can connect with your own OAuth app."
+        }
+      }
+    },
+    {
+      "entry": "mofi",
+      "package": "@executor.sh/mofi",
+      "methods": {
+        "oauth": {
+          "kind": "deferred",
+          "message": "Signalbox has not verified one-click sign-in for Mofi yet. You can connect with your own OAuth app."
         }
       }
     },
@@ -4755,6 +4785,16 @@
       }
     },
     {
+      "entry": "trypost",
+      "package": "@executor.sh/trypost",
+      "methods": {
+        "oauth": {
+          "kind": "deferred",
+          "message": "Signalbox has not verified one-click sign-in for TryPost yet. You can connect with your own OAuth app."
+        }
+      }
+    },
+    {
       "entry": "tumblr",
       "package": "@executor.sh/tumblr",
       "methods": {
@@ -5574,6 +5614,10 @@
       "package": "@executor.sh/zoom",
       "methods": {
         "oauth": {
+          "kind": "deferred",
+          "message": "Signalbox has not verified one-click sign-in for Zoom yet. You can connect with your own OAuth app."
+        },
+        "publicClient": {
           "kind": "deferred",
           "message": "Signalbox has not verified one-click sign-in for Zoom yet. You can connect with your own OAuth app."
         }
