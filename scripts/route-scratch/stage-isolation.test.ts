@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { alchemyPreviewStateReader } from "../preview/inventory.ts";
 import { isRehearsalStage, stageOwnsName } from "../release/rehearsal-stage.ts";
 import { stageRepositories } from "../release/stage-teardown.ts";
-import { gatewayName, prefix, refusal, stages, workerName } from "./settings.ts";
+import { cellName, gatewayName, prefix, refusal, stages, workerName } from "./settings.ts";
 import { STAGE_PREFIXES, stageOwnership } from "./stage-api.mjs";
 
 const rehearsals = [
@@ -29,8 +29,10 @@ function scratchNames(stage: (typeof stages)[number]) {
   return [
     workerName(stage),
     gatewayName(stage),
+    cellName(stage),
     `${prefix(stage)}-pool`,
     physical("RouteGateway"),
+    physical("PoolCell"),
     physical("Pool"),
     // The same shapes with a rehearsal stage spelled inside, which only a prefix match would take.
     `${prefix(stage)}-test-rehearsal-1-pool-runtime-blue`,
@@ -99,14 +101,23 @@ test("the scratch guard refuses every rehearsal and preview stage", () => {
     );
 });
 
-test("the scratch workflow offers only its two stages and has no other trigger", () => {
+test("the scratch workflow offers only its two stages, and its schedule only sweeps", () => {
   const workflow = readFileSync(
     new URL("../../.github/workflows/route-scratch.yml", import.meta.url),
     "utf8",
   );
   const triggers = /^on:\n((?: {2}.*\n|\n)*)/mu.exec(workflow)?.[1] ?? "";
   const events = [...triggers.matchAll(/^ {2}([a-z_]+):/gmu)].map((match) => match[1]);
-  assert.deepEqual(events, ["workflow_dispatch"]);
+  assert.deepEqual(events, ["schedule", "workflow_dispatch"]);
+  // A scheduled run never reaches the gate, so it never deploys; its one job only sweeps Boat.
+  assert.match(workflow, /^ {2}gate:\n {4}if: github\.event_name == 'workflow_dispatch' && /mu);
+  const sweep =
+    /^ {2}boat-sweep:\n([\s\S]*?)(?=^ {2}[a-z0-9-]+:\n|(?![\s\S]))/mu.exec(workflow)?.[1] ?? "";
+  assert.match(sweep, /^ {4}if: github\.event_name == 'schedule' && /mu);
+  assert.deepEqual(
+    [...sweep.matchAll(/run: (.*)$/gmu)].map((match) => match[1]),
+    ['test "$GITHUB_REF" = refs/heads/main', "node scripts/route-scratch/sweep.ts"],
+  );
   const options = [...workflow.matchAll(/^\s+options: \[(.*)\]$/gmu)].map((match) => match[1]);
   assert.ok(
     options.includes(stages.join(", ")),

@@ -18,17 +18,20 @@ const workflow: { jobs: Record<string, Job> } = parse(
   readFileSync(new URL("../../.github/workflows/route-scratch.yml", import.meta.url), "utf8"),
 );
 
-test("the destroy's budget and one request after it fit inside the destroy step's limit", () => {
+test("the destroy's budget and one request after it fit inside each destroy step's limit", () => {
   const destroys = Object.values(workflow.jobs).flatMap((job) =>
     (job.steps ?? []).filter((step) => step.env?.ROUTE_SCRATCH_MODE === "destroy"),
   );
-  assert.equal(destroys.length, 1);
-  const limit = destroys[0]!["timeout-minutes"];
-  assert.ok(limit !== undefined, "the destroy step has a limit of its own");
-  assert.ok(
-    teardownBudgetMs + REQUEST_TIMEOUT_MS <= limit * 60_000,
-    `${teardownBudgetMs + REQUEST_TIMEOUT_MS} ms past ${limit} minutes`,
-  );
+  // One per stage job.
+  assert.equal(destroys.length, 2);
+  for (const destroy of destroys) {
+    const limit = destroy["timeout-minutes"];
+    assert.ok(limit !== undefined, "the destroy step has a limit of its own");
+    assert.ok(
+      teardownBudgetMs + REQUEST_TIMEOUT_MS <= limit * 60_000,
+      `${teardownBudgetMs + REQUEST_TIMEOUT_MS} ms past ${limit} minutes`,
+    );
+  }
 });
 
 // The nearest measured deploy: a scale-test stage with containers on ubuntu-latest took 2 min 8 s
