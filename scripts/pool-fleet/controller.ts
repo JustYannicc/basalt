@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Schema } from "effect";
-import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
 import { FleetConfiguration } from "../../src/pool/runtime-fleet/configuration.ts";
 import { currentCrashCommand } from "../../src/pool/runtime-crash-contract.ts";
 import {
@@ -27,7 +29,7 @@ import { runtimeBridgeKeyDigest } from "./runtime-slot-manifest.ts";
 
 /** The code this checkout builds; the controller refuses every command signed for other code. */
 export const checkoutControllerCode: ControllerCode = {
-  candidate: productionOpsRelease,
+  candidate: poolWorkerCandidate,
   workerInput: poolWorkerRevision,
 };
 

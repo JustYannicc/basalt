@@ -4,8 +4,17 @@ import { registerHooks } from "node:module";
 import { after, test } from "node:test";
 import { appModelPath } from "./app-model-contract.ts";
 import { codeHandoverHeader } from "./code-handover.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
-import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+
+// The platform's version metadata for the upload this fixture runs.
+const version = {
+  id: "11111111-1111-4111-8111-111111111111",
+  tag: "",
+  timestamp: "2026-11-29T10:00:00.000Z",
+};
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -33,7 +42,7 @@ const {
   ) => {
     alarm(): Promise<void>;
     fetch(request: Request): Promise<Response>;
-    deploymentIdentity(caller?: unknown): { candidate: string };
+    deploymentIdentity(caller?: unknown, callerVersion?: unknown): { candidate: string };
   };
 } = await import(workerModule);
 after(() => hooks.deregister());
@@ -139,6 +148,7 @@ test("a different deployed code hands the controller over: model calls are refus
     POOL_AUTH_DATABASE: { connectionString: "postgres://fixture" },
     POOL_APP_SIGNING_KEY: "ab".repeat(32),
     POOL_IMAGE_HASH: "fixture-image",
+    CF_VERSION_METADATA: version,
   });
   const drain = async () => {
     for (let i = 0; i < waitUntil.length; i++) await waitUntil[i];
@@ -162,8 +172,11 @@ test("a different deployed code hands the controller over: model calls are refus
   // The first warm may restart the fixture's container; only what the handover does is counted.
   const before = { starts: runtime.starts, destroys: runtime.destroys };
 
-  // The adoption read of an entrypoint on this same code changes nothing.
-  worker.deploymentIdentity({ candidate: productionOpsRelease, workerInput: poolWorkerRevision });
+  // The adoption read of an entrypoint on this same code and upload changes nothing.
+  worker.deploymentIdentity(
+    { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
+    version,
+  );
   worker.deploymentIdentity();
   await drain();
   assert.deepEqual(aborted, []);

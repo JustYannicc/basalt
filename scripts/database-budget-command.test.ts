@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { runDatabaseBudgetCommand } from "./database-budget-command.ts";
+import { runDatabaseBudgetCommand, servedBeforeApply } from "./database-budget-command.ts";
 import { DatabaseBudgetFailure } from "./database-budget-receipt.ts";
 
 const runtime = {
@@ -197,5 +197,43 @@ test("replacement readiness is aborted early enough to retain diagnostics and di
     assert.equal(clock, 125_000);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a wait is called skipped only when the release's own record shows the upload serving before its apply", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "serving-record-"));
+  const upload = "11111111-1111-4111-8111-111111111111";
+  const record = join(folder, "serving.json");
+  try {
+    // A plan that uploads no pool Worker leaves it out of the record: nothing of it was uploaded.
+    await writeFile(
+      record,
+      JSON.stringify({ workers: [{ fqn: "Api", script: "api", version: "x" }] }),
+    );
+    assert.equal(servedBeforeApply(record, upload), true);
+    // One that does records the version it replaced: the same one means the apply left it as it was.
+    await writeFile(
+      record,
+      JSON.stringify({ workers: [{ fqn: "PoolWorker", script: "pool", version: upload }] }),
+    );
+    assert.equal(servedBeforeApply(record, upload), true);
+    // Another one means this release uploaded it, whatever the first read found.
+    await writeFile(
+      record,
+      JSON.stringify({
+        workers: [
+          { fqn: "PoolWorker", script: "pool", version: "22222222-2222-4222-8222-222222222222" },
+        ],
+      }),
+    );
+    assert.equal(servedBeforeApply(record, upload), false);
+    // No record, or one that can't be read, makes no claim.
+    await writeFile(record, "not json");
+    assert.equal(servedBeforeApply(record, upload), false);
+    assert.equal(servedBeforeApply(join(folder, "missing.json"), upload), false);
+    assert.equal(servedBeforeApply(undefined, upload), false);
+    assert.equal(servedBeforeApply(record, undefined), false);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
   }
 });

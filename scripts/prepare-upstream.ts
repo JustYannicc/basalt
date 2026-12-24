@@ -68,8 +68,6 @@ writeFileSync(join(upstream, obsidianPluginVersionPath), obsidianPluginVersionSo
 writeFileSync(join(upstream, oauthClientIdRulePath), oauthClientIdRuleSource(root));
 // SDK sign-in state and credential use read the reviewed whole-list issuers.
 writeFileSync(join(upstream, wholeListIssuersPath), wholeListIssuersSource(root));
-// The pool Worker imports the release above, so its revision is computed after it is written.
-writePoolWorkerRevision(root, upstream);
 const dependencies = await installUpstreamDependencies(
   upstream,
   pin.commit,
@@ -99,6 +97,8 @@ const modules = join(root, "node_modules");
 if (!existsSync(modules)) symlinkSync(".upstream/apps/hosted/cloud/node_modules", modules, "dir");
 else if (!lstatSync(modules).isSymbolicLink())
   throw new Error("Basalt node_modules must link to the pinned cloud dependencies");
+// The pool Worker's revision hashes the installed packages it bundles, so it follows every install.
+writePoolWorkerRevision(root, upstream);
 const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: upstream, encoding: "utf8" });
 if (revision.stdout.trim() !== pin.commit)
   throw new Error("Upstream checkout differs from the pin");

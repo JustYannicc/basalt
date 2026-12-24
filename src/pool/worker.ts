@@ -46,7 +46,10 @@ import { runtimeHandoffPath } from "./runtime-slots/handoff-command.ts";
 import { throughController } from "./operations-call.ts";
 import { slotSelectionKey } from "./runtime-slots/storage.ts";
 import { deploymentReadinessPath, handleDeploymentReadiness } from "./deployment-readiness.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
 import { installNativePolicy } from "./native-policy-install.ts";
 import { handleRemovalIntent, removalIntentPath } from "./removal-intent.ts";
 import { pricedSummary } from "./model-history/priced-summary.ts";
@@ -144,7 +147,6 @@ import { containerAnswer } from "./controller-unsent.ts";
 import { readinessReadMs, runtimeStatusReadMs } from "./runtime-slots/forced-restart-timing.ts";
 import { captureAllowanceExpiry, captureError } from "../telemetry/sentry.ts";
 import { brand } from "../../brand.ts";
-import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
 import { importRemovalPath } from "./import-removal/contract.ts";
 import { importCompletionOpsPath } from "./model-history/import-completion-ops-paths.ts";
 import { handleImportCompletionOps } from "./model-history/import-completion-ops.ts";
@@ -174,6 +176,7 @@ import {
   decodeControllerCode,
   HandoverCount,
   handoverRefusal,
+  workerVersionOf,
 } from "./code-handover.ts";
 import { resumeGone, resumeRoute, toLayer, type StreamResumeInput } from "./stream-resume.ts";
 import { governedResume } from "./resume-admission.worker.ts";
@@ -208,6 +211,8 @@ export interface PoolEnvironment extends TelemetryEnv, SentryEnv, HandoffEnviron
   POOL_AVAILABILITY_TARGET?: string;
   POOL_AUTOMATIC_RECOVERY_TARGET?: string;
   TOOLS_SERVICE: Fetcher;
+  /** The platform's version metadata for the upload this code runs in. */
+  CF_VERSION_METADATA?: { id: string; tag: string; timestamp: string };
 }
 
 let controllerConstructions = 0;
@@ -272,7 +277,8 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
       },
     });
     this.handover = new CodeHandover({
-      own: { candidate: productionOpsRelease, workerInput: poolWorkerRevision },
+      own: { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
+      version: workerVersionOf(env.CF_VERSION_METADATA),
       storage: ctx.storage,
       inFlight: () => this.handoverCount.active,
       busy: () =>
@@ -297,7 +303,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
     this.handoff = new RuntimeHandoff(
       ctx,
       env,
-      { candidate: productionOpsRelease, workerInput: poolWorkerRevision },
+      { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
       {
         wrap: nativeResponse,
         retirementProvider: primaryRetirementProvider(
@@ -359,7 +365,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
     this.fleet = new PoolRuntimeFleet({
       ctx,
       env,
-      code: { candidate: productionOpsRelease, workerInput: poolWorkerRevision },
+      code: { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
       handoff: this.handoff,
       namespaces: () => this.fleetNamespaces(),
       provider: new RuntimeProviderReader(env.POOL_PROVIDER_OBSERVATION_TOKEN),
@@ -386,7 +392,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
           return ctx.id.toString();
         },
         imageHash: env.POOL_IMAGE_HASH,
-        release: productionOpsRelease,
+        release: poolWorkerCandidate,
         running: () => ctx.container?.running ?? false,
         status: () => {
           if (!ctx.container) throw new Error("Pool container unavailable");
@@ -456,7 +462,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
     this.candidateProbe = new RuntimeCandidateProbe({
       storage: ctx.storage,
       slots: this.handoff.storage,
-      code: { candidate: productionOpsRelease, workerInput: poolWorkerRevision },
+      code: { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
       secret: env.POOL_DEPLOYMENT_KEY ?? "",
       home: new ComputerHome(this.mirrorHome),
       schedule: (at) => this.alarms.schedule("home", at),
@@ -608,7 +614,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
       home: (path, init) => this.mirrorHome.response(path, init),
       storage: ctx.storage,
       secret: env.POOL_APP_SIGNING_KEY,
-      release: productionOpsRelease,
+      release: poolWorkerCandidate,
       databaseOrigin: `${database.hostname}:${database.port || "5432"}${database.pathname}`,
     });
     // The first event after a code update or eviction runs here, before any alarm could. Last, so
@@ -966,15 +972,21 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
     await reportPoolStorage(this.ctx.storage);
   }
 
-  /** `caller`: the deployed entrypoint's own code, passed only by its signed adoption read. */
-  deploymentIdentity(caller?: unknown) {
+  /**
+   * `caller` and `callerVersion`: the deployed entrypoint's own code and version, passed only by its
+   * signed adoption read. The answer names this instance's version, so readiness can tell whether
+   * it runs the entrypoint's upload.
+   */
+  deploymentIdentity(caller?: unknown, callerVersion?: unknown) {
     const code = caller === undefined ? undefined : decodeControllerCode(caller);
-    if (code) this.handover.offer(code);
+    if (code) this.handover.offer(code, workerVersionOf(callerVersion));
+    const version = workerVersionOf(this.env.CF_VERSION_METADATA)?.id;
     return {
-      candidate: productionOpsRelease,
+      candidate: poolWorkerCandidate,
       workerInput: poolWorkerRevision,
       imageHash: this.env.POOL_IMAGE_HASH,
       instanceId: this.ctx.id.toString(),
+      ...(version ? { version } : {}),
     };
   }
   async imageReleaseReady() {
@@ -1011,7 +1023,7 @@ export class PoolContainer extends DurableObject<PoolEnvironment> {
         request,
         this.handoff,
         {
-          candidate: productionOpsRelease,
+          candidate: poolWorkerCandidate,
           workerInput: poolWorkerRevision,
         },
         this.env.POOL_DEPLOYMENT_KEY ?? "",
@@ -1630,7 +1642,7 @@ export class PoolOperations extends WorkerEntrypoint<PoolEnvironment> {
       return handleDeploymentReadiness(
         request,
         {
-          candidate: productionOpsRelease,
+          candidate: poolWorkerCandidate,
           workerInput: poolWorkerRevision,
           imageHash: this.env.POOL_IMAGE_HASH,
         },
@@ -1638,11 +1650,13 @@ export class PoolOperations extends WorkerEntrypoint<PoolEnvironment> {
         (phase) =>
           // The envelope named exactly this code, so only a signed adoption read starts a handover.
           phase === "adoption"
-            ? singleton(this.env).deploymentIdentity({
-                candidate: productionOpsRelease,
-                workerInput: poolWorkerRevision,
-              })
+            ? singleton(this.env).deploymentIdentity(
+                { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
+                this.env.CF_VERSION_METADATA,
+              )
             : singleton(this.env).deploymentReady(),
+        Date.now,
+        workerVersionOf(this.env.CF_VERSION_METADATA)?.id,
       );
     if (path === runtimeRecoveryPath) return singleton(this.env).fetch(request);
     if (
@@ -1698,7 +1712,7 @@ export default {
         env,
         (pool) => singleton(env).availabilityProbe(pool, true),
         (pool) => singleton(env).reliabilitySlo(pool),
-        productionOpsRelease,
+        poolWorkerCandidate,
         {
           read: () => singleton(env).availabilityEpisode(),
           write: (episode) => singleton(env).recordAvailabilityEpisode(episode),

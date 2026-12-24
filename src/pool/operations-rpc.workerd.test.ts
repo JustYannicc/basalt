@@ -3,8 +3,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { loadMiniflare } from "../../scripts/startup-profiler/profile.ts";
-import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
 import {
   runtimeHandoffCommandPrefix,
   runtimeHandoffPath,
@@ -102,7 +104,7 @@ async function inspect() {
     const at = Date.now();
     const envelope = await signEnvelope(deploymentKey, runtimeHandoffCommandPrefix, {
       action: "inspect",
-      controllerCode: { candidate: productionOpsRelease, workerInput: poolWorkerRevision },
+      controllerCode: { candidate: poolWorkerCandidate, workerInput: poolWorkerRevision },
       at,
       expiresAt: at + 30_000,
     });
@@ -129,7 +131,7 @@ test(
     // The controller's own inspect: it names the code it runs and its recovery state.
     const { result } = JSON.parse(body);
     assert.deepEqual(result.controllerCode, {
-      candidate: productionOpsRelease,
+      candidate: poolWorkerCandidate,
       workerInput: poolWorkerRevision,
     });
     assert.ok(result.recovery, body);

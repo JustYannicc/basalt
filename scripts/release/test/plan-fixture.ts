@@ -583,6 +583,7 @@ const program = (declared: Declaration) =>
         accountId,
         key: Redacted.make("synthetic-deployment-key"),
         workerInput: "synthetic-worker-input",
+        workerCandidate: "1".repeat(40),
         imageHash: Output.literal("synthetic-image-input"),
       });
     return worker;

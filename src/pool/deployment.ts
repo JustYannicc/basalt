@@ -1,6 +1,9 @@
 import { poolWorkerCompatibility } from "./worker-compatibility.ts";
 import { productionOpsRelease } from "../../.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts";
-import { poolWorkerRevision } from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
+import {
+  poolWorkerCandidate,
+  poolWorkerRevision,
+} from "../../.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts";
 import * as Cloudflare from "alchemy/Cloudflare";
 import { Stage } from "alchemy/Stage";
 import { Config, Effect, Option, Redacted } from "effect";
@@ -79,6 +82,8 @@ export const poolWorker = Effect.gen(function* () {
       POOL_DEPLOYMENT_KEY: yield* Config.Redacted("POOL_DEPLOYMENT_KEY"),
       POOL_MANAGEMENT_KEY: yield* Config.Redacted("POOL_MANAGEMENT_KEY"),
       TOOLS_SERVICE: yield* Api,
+      // The platform's id for each upload: what the controller's code handover drains on.
+      CF_VERSION_METADATA: Cloudflare.Workers.VersionMetadata(),
       POOL_APP_SIGNING_KEY: yield* Config.Redacted("POOL_APP_SIGNING_KEY"),
       POOL_CLAUDE_QUOTA_DIAGNOSTIC: String(
         yield* Config.Boolean("POOL_CLAUDE_QUOTA_DIAGNOSTIC").pipe(Config.withDefault(false)),
@@ -99,7 +104,9 @@ export const poolWorker = Effect.gen(function* () {
   yield* poolWorkerAcceptance(worker, {
     adminUrl: database.adminUrl,
     runtimeLogin: database.runtimeRole,
+    // Every budget command records the release commit; the Worker itself never imports it.
     candidate: productionOpsRelease,
+    workerCandidate: poolWorkerCandidate,
     accountId: application.accountId,
     key: yield* Config.Redacted("POOL_DEPLOYMENT_KEY"),
     workerInput: poolWorkerRevision,

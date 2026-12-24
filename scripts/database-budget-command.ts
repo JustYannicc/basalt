@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { servedVersion } from "./database-budget-version.ts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
@@ -43,11 +45,32 @@ async function save(path: string, value: unknown) {
   await writeFile(path, JSON.stringify(value) + "\n", { mode: 0o600 });
 }
 
+/**
+ * Whether the pool Worker ran `version` before this release's apply, by the release's own record of
+ * the serving uploads (`deploy.ts serving`): a plan that uploads no pool Worker leaves it out, and
+ * one that does records the version it replaces. No record means no claim.
+ */
+export function servedBeforeApply(record: string | undefined, version: string | undefined) {
+  if (!record || !version) return false;
+  try {
+    const { workers } = JSON.parse(readFileSync(record, "utf8")) as {
+      workers?: { fqn?: unknown; version?: unknown }[];
+    };
+    if (!Array.isArray(workers)) return false;
+    const pool = workers.find((worker) => worker.fqn === "PoolWorker");
+    return pool === undefined || pool.version === version;
+  } catch {
+    return false;
+  }
+}
+
 export async function runDatabaseBudgetCommand(
   source: NodeJS.ProcessEnv,
   args: string[],
   adapters: {
     open?: (...args: Parameters<typeof openDeploymentReadiness>) => Promise<RuntimeConnection>;
+    /** The version the deployment serves now, read for every readiness request. */
+    version?: (signal: AbortSignal) => Promise<string>;
     check?: typeof checkDatabaseBackends;
     now?: () => number;
     timeout?: (milliseconds: number) => AbortSignal;
@@ -77,7 +100,8 @@ export async function runDatabaseBudgetCommand(
   const path = source.DATABASE_BUDGET_RECEIPT ?? "";
   const candidate = source.GITHUB_SHA ?? "unknown";
   const target = {
-    candidate,
+    // The Worker's own content candidate; GITHUB_SHA is the release commit the receipt records.
+    candidate: source.DATABASE_BUDGET_CANDIDATE ?? candidate,
     workerInput: source.DATABASE_BUDGET_WORKER_INPUT ?? "",
     imageHash: source.DATABASE_BUDGET_IMAGE_HASH ?? "",
   };
@@ -85,6 +109,7 @@ export async function runDatabaseBudgetCommand(
   const commandMs = mode === "ready" ? databaseReadinessCommandMs : databaseVerificationCommandMs;
   let refusals: BudgetReceipt["refusals"];
   let reconnect: ((signal: AbortSignal) => Promise<RuntimeConnection>) | undefined;
+  let saidFirstRead = false;
   const awaitReady = async (signal: AbortSignal) => {
     for (;;) {
       try {
@@ -94,6 +119,19 @@ export async function runDatabaseBudgetCommand(
             pause(readinessRetryMs, until, (milliseconds) => schedule(milliseconds, "retry")),
           refused: (refusal) => {
             refusals = { count: (refusals?.count ?? 0) + 1, ...refusal };
+          },
+          // Said once, by the readiness command only, and only for a wait that refused nothing: a
+          // wait that never ran is never read as one that passed. The skip is claimed only when the
+          // release's own record of the serving upload before its apply shows this one: a ready
+          // first read after an upload the platform reset onto silently is no skip.
+          skipped: (ready) => {
+            if (mode !== "ready" || refusals !== undefined || saidFirstRead) return;
+            saidFirstRead = true;
+            if (servedBeforeApply(source.DATABASE_BUDGET_SERVING, ready.version))
+              console.log(
+                `pool adoption wait skipped: production already runs revision ${ready.workerInput} and image ${ready.imageHash}`,
+              );
+            else console.log(`pool readiness passed at its first read, on upload ${ready.version}`);
           },
         });
       } catch (error) {
@@ -182,6 +220,7 @@ export async function runDatabaseBudgetCommand(
           accountId: source.CLOUDFLARE_ACCOUNT_ID ?? "",
           key: source.POOL_DEPLOYMENT_KEY ?? "",
           target,
+          version: adapters.version ?? servedVersion(source, worker),
         });
         opening.then(
           (connection) => {
