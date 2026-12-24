@@ -60,10 +60,16 @@ async function within({ deadlineMs, work }: Check): Promise<CheckOutcome> {
 export async function runSchedule(schedule: Schedule, log: (line: string) => void) {
   const results: Record<string, CheckOutcome> = {};
   const one = async (check: Check) => {
-    results[check.name] = (check.needs ?? []).every((need) => results[need] === "passed")
-      ? await within(check)
-      : "not run";
-    log(JSON.stringify({ check: check.name, result: results[check.name] }));
+    if (!(check.needs ?? []).every((need) => results[need] === "passed")) {
+      results[check.name] = "not run";
+      log(JSON.stringify({ check: check.name, result: results[check.name] }));
+      return;
+    }
+    // How long it ran, so a run shows how much of each deadline was left; a number, nothing else.
+    const started = performance.now();
+    results[check.name] = await within(check);
+    const ms = Math.round(performance.now() - started);
+    log(JSON.stringify({ check: check.name, result: results[check.name], ms }));
   };
   for (const step of steps(schedule)) await Promise.all(step.map(one));
   return results;
