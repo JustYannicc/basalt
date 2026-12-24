@@ -250,7 +250,8 @@ test("the workflow offers only the stage; the key reaches only the dispatched jo
   }
   // The guard reads the attempt GitHub gives every run, so a re-run is refused.
   assert.doesNotMatch(dispatched, /GITHUB_RUN_ATTEMPT:/u);
-  assert.doesNotMatch(scheduled, /EMULATED_UPSTREAM_KEY|environment:/u);
+  assert.doesNotMatch(scheduled, /EMULATED_UPSTREAM_KEY|name: emulated-upstream/u);
+  assert.match(scheduled, /environment:\n\s+name: release-keys\n/u);
   // Dispatches and the expiry queue in separate groups, so the hourly run never cancels a
   // pending dispatch; only the expiry may read the workflow's runs.
   assert.doesNotMatch(workflow, /^concurrency:/mu);

@@ -147,9 +147,9 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-latest
-    # Only main may use it (docs/self-hosting.md).
+    # Only main may use it (docs/self-hosting.md). Never emulated-upstream, which holds the key.
     environment:
-      name: emulated-upstream
+      name: release-keys
       deployment: false
     timeout-minutes: 20
     env:
