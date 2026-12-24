@@ -1,0 +1,7 @@
+model {
+  extend basalt.build {
+    metadata {
+      constraint "The host's answers about one account's routing, routing decisions and tool-call traffic (its read and its live watch), and its reset API, follow the account's read rule: managing it, or using it with its read grant. Credit routing and routing decisions send the pool only the accounts the caller may read; tool-call traffic is counted, and watched on the change feed, only for those, and a watch whose readable accounts change restarts with a resync; a pool owner reads an account's banked resets only under its read rule and spends one only under its refresh rule too, with the refusal anyone else gets. Using an account alone never shows these."
+    }
+  }
+}
