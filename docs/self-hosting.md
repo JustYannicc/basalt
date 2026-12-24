@@ -80,7 +80,7 @@ Fleet cells are declared by the stack: `POOL_FLEET_BUILD` builds both colours fr
 
 GitHub Actions is authoritative for every deploy input; Alchemy-generated credentials, encrypted Cloudflare state and its bootstrap secrets are managed runtime copies, with plaintext scratch allowed only on ephemeral Actions runners and never in the repo, logs, artifacts or persisted developer storage.
 
-A job that uses these secrets names a GitHub environment that only `main` may use, so a changed workflow on another branch can't read them once they live there. `production-release` holds what a release needs, `release-keys` the client signing keys, the update token and the maintenance jobs' keys, and `emulated-upstream` what the acceptance load needs. A secret used from two environments is stored in both. The release preview and its cleanup still read repository secrets; `scripts/ci-production-secrets.test.ts` refuses any other job that does.
+A job that uses these secrets names a GitHub environment that only `main` may use: `production-release` for a release, `release-keys` for signing the clients, the update token and maintenance, and `emulated-upstream` for the acceptance load. Most values are still repository secrets, which such a job reads as long as its environment has no secret of that name. Before deleting a repository secret, store it in every environment whose jobs use it. Only the release preview and its cleanup name no environment; `scripts/ci-production-secrets.test.ts` refuses any other job with secrets that doesn't.
 
 After resetting lost deployment metadata on a healthy state backend, redeploy from Actions to adopt named infrastructure and regenerate database roles.
 

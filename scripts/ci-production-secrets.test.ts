@@ -310,6 +310,13 @@ function violations(files: File[], providers: Record<string, Provider> = mainCom
 test("a job with secrets names a main-only environment, beyond the release preview's own two", () => {
   // A branch's changed workflow reads every repository secret, but no environment's. These two hold
   // the release preview's keys until stages get credentials of their own.
+  const cleanup = workflows.find(({ name }) => name === "release-cleanup.yml")!.workflow;
+  const known = knownExposure["release-preview.yml/preview"]!;
+  assert.deepEqual(
+    secretsOf(cleanup, cleanup.jobs.cleanup!).filter((secret) => !known.includes(secret)),
+    [],
+    "the cleanup holds nothing the preview doesn't",
+  );
   const without = ["release-cleanup.yml/cleanup", ...Object.keys(knownExposure)].sort();
   const mainOnly = ["emulated-upstream", "production-release", "release-keys"];
   const found = workflows.flatMap(({ name, workflow }) =>
