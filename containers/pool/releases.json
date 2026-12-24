@@ -3,17 +3,17 @@
   "artifacts": {
     "home": {
       "repository": "router-for-me/CLIProxyAPIHome",
-      "tag": "v1.1.6",
-      "commit": "eca75d683c89c1e66a07865d9de530c6cae3ef9f",
+      "tag": "v1.3.1",
+      "commit": "c82206072961f5ccebb4c7e09f6e2e21968f5864",
       "binary": "cli-proxy-api",
       "assets": {
         "amd64": {
-          "name": "CLIProxyAPIHome_1.1.6_linux_amd64_no-plugin.tar.gz",
-          "sha256": "e437899f97c0c64dbda1d7e3483dbbd2375d2cb3c849b52309006c14da1074f4"
+          "name": "CLIProxyAPIHome_1.3.1_linux_amd64_no-plugin.tar.gz",
+          "sha256": "83204aab5c505c5b18fdca4e45ffacd7cc7bf8347ab46c9f547c8fe6d09a3ff2"
         },
         "arm64": {
-          "name": "CLIProxyAPIHome_1.1.6_linux_aarch64_no-plugin.tar.gz",
-          "sha256": "a8ca8efbe41b8de27fc933499312fd2f58c78fc3b888e4a73e5d838d851c12b5"
+          "name": "CLIProxyAPIHome_1.3.1_linux_aarch64_no-plugin.tar.gz",
+          "sha256": "d50b31260c885e691f80e6db2261d23ae17e25fcf1398e34b5ec5f4e8b0aa854"
         }
       }
     },
