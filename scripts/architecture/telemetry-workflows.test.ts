@@ -24,5 +24,12 @@ test("every release job with a capture key also receives its configured region",
         expect(scope!.POSTHOG_HOST, `${name}:${job}`).toBe("${{ secrets.POSTHOG_HOST }}");
     }
   }
-  expect(releases.sort()).toEqual(["production.yml:production", "release.yml:release"]);
+  expect(releases.sort()).toEqual([
+    // One time only: they copy and compare the pair; leaves with move-secrets.yml.
+    "move-secrets.yml:production-release",
+    "move-secrets.yml:repository",
+    "move-secrets.yml:seal",
+    "production.yml:production",
+    "release.yml:release",
+  ]);
 });
