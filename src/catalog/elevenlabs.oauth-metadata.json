@@ -31,7 +31,11 @@
     "user_read",
     "pronunciation_dictionaries_read",
     "pronunciation_dictionaries_write",
-    "webhooks_write"
+    "webhooks_write",
+    "workspace_members_read",
+    "workspace_members_invite",
+    "workspace_members_update",
+    "group_members_manage"
   ],
   "authorization_response_iss_parameter_supported": true,
   "client_id_metadata_document_supported": true,
