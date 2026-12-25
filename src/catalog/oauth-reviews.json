@@ -4211,7 +4211,7 @@
           "kind": "automatic",
           "protocol": "dcr",
           "metadata": "https://mcp.sentry.dev/.well-known/oauth-authorization-server",
-          "metadataSha256": "48af54e2e9736b4e947a3250093ec3c1fef2924aa7a38949047e9fc898fc0033"
+          "metadataSha256": "3cdb72d41d3370d9e889806d7fe764b51e2d2d3d5ef369af1914f473675ba1ed"
         }
       },
       "sourceSha256": "5f5b2cb5e5513ed4a647f7d3517d06dfe07f9c762bfb572909fea5e3b5945357"
