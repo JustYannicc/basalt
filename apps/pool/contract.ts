@@ -46,7 +46,8 @@ export interface UsageWindow {
   readonly observedAt: string | null;
 }
 
-export type AccountState = "active" | "disabled" | "unavailable" | "error";
+/** `withheld`: the viewer may not read this account, so its state isn't shown to them. */
+export type AccountState = "active" | "disabled" | "unavailable" | "error" | "withheld";
 
 /** How current the account's limit reading is: `never` before its first reading. */
 export type ReadingFreshness = "fresh" | "stale" | "never";
@@ -358,6 +359,8 @@ export type ControlErrorCode =
   | "ProviderAppConnectionRequired"
   | "unauthorized"
   | "not_owner"
+  /** The caller may not read this account, or a read that would show they may failed. */
+  | "not_readable"
   | "unknown_provider"
   | "invalid_query"
   | "invalid_session"

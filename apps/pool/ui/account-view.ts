@@ -1,5 +1,6 @@
 import type { SelectedAccountView } from "apps";
 import type { Account } from "../contract.ts";
+import { withheldFromViewer } from "../withheld.ts";
 
 /** A pool member with the provider app's own view of it, when the pool could read one. */
 type Member = Account & { readonly nativeView?: SelectedAccountView };
@@ -18,10 +19,9 @@ export type Inspection =
   | { readonly kind: "native"; readonly reports: Reports };
 
 export function inspection(account: Member): Inspection {
-  if (account.nativeAccountId === null) return { kind: "withheld" };
   const view = account.nativeView;
+  if (withheldFromViewer(account) || view?.state === "denied") return { kind: "withheld" };
   if (view === undefined) return { kind: "pool" };
-  if (view.state === "denied" || !view.canInspect) return { kind: "withheld" };
   return { kind: "native", reports: view.observations?.reports ?? [] };
 }
 
