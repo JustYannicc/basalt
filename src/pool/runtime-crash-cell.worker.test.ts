@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fleetWorkerFixture } from "../../scripts/pool-tests/runtime-fleet-worker.ts";
 import { runtimeFixtureCode } from "../../scripts/pool-tests/runtime-handoff-proofs.ts";
 import { deploymentReadinessPrefix } from "./deployment-readiness.ts";
 import { RuntimeFleetState } from "./runtime-fleet/state.ts";
 import { homeTopologyPath } from "./runtime-crash-cell.ts";
-import { crashAuditKey, crashNonceKey } from "./runtime-crash-contract.ts";
+import { crashAuditKey, crashLatchMs, crashNonceKey } from "./runtime-crash-contract.ts";
 import type { SlotIdentity } from "./runtime-slots/contract.ts";
 import {
   answerTopology,
@@ -20,7 +21,7 @@ type Fleet = Awaited<ReturnType<typeof fleetWorkerFixture>>;
 /** One ready cell beside the primary. The cell's Home answers its topology read with `topology`. */
 async function ready(
   context: TestContext,
-  topology: () => Response = () => Response.json(null),
+  topology: () => Response | Promise<Response> = () => Response.json(null),
   runtimeBindings?: Readonly<Record<string, string>>,
 ) {
   const f = await fleetWorkerFixture(runtimeBindings ? { runtimeBindings } : {});
@@ -93,6 +94,7 @@ async function crash(
     nonce: string;
     operator: string;
     at: number;
+    expiresAt: number;
   },
 ) {
   return f.worker.runtimeHandoff(
@@ -133,7 +135,7 @@ test(
     assert.equal(response.status, 200, await response.clone().text());
     assert.deepEqual(cell.calls.signals, [9]);
     assert.deepEqual(f.old.calls.signals, []);
-    // The Home read is the last thing the cell does before it signals.
+    // The Home read is the last thing the cell reads from its container before it signals.
     assert.deepEqual(events.slice(-2), ["topology", "signal"]);
     assert.deepEqual(await f.inspect(), before, "a cell kill must not change the selection");
     const audit = await cell.storage.get<{ command: typeof command; status: string }>(
@@ -181,6 +183,28 @@ test(
     assert.deepEqual(cell.calls.signals, [9]);
   },
 );
+
+test("a follower cell whose own reads are slow at peak is still killed inside the capacity proof", async (context) => {
+  // Release 52 at peak: the target's health and Home reads took a few hundred ms each and run
+  // twice around the audit, longer together than the 1 s a sibling's capacity proof may live.
+  const { f, cell, command, events } = await ready(context, async () => {
+    await delay(450);
+    return Response.json(followerTopology());
+  });
+  const health = cell.hooks.health;
+  cell.hooks.health = async () => {
+    await delay(300);
+    await health();
+  };
+  const response = await crash(f, command);
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(cell.calls.signals, [9]);
+  assert.deepEqual(f.old.calls.signals, []);
+  // Both rounds of the cell's own checks ran, the second after the audit was armed.
+  assert.deepEqual(events, ["health", "topology", "health", "topology", "signal"]);
+  const audit = await cell.storage.get<{ status: string }>(crashAuditKey(command.nonce));
+  assert.equal(audit?.status, "signalled");
+});
 
 test("a cell command cannot name the selected primary", { timeout: 15_000 }, async (context) => {
   const { f, cell, command } = await ready(context, () => Response.json(followerTopology()));
@@ -331,7 +355,7 @@ for (const [name, reply, reason] of [
   );
 
 test(
-  "without the stage binding, the primary on a proven follower Home is killed, and the Home read is last",
+  "without the stage binding, the primary on a proven follower Home is killed, its Home read before the signal",
   { timeout: 15_000 },
   async (context) => {
     const { f, cell, command } = await ready(context, () => Response.json(followerTopology()));
@@ -400,24 +424,132 @@ test(
   },
 );
 
+/** What only the controller signs: the prepare it sends first, and the fire after its proof. */
+function controllerPackets(f: Fleet) {
+  const packet = (fields: Record<string, unknown>) => ({
+    controllerCode: runtimeFixtureCode,
+    action: "runtime-crash",
+    ...fields,
+  });
+  const sign = (value: unknown) =>
+    signEnvelope(f.old.env.POOL_DEPLOYMENT_KEY!, deploymentReadinessPrefix, value);
+  return {
+    prepare: (fields: Record<string, unknown>) => sign({ prepare: packet(fields) }),
+    fire: (fields: Record<string, unknown>, checkedAt = Date.now()) =>
+      sign({
+        command: packet(fields),
+        sibling: f.old.identity(),
+        checkedAt,
+        expiresAt: checkedAt + 500,
+      }),
+  };
+}
+
 test("a cell's own end refuses a controller-signed cell packet that names no pool, before its health", async (context) => {
   const { f, cell, command, events } = await ready(context, () =>
     Response.json(followerTopology()),
   );
-  // What only the controller can sign, as it signs a crash that passed its own checks.
-  const authorize = (packet: Record<string, unknown>) =>
-    signEnvelope(f.old.env.POOL_DEPLOYMENT_KEY!, deploymentReadinessPrefix, {
-      command: { controllerCode: runtimeFixtureCode, action: "runtime-crash", ...packet },
-      sibling: f.old.identity(),
-      checkedAt: Date.now(),
-      expiresAt: Date.now() + 500,
-    });
+  const { prepare, fire } = controllerPackets(f);
   const { onlyPool: _pool, ...unnamed } = command;
-  await assert.rejects(cell.endpoint.crash(await authorize(unnamed)));
+  await assert.rejects(cell.endpoint.prepareCrash(await prepare(unnamed)));
+  await assert.rejects(cell.endpoint.crash(await fire(unnamed)));
   assert.equal(events.join(","), "", "no health read, no topology read, no signal");
   assert.deepEqual(cell.calls.signals, []);
   assert.equal(await cell.storage.get(crashAuditKey(command.nonce)), undefined);
   // The same packet with its pool goes on to the cell's own checks.
-  await cell.endpoint.crash(await authorize(command)).catch(() => {});
+  await cell.endpoint.prepareCrash(await prepare(command));
   assert.ok(events.includes("health"), events.join(","));
+  assert.deepEqual(cell.calls.signals, [], "a prepare never signals");
+});
+
+test("a prepared cell admits nothing until its fire, and only that nonce's fire signals", async (context) => {
+  const { f, cell, command } = await ready(context, () => Response.json(followerTopology()));
+  const { prepare, fire } = controllerPackets(f);
+  const reasons = refusals(context);
+  await cell.endpoint.prepareCrash(await prepare(command));
+  const order: string[] = [];
+  const done = () => void order.push("queued");
+  // Any work in the cell's queue, as a call's admission is.
+  const queued = cell.endpoint.checkStill(command.identity).then(done, done);
+  await assert.rejects(cell.endpoint.crash(await fire({ ...command, nonce: crypto.randomUUID() })));
+  assert.deepEqual(reasons(), ["unprepared"]);
+  assert.deepEqual(cell.calls.signals, []);
+  order.push("fire");
+  await cell.endpoint.crash(await fire(command));
+  await queued;
+  assert.deepEqual(order, ["fire", "queued"]);
+  assert.deepEqual(cell.calls.signals, [9]);
+  const audit = await cell.storage.get<{ status: string }>(crashAuditKey(command.nonce));
+  assert.equal(audit?.status, "signalled");
+});
+
+test("a prepared kill whose fire never comes signals nothing and frees the queue at its bound", async (context) => {
+  const { f, cell, command } = await ready(context, () => Response.json(followerTopology()));
+  const { prepare, fire } = controllerPackets(f);
+  const reasons = refusals(context);
+  await cell.endpoint.prepareCrash(await prepare(command));
+  const started = performance.now();
+  await cell.endpoint.checkStill(command.identity);
+  const waited = performance.now() - started;
+  assert.ok(waited >= crashLatchMs - 50 && waited < crashLatchMs + 1_000, `${waited} ms`);
+  // Late, it finds nothing holding the queue for it, so the container it would hit is unchecked.
+  await assert.rejects(cell.endpoint.crash(await fire(command)));
+  assert.deepEqual(reasons(), ["unprepared"]);
+  assert.deepEqual(cell.calls.signals, []);
+  assert.equal(cell.ctx.container.running, true);
+  const audit = await cell.storage.get<{ status: string }>(crashAuditKey(command.nonce));
+  assert.equal(audit?.status, "armed");
+  // Nothing was signalled under this nonce, so the same kill signed again, as a lane rerun under
+  // one GO signs it, arms it again. Another kill under the nonce never does.
+  await assert.rejects(
+    cell.endpoint.prepareCrash(await prepare({ ...command, operator: "another-operator" })),
+  );
+  const rerun = { ...command, at: Date.now(), expiresAt: Date.now() + 30_000 };
+  await cell.endpoint.prepareCrash(await prepare(rerun));
+  await cell.endpoint.crash(await fire(rerun));
+  assert.deepEqual(cell.calls.signals, [9]);
+});
+
+test("a fire whose proof ran out still lets the prepared cell's queue go at once", async (context) => {
+  const { f, cell, command } = await ready(context, () => Response.json(followerTopology()));
+  const { prepare, fire } = controllerPackets(f);
+  await cell.endpoint.prepareCrash(await prepare(command));
+  await assert.rejects(cell.endpoint.crash(await fire(command, Date.now() - 1_000)));
+  const started = performance.now();
+  await cell.endpoint.checkStill(command.identity);
+  assert.ok(performance.now() - started < crashLatchMs / 2, "the refused fire let the queue go");
+  assert.deepEqual(cell.calls.signals, []);
+  const audit = await cell.storage.get<{ status: string }>(crashAuditKey(command.nonce));
+  assert.equal(audit?.status, "armed");
+});
+
+test("a kill refused after its prepare lets the cell's queue go at once, and reruns under the same nonce", async (context) => {
+  let reads = 0;
+  let unnamed: { release(): Promise<void> } | undefined;
+  const { f, cell, command } = await ready(context, async () => {
+    // Read twice per prepare. While the first prepare holds the cell, a call the controller can't
+    // name is counted on it, as one placed there at peak would be.
+    if (++reads === 2) {
+      const counted = await new RuntimeFleetState(f.old.storage, 4).acquire(
+        Number.MAX_SAFE_INTEGER,
+      );
+      assert.ok(counted.kind === "runtime");
+      unnamed = counted;
+    }
+    return Response.json(followerTopology());
+  });
+  const refused = await crash(f, command);
+  assert.equal(refused.status, 409);
+  assert.match(reason(await refused.json()), /other_pool_in_flight$/u);
+  assert.deepEqual(cell.calls.signals, []);
+  const started = performance.now();
+  await cell.endpoint.checkStill(command.identity);
+  assert.ok(performance.now() - started < crashLatchMs / 2, "the release let the queue go");
+  assert.equal(await f.old.storage.get(crashNonceKey(command.nonce)), undefined, "nonce unspent");
+  await unnamed!.release();
+  // The lane's rerun under the same GO: the same nonce, signed again.
+  const at = Date.now();
+  const rerun = await crash(f, { ...command, at, expiresAt: at + 30_000 });
+  assert.equal(rerun.status, 200, await rerun.clone().text());
+  assert.deepEqual(cell.calls.signals, [9]);
 });

@@ -64,7 +64,7 @@
     },
     "src/pool/runtime-crash-owner.ts": {
       "count": 1,
-      "reason": "Decodes Basalt's own signed crash authorization."
+      "reason": "Decodes Basalt's own signed crash preparation or authorization."
     },
     "src/pool/runtime-fleet/configuration.ts": {
       "count": 1,
