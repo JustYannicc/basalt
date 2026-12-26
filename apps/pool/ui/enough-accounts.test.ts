@@ -633,7 +633,7 @@ test("an account whose read failed twice makes the lab's answer not known for th
   assert.deepEqual([alone?.weekly, missingWeeklyText(alone!)], [null, "1 couldn't be read"]);
   const [refused] = enoughRows(view([...used, withheld("c", false)]), learning, undefined, now);
   assert.equal(refused?.verdict?.chip, "Learning");
-  assert.equal(uncountedText(refused!), "1 has no weekly reading");
+  assert.equal(uncountedText(refused!), "1 not shown to you");
 });
 
 // A verdict is shown when it would be the same whatever the unread account holds. Only "every
@@ -757,5 +757,51 @@ test("a projected run-out stays Tight beside a failed read, even with every othe
   assert.equal(
     of([failed("c"), failed("d")], 604_800)?.text,
     "Projected to run out ~Fri 18:00. 2 accounts couldn't be read on the last check.",
+  );
+});
+
+// An account this viewer may not read has no state shown: it counts as neither serving nor not, the
+// page says so, and "every serving account read 0 left" isn't claimed while it's there.
+test("an account not shown to the viewer counts on neither side of serving", () => {
+  const hidden: Member = {
+    ...seat("b", "claude", null),
+    state: "withheld",
+    plan: null,
+    windows: [],
+    freshness: "never",
+    nativeAccountId: null,
+  };
+  const paused: Member = { ...seat("c", "claude", 0.4), state: "disabled" };
+  const [row] = enoughRows(
+    view([seat("a", "claude", 0), hidden, paused]),
+    learning,
+    undefined,
+    now,
+  );
+  assert.deepEqual([row?.notServing, row?.notShown, row?.unread, row?.serving], [1, 1, 0, 1]);
+  assert.equal(uncountedText(row!), "1 of 2 isn't serving · 1 not shown to you");
+  assert.equal(row && weeklyText(row).label, "serving account's weekly left");
+  // The one serving account shown is at 0, but the one not shown might have room.
+  assert.equal(row?.verdict?.chip, "Learning");
+  const [alone] = enoughRows(view([hidden]), learning, undefined, now);
+  assert.deepEqual([alone?.notServing, missingWeeklyText(alone!)], [0, "1 not shown to you"]);
+  // An account not shown alone makes the weekly figure partial.
+  const [partial] = enoughRows(view([seat("a", "claude", 0.5), hidden]), learning, undefined, now);
+  assert.equal(partial && weeklyText(partial).label, "serving account's weekly left");
+  // Beside a failed read, an account not shown keeps the answer from being "not known": with it
+  // never read, "used up" can't be the answer whatever the failed one holds.
+  const failed: Member = { ...hidden, id: "c", state: "withheld", viewUnavailable: true };
+  const [both] = enoughRows(
+    view([seat("a", "claude", 0), hidden, failed]),
+    learning,
+    undefined,
+    now,
+  );
+  assert.deepEqual(
+    [
+      both?.verdict?.chip,
+      both?.verdict?.text.endsWith("1 account couldn't be read on the last check."),
+    ],
+    ["Learning", true],
   );
 });
