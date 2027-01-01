@@ -39,6 +39,7 @@
     "scripts/scale-test/stack.ts",
     "scripts/route-scratch/stack.ts",
     "scripts/route-scratch/worker.ts",
+    "scripts/route-scratch/boat-machine.ts",
     "scripts/scale-test/worker.ts",
     "scripts/emulated-upstream/stack.ts",
     "scripts/emulated-upstream/worker.ts",

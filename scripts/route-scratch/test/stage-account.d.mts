@@ -31,6 +31,8 @@ export interface FakeAccountOptions {
     readonly refuseTag?: Readonly<Record<string, RegistryRefusal>>;
     readonly collectAfter?: number;
     readonly artifacts?: readonly RegistryArtifact[];
+    /** The registry ends a tag list with an empty page that still links on. */
+    readonly emptyEnd?: boolean;
   };
 }
 export interface FakeAccount {

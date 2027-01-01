@@ -11,7 +11,7 @@ import {
   type StageImage,
   type StageWorkers,
 } from "./stage-api.mjs";
-import { gatewayName, prefix, workerName, type Stage } from "./settings.ts";
+import { applicationNames, prefix, workerName, type Stage } from "./settings.ts";
 
 /** How long a destroy waits before it reads again what an accepted delete left listed. */
 export const readBackPauseMs = 20_000;
@@ -51,10 +51,10 @@ export const empty = (resources: Inventory) =>
 export const inert = (resources: Inventory) =>
   resources.applications.length + resources.namespaces.length + resources.scripts.length === 0;
 
-/** The stage's two named resources, both present: the Worker and the gateway application. */
+/** The stage's named resources, all present: the Worker and each of its container applications. */
 export const deployed = (resources: Inventory, stage: Stage) =>
   resources.scripts.some((row) => row.id === workerName(stage)) &&
-  resources.applications.some((row) => row.name === gatewayName(stage));
+  applicationNames(stage).every((name) => resources.applications.some((row) => row.name === name));
 
 /** A destroy that stopped before its read-back finished, with the record it had gathered. */
 export class TeardownStopped extends Error {

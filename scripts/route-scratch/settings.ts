@@ -14,12 +14,56 @@ export type Mode = (typeof modes)[number];
 export const prefix = (stage: Stage) => `basalt-${stage.replace(/^test-/u, "")}`;
 export const workerName = (stage: Stage) => `${prefix(stage)}-pool`;
 export const gatewayName = (stage: Stage) => `${prefix(stage)}-route-gateway`;
+/** The exit-node run's pool cell: main's pool image, run standalone with a fixed node config. */
+export const cellName = (stage: Stage) => `${prefix(stage)}-pool-cell`;
+/** The container applications a stage owns; each one's image sits in a repository of that name. */
+export const applicationNames = (stage: Stage) =>
+  stage === "test-route-scratch-2" ? [gatewayName(stage), cellName(stage)] : [gatewayName(stage)];
+
+/**
+ * Every limit of the exit-node run, in minutes; the workflow's own step limits are these.
+ * `lifetime` is a cap Boat holds from the machine's creation (`ttlSeconds`): at it Boat stops the
+ * machine whatever the job does. 120 is the most a Boat trial allows. The machine has to run only
+ * until the run step ends; the destroy and the sweeps delete it running or stopped. The deploy's
+ * limit applies on stage 2's path only. Whether each step's code fits its limit is measured, not
+ * summed: see `worst-case.test.ts` and `workflow-exit.test.ts`.
+ */
+export const exitRunLimits = {
+  lifetime: 120,
+  runStep: 108,
+  deploy: 30,
+  destroy: 18,
+  sweep: 13,
+  job: 200,
+  dailyJob: 20,
+} as const;
+
+/** A step's time outside the code it runs and the waits measured there: node's start and the lines. */
+export const stepStartAllowanceMs = 60_000;
+
+/** The echo stand-in's TCP port on the Boat machine, above the usual ephemeral ranges. */
+export const echoPort = 61443;
+
+/**
+ * The one Boat machine of a dispatched exit-node run, unique per attempt so Boat's 24-hour
+ * idempotency key is never replayed for a machine already deleted.
+ */
+export function machineName(runId: string | undefined, attempt: string | undefined) {
+  if (
+    !runId ||
+    !/^[1-9][0-9]{0,19}$/u.test(runId) ||
+    !attempt ||
+    !/^[1-9][0-9]{0,3}$/u.test(attempt)
+  )
+    throw new Error("route_scratch_run_id_missing");
+  return `basalt-route-scratch-${runId}-${attempt}`;
+}
 
 /** `coordinator-YYYY-MM-DD-<text>`: the coordinator's written word for this one run. */
 const goText = /^coordinator-([0-9]{4})-([0-9]{2})-([0-9]{2})-[a-z0-9][a-z0-9-]{0,62}$/u;
 
 /** Credentials the guard must not see: it runs before any of them is loaded. */
-const credentials = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"] as const;
+const credentials = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "BOAT_API_TOKEN"] as const;
 
 export type Refusal =
   | "route_scratch_outside_actions"
