@@ -39,6 +39,7 @@
     "framework-release.ts",
     "scripts/artifacts-http-failure.ts",
     "scripts/database-budget-command.ts",
+    "scripts/database-budget-version.ts",
     "scripts/database-budget-postgres.ts",
     "scripts/database-budget-readiness.ts",
     "scripts/database-budget-receipt.ts",

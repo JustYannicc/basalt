@@ -4,8 +4,7 @@ import { PoolRuntimeBlue, PoolHomePeer } from './src/pool/worker.ts';
 import { RuntimeWitnessStore } from './src/pool/runtime-slots/witness-store.ts';
 import { runtimeConfiguration, configurationDigest } from './src/pool/runtime-slots/configuration.ts';
 import { launchTokenHash } from './src/pool/launch-ledger.ts';
-import { productionOpsRelease } from './.upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts';
-import { poolWorkerRevision } from './.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts';
+import { poolWorkerCandidate, poolWorkerRevision } from './.upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts';
 export { PoolHomePeer };
 const bootId='11111111-1111-1111-1111-111111111111';
 function target(ctx) { return {format:'pool-runtime-slot-v1',controllerId:'a'.repeat(64),slotId:'alarm-runtime',
@@ -14,7 +13,7 @@ function target(ctx) { return {format:'pool-runtime-slot-v1',controllerId:'a'.re
 async function seed(ctx,env) {
  const t=target(ctx),configuration=runtimeConfiguration({...env,POOL_HOME_PEER_ORDINAL:'1'}),at=Date.now();
  const authorization={format:'pool-runtime-attestation-v1',kind:'initial-start',operationId:'alarm-proof',
- manifestDigest:'d'.repeat(64),controllerCode:{candidate:productionOpsRelease,workerInput:poolWorkerRevision},
+ manifestDigest:'d'.repeat(64),controllerCode:{candidate:poolWorkerCandidate,workerInput:poolWorkerRevision},
  target:t,configurationFingerprint:await configurationDigest(configuration),
  selection:{expectedEpoch:0,active:null,policyDigest:'e'.repeat(64),revisions:[]},at,expiresAt:at+60000,
  provider:{accountId:'account',namespaceId:'namespace',applicationId:'blue',applicationVersion:'1',

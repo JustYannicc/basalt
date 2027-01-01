@@ -149,6 +149,35 @@ test("a start in flight across a release adopts the controller's new code once a
   assert.notDeepEqual(s.f.transport.modelStubs, [], "no call reached the cell");
 });
 
+test("a release that reaches a start's endpoint before the controller hands over is admitted once it does, with no quarantine", async (context) => {
+  const s = await stuckFleet(context, { demand: 1 });
+  // The platform resets the endpoint object onto the release first; the controller still runs the
+  // code before it, as when its own handover is still draining.
+  const start = await startAcrossRelease(s, {
+    replace: () => {
+      const reset = s.f.ctx.abort;
+      assert.ok(reset, "the fixture's object can't be reset");
+      reset("platform reset");
+    },
+  });
+  start.healthy();
+  let row = await s.pass();
+  assert.notEqual(row?.phase, "quarantined", "quarantined while the controller hadn't handed over");
+  // The controller's handover lands inside the endpoint's adoption window.
+  s.replaceController(releasedCode);
+  while ((row = await s.pass())?.phase !== "ready") {
+    assert.notEqual(row?.phase, "quarantined", `quarantined (${row?.reason})`);
+    assert.ok(Date.now() - start.since <= startingBoundMs, "not admitted inside its start bound");
+  }
+  assert.ok(
+    s.f.calls.resets.filter((reason) => reason === "code adoption").length <= 1,
+    "the endpoint adopted more than once",
+  );
+  const before = s.rootCalls();
+  assert.equal(await s.forward(), 200);
+  assert.equal(s.rootCalls(), before, "the call went to the root");
+});
+
 test("a start in flight across a release whose endpoint can't adopt is quarantined at once and stopped, never holding its place for its container's life", async (context) => {
   const s = await stuckFleet(context, { demand: 1, abort: false });
   const start = await startAcrossRelease(s);

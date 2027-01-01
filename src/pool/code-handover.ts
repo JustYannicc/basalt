@@ -16,6 +16,8 @@ export const codeHandoverHeader = "X-Signalbox-Pool-Handover";
 const pollMs = 250;
 /** How long refusals outlast the reset call, in case the platform doesn't reset the object. */
 const graceMs = 5_000;
+/** How long the handover's record may take to write before the reset goes ahead without it. */
+const recordWriteBoundMs = 2_000;
 /**
  * A recorded handover keeps a new instance that still runs the old code from draining again: the
  * platform hasn't served it the new version yet. Past this, the record no longer counts.
@@ -26,6 +28,9 @@ const HandoverRecord = Schema.Struct({
   from: ControllerCode,
   to: ControllerCode,
   at: Schema.Number,
+  // The version ids of the handover, when they were known; a record from before them has neither.
+  fromVersion: Schema.optional(Schema.String),
+  toVersion: Schema.optional(Schema.String),
 });
 type EndReason = "drained" | "bound";
 
@@ -34,6 +39,42 @@ export const decodeControllerCode = (value: unknown) => {
   const decoded = Schema.decodeUnknownOption(ControllerCode)(value);
   return decoded._tag === "Some" ? decoded.value : undefined;
 };
+
+/**
+ * The platform's version of the Worker an object runs (its version metadata binding): a new id for
+ * every upload, whatever changed, with the upload's time.
+ */
+export const WorkerVersion = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/u)),
+  timestamp: Schema.String,
+});
+export type WorkerVersion = typeof WorkerVersion.Type;
+
+/** The version a binding or a read names, or nothing when it names none or not one. */
+export const workerVersionOf = (value: unknown): WorkerVersion | undefined => {
+  const decoded = Schema.decodeUnknownOption(WorkerVersion)(value);
+  return decoded._tag === "Some" && Number.isFinite(Date.parse(decoded.value.timestamp))
+    ? { id: decoded.value.id, timestamp: decoded.value.timestamp }
+    : undefined;
+};
+
+/**
+ * Whether `caller` is an upload other than this object's own. An unknown version on either side
+ * always is: two absent ids are never the same upload. Versions have no order here: an older one,
+ * as a rollback re-points to, drains like any other once a read names it. What keeps two versions answering at
+ * once from draining the controller back and forth is the adoption read itself: only an
+ * entrypoint on the version the release signed passes it (`handleDeploymentReadiness`).
+ */
+export const otherUpload = (caller: WorkerVersion | undefined, own: WorkerVersion | undefined) =>
+  !caller || !own || caller.id !== own.id;
+
+interface HandoverTarget {
+  code: ControllerCode;
+  version?: WorkerVersion | undefined;
+}
+
+const sameHandoverTarget = (left: HandoverTarget, right: HandoverTarget) =>
+  sameControllerCode(left.code, right.code) && left.version?.id === right.version?.id;
 
 /** The retryable answer clients already follow; nothing was sent, so a re-send starts nothing twice. */
 export function handoverRefusal(request: Request) {
@@ -112,6 +153,8 @@ function untilEnded(response: Response, end: () => void) {
 
 interface Dependencies {
   own: ControllerCode;
+  /** The version this instance runs; absent when the platform names none. */
+  version?: WorkerVersion | undefined;
   storage: { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void> };
   /** Finite model calls admitted on this object (HandoverCount). Sockets are left out. */
   inFlight(): number;
@@ -127,18 +170,21 @@ interface Dependencies {
 
 /**
  * Hands the controller over to newly deployed code without cutting a model stream. The new
- * entrypoint's signed adoption read names its code; when that differs from this object's own, the
- * object stops admitting new model calls, waits for those in flight within the bound, records the
- * handover, and resets itself. Without this the platform resets it unannounced minutes later and
- * cuts whatever is in flight.
+ * entrypoint's signed adoption read names its code and its version; when either differs from this
+ * object's own (`otherUpload`), the object stops admitting new model calls, waits for those in
+ * flight within the bound, records the handover, and resets itself. A recent record of the same
+ * handover from this object's own code and upload means it already handed over: it waits for the
+ * platform to serve the new upload instead of draining again.
+ * Without this the platform resets it unannounced minutes later and cuts whatever is in flight. The
+ * version catches every upload the code can't show, such as a changed binding.
  */
 export class CodeHandover {
   private deps: Dependencies;
   private started?: number;
   private ended?: number;
   private starting = false;
-  /** The code this instance already found recorded, so its later adoption reads stay quiet. */
-  private waitingFor?: ControllerCode;
+  /** The handover this instance already found recorded, so its later adoption reads stay quiet. */
+  private waitingFor?: HandoverTarget;
   constructor(deps: Dependencies) {
     this.deps = deps;
   }
@@ -152,36 +198,45 @@ export class CodeHandover {
   get draining() {
     // In memory only. It ends by itself shortly after the reset call even if no reset came.
     if (this.started === undefined) return false;
-    return this.now() < (this.ended ?? this.started + this.bound()) + graceMs;
+    return this.now() < (this.ended ?? this.started + this.bound() + recordWriteBoundMs) + graceMs;
   }
-  /** The deployed entrypoint's code, from its signed adoption read only. Idempotent. */
-  offer(caller: ControllerCode) {
+  /** The deployed entrypoint's code and version, from its signed adoption read only. Idempotent. */
+  offer(caller: ControllerCode, version?: WorkerVersion) {
+    const to = { code: caller, version };
     if (
-      sameControllerCode(caller, this.deps.own) ||
-      (this.waitingFor !== undefined && sameControllerCode(caller, this.waitingFor)) ||
+      (sameControllerCode(caller, this.deps.own) && !otherUpload(version, this.deps.version)) ||
+      (this.waitingFor !== undefined && sameHandoverTarget(to, this.waitingFor)) ||
       this.starting ||
       this.draining
     )
       return;
     this.starting = true;
     this.deps.defer(
-      this.begin(caller).finally(() => {
+      this.begin(to).finally(() => {
         this.starting = false;
       }),
     );
   }
-  private async begin(to: ControllerCode) {
-    const own = this.deps.own;
+  private async begin(to: HandoverTarget) {
+    const own = { code: this.deps.own, version: this.deps.version };
+    const versions = { fromVersion: own.version?.id ?? null, toVersion: to.version?.id ?? null };
     const raw = await this.deps.storage.get(recordKey);
     const record = raw === undefined ? undefined : Schema.decodeUnknownOption(HandoverRecord)(raw);
     if (
       record?._tag === "Some" &&
-      sameControllerCode(record.value.from, own) &&
-      sameControllerCode(record.value.to, to) &&
+      sameControllerCode(record.value.from, own.code) &&
+      sameControllerCode(record.value.to, to.code) &&
+      record.value.fromVersion === own.version?.id &&
+      record.value.toVersion === to.version?.id &&
       this.now() - record.value.at < recordTtlMs
     ) {
       this.waitingFor = to;
-      console.info("POOL_CODE_HANDOVER", { outcome: "waiting_for_platform", from: own, to });
+      console.info("POOL_CODE_HANDOVER", {
+        outcome: "waiting_for_platform",
+        from: own.code,
+        to: to.code,
+        ...versions,
+      });
       return;
     }
     const startedAt = this.now();
@@ -192,15 +247,34 @@ export class CodeHandover {
       busy = false;
     try {
       atStart = this.deps.inFlight();
-      // Written first, so nothing is awaited between the last idle check and the reset. It only
-      // keeps a new instance on the old code from draining again, so losing it costs at most a
-      // second drain and the handover goes ahead without it.
-      await this.deps.storage
-        .put(recordKey, { from: own, to, at: startedAt })
-        .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"));
       const wait = this.deps.wait ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms)));
       const pending = () => this.deps.inFlight() > 0 || this.deps.busy?.() === true;
-      while (pending() && this.now() - startedAt < this.bound()) await wait(pollMs);
+      const within = () => this.now() - startedAt < this.bound();
+      // Written once the drain has ended, so an instance restarted in the middle of one finds no
+      // record and drains again rather than wait while it admits calls the platform's reset would
+      // cut. The drain refuses new calls, so only object work can start during the write: the wait
+      // runs again for it. A write that fails or doesn't confirm within its bound doesn't hold the
+      // reset; the refusals cover the bound, and the next instance, finding no record, drains again
+      // at its next adoption read.
+      for (;;) {
+        while (pending() && within()) await wait(pollMs);
+        let bounded: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.deps.storage.put(recordKey, {
+            from: own.code,
+            to: to.code,
+            at: startedAt,
+            ...(own.version ? { fromVersion: own.version.id } : {}),
+            ...(to.version ? { toVersion: to.version.id } : {}),
+          }),
+          new Promise((done) => {
+            bounded = setTimeout(done, recordWriteBoundMs);
+          }),
+        ])
+          .catch(() => console.error("POOL_CODE_HANDOVER_RECORD_PENDING"))
+          .finally(() => clearTimeout(bounded));
+        if (!pending() || !within()) break;
+      }
       remaining = this.deps.inFlight();
       busy = this.deps.busy?.() === true;
     } catch (error) {
@@ -217,8 +291,9 @@ export class CodeHandover {
       busy,
       startedAt,
       waitedMs: this.ended - startedAt,
-      from: own,
-      to,
+      from: own.code,
+      to: to.code,
+      ...versions,
     });
     try {
       this.deps.abort("code handover");

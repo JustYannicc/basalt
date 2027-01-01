@@ -23,7 +23,6 @@ const SHA = /^[a-f0-9]{40}$/u;
 export const perReleaseFiles = [
   ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts",
   ".upstream/apps/hosted/server/src/implementation/catalog-app-release.ts",
-  ".upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts",
 ];
 
 /**

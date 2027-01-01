@@ -28,6 +28,7 @@ import type { Snapshot } from "./plan-summary.ts";
 import { resolvePathFlags } from "./entry-paths.ts";
 import { assignEnvironment } from "./process-env.ts";
 import { failureReport, progressTracker } from "./public-report.ts";
+import { planIdentityLine } from "./identity-line.ts";
 import { isRehearsalStage } from "./rehearsal-stage.ts";
 import { safeJson } from "./safe-json.ts";
 import { readOnlyRun, stageRowsOf, wireConfigFor, wireHolds } from "./wire-config.ts";
@@ -279,8 +280,8 @@ if (command === "boot" || command === "accept") {
       // The identity the deployed Worker embeds (src/pool/worker.ts), from the same generated files.
       const controllerCode = {
         candidate: await generated(
-          ".upstream/apps/hosted/cloud/src/implementation/production-ops-release.ts",
-          "productionOpsRelease",
+          ".upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts",
+          "poolWorkerCandidate",
         ),
         workerInput: await generated(
           ".upstream/apps/hosted/server/src/implementation/pool-worker-revision.ts",
@@ -868,6 +869,10 @@ try {
           yield* Effect.promise(() =>
             summary(["Why the rows plan:", ...reasons.map((reason) => `- ${reason}`)].join("\n")),
           );
+          // Which identity the pool Worker has, content or the commit fallback, in every plan. It
+          // never rejects, so it can't change the digest, rows or outcome computed above.
+          const identity = yield* Effect.promise(() => planIdentityLine(root));
+          yield* Effect.promise(() => summary(identity));
           return { snapshot, digest, planned };
         }
         if (command === "apply" && values["plan-digest"] !== digest)

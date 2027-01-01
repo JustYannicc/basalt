@@ -59,13 +59,22 @@ export async function openDeploymentReadiness(options: {
   accountId: string;
   key: string;
   target: Pick<RuntimeReady, "candidate" | "workerInput" | "imageHash">;
+  /** The version the release deployed; every request signs it, so only that upload can answer. */
+  version: (signal: AbortSignal) => Promise<string>;
   connect?: (path: string) => Promise<PoolOperationsPlatform>;
 }) {
   const { service, close } = await openPoolOperations(options);
-  const request = async (signal: AbortSignal, phase: ReadinessPhase) => {
+  // Read for every request: a later upload in the same release moves the target with it.
+  const served = (signal: AbortSignal) =>
+    bounded(options.version(signal), signal).catch((error: unknown) => {
+      if (signal.aborted) throw error;
+      throw new ReadinessResponseError(503, { outcome: "version-unread", stage: "readiness" });
+    });
+  const request = async (signal: AbortSignal, phase: ReadinessPhase, version: string) => {
     const at = Date.now();
     const envelope = await signEnvelope(options.key, deploymentReadinessPrefix, {
       ...options.target,
+      version,
       ...(phase === "adoption" ? { phase } : {}),
       at,
       expiresAt: at + 60_000,
@@ -91,7 +100,7 @@ export async function openDeploymentReadiness(options: {
   return {
     close,
     adoption: async (signal: AbortSignal) => {
-      const response = await request(signal, "adoption");
+      const response = await request(signal, "adoption", await served(signal));
       if (!response.ok && response.status !== 503) {
         await bounded(response.body?.cancel() ?? Promise.resolve(), signal);
         throw new ReadinessResponseError(response.status);
@@ -114,10 +123,15 @@ export async function openDeploymentReadiness(options: {
       return { adopted: true, observed: identity };
     },
     ready: async (signal: AbortSignal) => {
-      const response = await request(signal, "runtime");
+      const version = await served(signal);
+      const response = await request(signal, "runtime", version);
       if (!response.ok)
         throw new ReadinessResponseError(response.status, await readinessRefusal(response, signal));
-      return decodeRuntimeReady(await bounded(response.json(), signal), options.target);
+      const ready = decodeRuntimeReady(await bounded(response.json(), signal), options.target);
+      // The entrypoint checked it; a receipt from any other upload is still no readiness.
+      if (ready.version !== version)
+        throw new ReadinessResponseError(503, { outcome: "adopting", stage: "version" });
+      return ready;
     },
   };
 }
@@ -151,16 +165,22 @@ export async function readyAfterAdoption(
     signal: AbortSignal;
     pause: (signal: AbortSignal) => Promise<void>;
     refused: (refusal: ReadinessRefusal) => void;
+    /** Production already ran this code, image and upload at the first read: nothing to wait for. */
+    skipped?: (ready: RuntimeReady) => void;
   },
 ): Promise<RuntimeReady> {
   const { signal } = options;
   let observed: Pick<ReadinessRefusal, "adopted" | "candidateMatches"> = {};
-  for (;;) {
+  for (let first = true; ; first = false) {
     const answer = await bounded(connection.ready(signal), signal).catch((error: unknown) => {
       if (error instanceof ReadinessResponseError && settles(error.status)) return error;
       throw error;
     });
-    if (!(answer instanceof ReadinessResponseError)) return answer;
+    if (!(answer instanceof ReadinessResponseError)) {
+      if (first && answer.version !== undefined && answer.version === answer.entryVersion)
+        options.skipped?.(answer);
+      return answer;
+    }
     // Says which side refused: an object still on the old code, or the runtime behind a new one.
     // One slow answer may not use up the wait, so it gets no longer than a pause.
     const adoption = connection.adoption
