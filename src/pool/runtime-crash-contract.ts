@@ -62,6 +62,25 @@ export const RuntimeCrashAuthorization = Schema.Struct({
   expiresAt: Time,
 });
 export type RuntimeCrashAuthorization = typeof RuntimeCrashAuthorization.Type;
+/**
+ * The controller asks the target to prepare a kill before it proves a sibling's capacity, because
+ * the target's own reads take longer at peak than that proof may live. Its own field, so neither
+ * packet can be read as the other.
+ */
+export const RuntimeCrashPreparation = Schema.Struct({ prepare: RuntimeCrashCommand });
+/** The controller refused after the prepare: the target lets its queue go now. Never signals. */
+export const RuntimeCrashRelease = Schema.Struct({ release: RuntimeCrashCommand });
+/**
+ * How long a prepared target holds its queue for the fire. Past it nothing is signalled and the
+ * audit stays armed.
+ */
+export const crashLatchMs = 2_000;
+/** The target's answer to a prepare: `at` is when its hold began, on its own clock. */
+export const isCrashPrepared = Schema.is(
+  Schema.Struct({ prepared: Schema.Literal(true), at: Time }),
+);
+/** The controller's proof ends this long before the hold may: room for the two clocks to differ. */
+export const crashHoldMarginMs = 500;
 export const crashNonceKey = (nonce: string) => `runtime-crash:command:${nonce}`;
 export const crashAuditKey = (nonce: string) => `runtime-crash:audit:${nonce}`;
 

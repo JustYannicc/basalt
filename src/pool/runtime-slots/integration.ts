@@ -199,6 +199,9 @@ export class RuntimeHandoff {
       slot.retirement?.operationId ?? `primary-drain-${selection!.epoch}-${slot.target.slotId}`;
     return this.slots.retireDrained(operationId);
   }
+  prepareCrash(identity: SlotIdentity, envelope: string) {
+    return this.driver.prepareCrash(identity, envelope);
+  }
   crash(identity: SlotIdentity, envelope: string) {
     return this.driver.crash(identity, envelope);
   }

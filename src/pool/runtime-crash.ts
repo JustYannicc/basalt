@@ -3,8 +3,11 @@ import { deploymentReadinessPrefix } from "./deployment-readiness.ts";
 import { signEnvelope } from "./token.ts";
 import {
   CrashPoolRefused,
+  crashHoldMarginMs,
+  crashLatchMs,
   crashNonceKey,
   currentCrashCommand,
+  isCrashPrepared,
   namesItsPool,
   targetsCell,
   type RuntimeCrashCommand,
@@ -111,51 +114,58 @@ export class RuntimeCrash {
       if (!row) throw new SlotRefused("identity");
       if (row.phase !== "ready")
         throw new SlotRefused(row.phase === "draining" ? "draining" : "unhealthy");
+      // Read again in the decision below. Here it only spares the target a prepare.
+      assertOnlyPool(command.onlyPool, row.active, this.deps.inFlight(command.identity));
     } else await handoff.activeHealth();
-    const driver = new BoundSlotDriver((identity) => this.deps.endpoint(identity));
-    const candidates = (await state.inspect()).filter(
-      (row) =>
-        row.phase === "ready" &&
-        row.identity &&
-        row.active < permission.configuration.targetActive &&
-        row.target.instanceId !== command.identity.instanceId,
+    const { targetActive } = permission.configuration;
+    // Also taken again below: a kill refused for capacity never holds its target.
+    await this.capacity(command, cell, targetActive);
+    const sign = (value: unknown) =>
+      signEnvelope(this.deps.secret, deploymentReadinessPrefix, value);
+    // The target's own checks first: its health and Home reads take longer at peak than a
+    // capacity proof may live. Passed, they hold its queue for the fire.
+    const fire = await handoff
+      .prepareCrash(command.identity, await sign({ prepare: command }))
+      .then((answer: unknown) => {
+        // The hold began when the target answered, and never after this answer arrived.
+        const began = isCrashPrepared(answer) ? Math.min(answer.at, Date.now()) : Date.now();
+        return this.decide(
+          command,
+          cell,
+          selection,
+          permission,
+          began + crashLatchMs - crashHoldMarginMs,
+        );
+      })
+      .catch(async (error: unknown) => {
+        // Refused after the prepare, no nonce spent: the target's queue goes now, not at its bound.
+        await handoff.crash(command.identity, await sign({ release: command })).catch(() => {});
+        throw error;
+      });
+    const receipt = await handoff.crash(command.identity, fire.envelope);
+    await storage.put(crashNonceKey(command.nonce), {
+      ...fire.submitted,
+      status: "returned",
+      receipt,
+    });
+    return receipt;
+  }
+  /** The proof, signed, and the decision that records this nonce before any fire is sent. */
+  private async decide(
+    command: RuntimeCrashCommand,
+    cell: boolean,
+    selection: SlotSelection,
+    permission: NonNullable<Awaited<ReturnType<RuntimeFleetConfiguration["inspect"]>>>,
+    holdEndsAt: number,
+  ) {
+    const { storage, state, configuration } = this.deps;
+    const { targetActive } = permission.configuration;
+    const { sibling, capacityExpiresAt } = await this.capacity(
+      command,
+      cell,
+      targetActive,
+      holdEndsAt,
     );
-    let sibling: SlotIdentity | undefined;
-    let capacityExpiresAt = 0;
-    for (const row of candidates) {
-      const started = Date.now();
-      try {
-        const health = Schema.decodeUnknownSync(
-          Schema.Struct({
-            identity: Schema.NullOr(SlotIdentity),
-            ready: Schema.Boolean,
-            leaseMs: Schema.Number.check(
-              Schema.isInt(),
-              Schema.isBetween({ minimum: 0, maximum: 1_500 }),
-            ),
-          }),
-        )(await driver.inspectCrash(row.identity!, command.nonce));
-        if (!health.ready || !sameIdentity(health.identity ?? undefined, row.identity!)) continue;
-        capacityExpiresAt = Math.min(started + 1_000, started + health.leaseMs, command.expiresAt);
-        if (capacityExpiresAt <= Date.now()) continue;
-        sibling = row.identity;
-        break;
-      } catch (error) {
-        if (!(error instanceof SlotRefused)) throw error;
-      }
-    }
-    if (!sibling && cell) {
-      // The primary has no request cap, so it absorbs a cell's traffic whenever it serves.
-      const started = Date.now();
-      try {
-        const health = await handoff.activeHealth();
-        capacityExpiresAt = Math.min(started + 1_000, started + health.leaseMs, command.expiresAt);
-        if (capacityExpiresAt > Date.now()) sibling = health.identity;
-      } catch (error) {
-        if (!(error instanceof SlotRefused)) throw error;
-      }
-    }
-    if (!sibling) throw new SlotRefused("unhealthy");
     const checkedAt = Date.now();
     const envelope = await signEnvelope(this.deps.secret, deploymentReadinessPrefix, {
       command,
@@ -180,27 +190,87 @@ export class RuntimeCrash {
         !current.enabled ||
         (cell && !target) ||
         // An unchanged selection, checked above, is what keeps a primary sibling valid.
-        (!sameIdentity(selection.active.identity, sibling!) &&
+        (!sameIdentity(selection.active.identity, sibling) &&
           !live.some(
             (row) =>
               row.phase === "ready" &&
-              sameIdentity(row.identity, sibling!) &&
+              sameIdentity(row.identity, sibling) &&
               row.active < current.configuration.targetActive,
           )) ||
         capacityExpiresAt <= Date.now()
       )
         throw new SlotRefused("selection");
-      // Read in this decision, beside the ledger count it is checked against. A call placed on the
-      // cell after this commits is not seen here, but the cell runs the kill in the same queue that
-      // admits its model calls: one reaching the cell after the kill waits behind it, finds the
-      // container stopped and is placed again unsent. Only a call whose whole path to the cell
-      // beats the kill's single hop is admitted and cut, inside the capacity proof's 1 s bound.
+      // Read in this decision, beside the ledger count it is checked against. The prepared cell
+      // admits no call until the fire: one placed on it now waits, finds the container stopped and
+      // is placed again unsent. Only calls admitted before the prepare are cut, and this counts them.
       if (cell)
         assertOnlyPool(command.onlyPool, target!.active, this.deps.inFlight(command.identity));
       await transaction.put(crashNonceKey(command.nonce), submitted);
     });
-    const receipt = await handoff.crash(command.identity, envelope);
-    await storage.put(crashNonceKey(command.nonce), { ...submitted, status: "returned", receipt });
-    return receipt;
+    return { envelope, submitted };
+  }
+  /**
+   * A sibling that can take the target's calls, proven by its own lease: a ready cell below the
+   * target, or for a cell the primary. The proof lives at most 1 s from before its read, and ends
+   * a margin before the target's hold (`holdEndsAt`), so a fire the target still finds valid
+   * still finds its queue held, as long as the two clocks differ by less than the margin.
+   */
+  private async capacity(
+    command: RuntimeCrashCommand,
+    cell: boolean,
+    targetActive: number,
+    holdEndsAt = Number.POSITIVE_INFINITY,
+  ) {
+    const { handoff, state } = this.deps;
+    const driver = new BoundSlotDriver((identity) => this.deps.endpoint(identity));
+    const candidates = (await state.inspect()).filter(
+      (row) =>
+        row.phase === "ready" &&
+        row.identity &&
+        row.active < targetActive &&
+        row.target.instanceId !== command.identity.instanceId,
+    );
+    for (const row of candidates) {
+      const started = Date.now();
+      try {
+        const health = Schema.decodeUnknownSync(
+          Schema.Struct({
+            identity: Schema.NullOr(SlotIdentity),
+            ready: Schema.Boolean,
+            leaseMs: Schema.Number.check(
+              Schema.isInt(),
+              Schema.isBetween({ minimum: 0, maximum: 1_500 }),
+            ),
+          }),
+        )(await driver.inspectCrash(row.identity!, command.nonce));
+        if (!health.ready || !sameIdentity(health.identity ?? undefined, row.identity!)) continue;
+        const capacityExpiresAt = Math.min(
+          started + 1_000,
+          started + health.leaseMs,
+          command.expiresAt,
+          holdEndsAt,
+        );
+        if (capacityExpiresAt > Date.now()) return { sibling: row.identity!, capacityExpiresAt };
+      } catch (error) {
+        if (!(error instanceof SlotRefused)) throw error;
+      }
+    }
+    if (cell) {
+      // The primary has no request cap, so it absorbs a cell's traffic whenever it serves.
+      const started = Date.now();
+      try {
+        const health = await handoff.activeHealth();
+        const capacityExpiresAt = Math.min(
+          started + 1_000,
+          started + health.leaseMs,
+          command.expiresAt,
+          holdEndsAt,
+        );
+        if (capacityExpiresAt > Date.now()) return { sibling: health.identity, capacityExpiresAt };
+      } catch (error) {
+        if (!(error instanceof SlotRefused)) throw error;
+      }
+    }
+    throw new SlotRefused("unhealthy");
   }
 }

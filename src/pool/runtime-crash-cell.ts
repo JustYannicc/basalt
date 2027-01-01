@@ -1,6 +1,10 @@
 import { Schema } from "effect";
 import { deploymentReadinessPrefix } from "./deployment-readiness.ts";
-import { RuntimeCrashAuthorization, targetsCell } from "./runtime-crash-contract.ts";
+import {
+  RuntimeCrashAuthorization,
+  RuntimeCrashPreparation,
+  targetsCell,
+} from "./runtime-crash-contract.ts";
 import { SlotRefused } from "./runtime-slots/contract.ts";
 import { openEnvelope } from "./token.ts";
 
@@ -30,11 +34,19 @@ export type HomeCrashRefusal =
  */
 const topologyReadTimeoutMs = 1_000;
 
-/** The owner verifies the envelope. An unreadable one counts as a cell, so the check still runs. */
+/**
+ * The owner verifies the envelope, a preparation or an authorization. An unreadable one counts as a
+ * cell, so the follower check still runs.
+ */
 export async function crashTargetsCell(secret: string, envelope: string) {
   try {
     const opened = await openEnvelope(secret, deploymentReadinessPrefix, envelope);
-    return targetsCell(Schema.decodeUnknownSync(RuntimeCrashAuthorization)(opened).command);
+    const preparation = Schema.decodeUnknownOption(RuntimeCrashPreparation)(opened);
+    return targetsCell(
+      preparation._tag === "Some"
+        ? preparation.value.prepare
+        : Schema.decodeUnknownSync(RuntimeCrashAuthorization)(opened).command,
+    );
   } catch {
     return true;
   }
