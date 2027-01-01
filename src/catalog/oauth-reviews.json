@@ -1503,7 +1503,7 @@
           "kind": "automatic",
           "protocol": "cimd",
           "metadata": "https://api.us.elevenlabs.io/.well-known/oauth-authorization-server",
-          "metadataSha256": "e0584bd446a34b5ffbc1974b1fcb245b25cb51580fc20aa3c47ef2ae34d9d271"
+          "metadataSha256": "d4f1744efea34d0db4164dcbb165581db17e91388561a46c9001a9673ff9388c"
         }
       }
     },
