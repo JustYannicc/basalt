@@ -884,7 +884,7 @@
           "kind": "automatic",
           "protocol": "cimd",
           "metadata": "https://clerk.clerk.com/.well-known/oauth-authorization-server",
-          "metadataSha256": "6aa0f1966e8c3f3a1c1e0fd5e15861b8c9f4b5ac37c7ddb1ac64b90397c75cd6"
+          "metadataSha256": "b16ae40addc4ce3fbecb09750a02e53aac773c806e0abb9636bb712eb5896060"
         }
       }
     },

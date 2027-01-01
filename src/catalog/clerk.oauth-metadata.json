@@ -30,6 +30,7 @@
     "poppy:browser-sign-in",
     "application_domains:manage",
     "application_domains:read",
+    "application_logs:read",
     "applications:manage",
     "applications:read",
     "organizations:read",

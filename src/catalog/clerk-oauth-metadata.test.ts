@@ -11,7 +11,7 @@ test("Clerk's reviewed protected-resource list and browser sign-in scope still r
   // protected-resource list from server metadata, so neither addition changes a grant.
   const addedScope = "poppy:browser-sign-in";
   // Scopes Clerk advertised after that change, each re-pinned by the drift workflow.
-  const laterScopes = ["support_tickets:manage"];
+  const laterScopes = ["support_tickets:manage", "application_logs:read"];
   assert.ok(clerkMetadata.scopes_supported.includes(addedScope));
   const { protected_resources: added, ...unchanged } = clerkMetadata;
   assert.deepEqual(added, ["https://clerk.com"]);
