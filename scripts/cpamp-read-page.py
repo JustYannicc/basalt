@@ -2,6 +2,7 @@
 
 Run with Python on the source host. The database is opened read-only and every
 page closes its transaction before emitting output. No source file is copied.
+With --watermark it reads only the highest event id, so an export can pin it.
 """
 import argparse
 import hashlib
@@ -9,18 +10,24 @@ import json
 import re
 import sqlite3
 import time
+import urllib.parse
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--database', required=True)
 parser.add_argument('--source', required=True)
-parser.add_argument('--upper', type=int, required=True)
-parser.add_argument('--after', type=int, required=True)
+parser.add_argument('--upper', type=int)
+parser.add_argument('--after', type=int)
 parser.add_argument('--end', type=int)
+parser.add_argument('--watermark', action='store_true')
 args = parser.parse_args()
-if args.after < 0 or args.upper < args.after or args.end is not None and not args.after <= args.end <= args.upper:
-    raise SystemExit('Invalid page bounds')
 if not re.fullmatch(r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}', args.source):
     raise SystemExit('Invalid source lineage')
+if args.watermark:
+    if args.upper is not None or args.after is not None or args.end is not None:
+        raise SystemExit('The watermark read takes no page bounds')
+elif (args.upper is None or args.after is None or args.after < 0 or args.upper < args.after
+      or args.end is not None and not args.after <= args.end <= args.upper):
+    raise SystemExit('Invalid page bounds')
 
 
 def digest(value):
@@ -43,9 +50,24 @@ def count(value):
     return str(value)
 
 
-connection = sqlite3.connect('file:' + args.database + '?mode=ro', uri=True, timeout=.05)
+# Escaped, so a path holding '?', '#' or '%' can never change how the database is opened.
+connection = sqlite3.connect('file:' + urllib.parse.quote(args.database) + '?mode=ro', uri=True, timeout=.05)
 connection.row_factory = sqlite3.Row
 started = time.monotonic()
+if args.watermark:
+    try:
+        connection.execute('PRAGMA query_only=ON')
+        connection.execute('PRAGMA trusted_schema=OFF')
+        deadline = time.monotonic() + .25
+        connection.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+        # The primary key's last entry: one index step, not a scan.
+        highest = connection.execute('SELECT max(id) AS id FROM usage_events').fetchone()['id']
+    finally:
+        connection.close()
+    if highest is not None and (not isinstance(highest, int) or highest < 0):
+        raise ValueError('Invalid source watermark')
+    print(json.dumps({'upper': str(highest or 0)}, separators=(',', ':')))
+    raise SystemExit(0)
 try:
     connection.execute('PRAGMA query_only=ON')
     connection.execute('PRAGMA trusted_schema=OFF')

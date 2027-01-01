@@ -166,7 +166,7 @@ model {
     }
 
     usageExportClient = adapter "Usage export client" {
-      description "Operator-supplied source origin and private management-key file. Reads fixed non-destructive export routes, checks page counts and refuses redirects. Manager Plus uses an explicit frozen upper row ID and paced read-only keyset pages on its live SQLite file, with a short transaction and SQL deadline per page. A second pass checks the same metadata ranges by checksum. Private fsynced local page receipts allow resume, and a disk floor stops new allocations. It never copies the source database or reads request payloads."
+      description "Operator-supplied source origin and private management-key file. Reads fixed non-destructive export routes, checks page counts and refuses redirects. Manager Plus uses an explicit frozen upper row ID, or one read once and pinned in the receipt, above an optional earlier watermark, and paced read-only keyset pages on its live SQLite file, with a short transaction and SQL deadline per page. A second pass checks the same metadata ranges by checksum. Private fsynced local page receipts allow resume, and a disk floor stops new allocations. It never copies the source database or reads request payloads."
       metadata { code "scripts/usage-import-source.ts|scripts/cpamp-read-page.py|scripts/export-cpamp.py"; bindings "globalThis=historyExportService" }
     }
 
