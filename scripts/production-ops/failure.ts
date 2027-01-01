@@ -171,6 +171,7 @@ const retainedReadDiagnostic = (value: unknown): RetainedReadDiagnostic | undefi
 
 const completionReasons = [
   "request_invalid",
+  "pace_invalid",
   "previous_mismatch",
   "unauthenticated",
   "go_mismatch",

@@ -75,6 +75,7 @@ try {
     recipient: process.env.OPS_RECIPIENT ?? "",
     planSha256: process.env.OPS_PLAN_SHA256 ?? "",
     go: process.env.OPS_GO ?? "",
+    paceSeconds: process.env.OPS_PACE_SECONDS ?? "",
     ...(previous === undefined ? {} : { previous }),
   };
   const result: Record<string, unknown> =

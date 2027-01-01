@@ -39,6 +39,10 @@ on:
         description: Coordinator's exact GO followed by a space and the reviewed plan checksum
         required: false
         type: string
+      pace_seconds:
+        description: Import completion's dry run only, whole seconds between calls, 2 to 60 (default 6)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -86,6 +90,7 @@ jobs:
           OPS_SOURCE_RUN: ${{ inputs.source_run }}
           OPS_PLAN_SHA256: ${{ inputs.plan_sha256 }}
           OPS_GO: ${{ inputs.go }}
+          OPS_PACE_SECONDS: ${{ inputs.pace_seconds }}
           OPS_PREVIOUS_DIRECTORY: ${{ runner.temp }}/previous-operation
           OPS_OUTPUT_DIRECTORY: ${{ runner.temp }}/production-ops
       - uses: actions/upload-artifact@v4
