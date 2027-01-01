@@ -38,12 +38,14 @@ export interface EnoughRow {
   readonly plans: readonly string[];
   readonly health: LabHealth | null;
   readonly resets: string | null;
-  /** Accounts in the lab that can't serve now, so none of their windows count. */
+  /** Accounts in the lab shown to this viewer that can't serve now, so none of their windows count. */
   readonly notServing: number;
   /** Serving accounts with no weekly reading since their window last reset. */
   readonly unread: number;
-  /** Of those, the ones withheld on this load because a read it needed failed. */
+  /** Accounts withheld on this load because a read it needed failed: serving or not, unknown. */
   readonly unreadable: number;
+  /** Accounts this viewer may not read, so whether they serve isn't shown: counted on neither side. */
+  readonly notShown: number;
   readonly weekly:
     | (LabWindow & { readonly resetAt: string | null; readonly resets: number })
     | null;
@@ -97,13 +99,18 @@ export function enoughRows(
       const members = labAccounts(view, lab);
       // A source that withholds inspection lends the page no plan or window.
       const readable = capacityInputs(members);
-      // Serving is judged on the account itself: its pool state and the host's current check.
-      const active = readable.filter((_, index) => isServing(members[index]!));
+      // Serving is judged on the account itself: its pool state and the host's current check. An
+      // account this viewer may not read has no state shown to judge, so it counts on neither side.
+      const withheld = members.map((member) => inspection(member).kind === "withheld");
+      const active = readable.filter((_, index) => !withheld[index] && isServing(members[index]!));
       const week = windowSum(active, weekSeconds, now);
       const short = windowSum(active, fiveHourSeconds, now);
       const resets = resetSummary({ ...view, accounts: members }, now);
       const unread = active.length - (week?.of ?? 0);
-      const unreadable = active.filter((account) => account.viewUnavailable === true).length;
+      const unreadable = members.filter(
+        (member, index) => withheld[index] && member.viewUnavailable === true,
+      ).length;
+      const notShown = withheld.filter(Boolean).length - unreadable;
       const weekly =
         week === null
           ? null
@@ -130,9 +137,10 @@ export function enoughRows(
         ],
         health: labHealth(members),
         resets: resets.parts.length === 0 ? null : resetSummaryText(resets),
-        notServing: members.length - active.length,
+        notServing: members.length - active.length - withheld.filter(Boolean).length,
         unread,
         unreadable,
+        notShown,
         weekly,
         fiveHour:
           short === null
@@ -162,6 +170,7 @@ export function enoughRows(
           now,
           unreadable,
           unread,
+          notShown,
         }),
       };
     })
@@ -169,38 +178,56 @@ export function enoughRows(
 }
 
 /** "1.9 of 3" and "accounts' weekly left"; the label says "serving" only when some aren't. */
-export function weeklyText(row: Pick<EnoughRow, "weekly" | "notServing">) {
+export function weeklyText(
+  row: Pick<EnoughRow, "weekly" | "notServing"> & {
+    readonly unreadable?: number;
+    readonly notShown?: number;
+  },
+) {
   const weekly = row.weekly!;
   const left = weekly.left.toFixed(weekly.left < 1 ? 2 : 1);
   const noun = weekly.of === 1 ? "account's" : "accounts'";
+  const partial = row.notServing + (row.unreadable ?? 0) + (row.notShown ?? 0) > 0;
   return {
     amount: `${left} of ${weekly.of}`,
-    label: `${row.notServing > 0 ? `serving ${noun}` : noun} weekly left`,
+    label: `${partial ? `serving ${noun}` : noun} weekly left`,
   };
 }
 
 /** The weekly cell of a lab with no weekly figure: why, when its accounts say. */
 export function missingWeeklyText(row: EnoughRow) {
-  return row.notServing === row.accounts || row.unreadable > 0
+  return row.notServing === shownCount(row) || row.unreadable > 0 || row.notShown > 0
     ? uncountedText(row)
     : "No weekly reading";
 }
 
+const shownCount = (
+  row: Pick<EnoughRow, "accounts"> & { readonly unreadable?: number; readonly notShown?: number },
+) => row.accounts - (row.unreadable ?? 0) - (row.notShown ?? 0);
+
 /** Why some accounts don't count toward the weekly figure, or null when all do. */
 export function uncountedText(
-  row: Pick<EnoughRow, "accounts" | "notServing" | "unread"> & { readonly unreadable?: number },
+  row: Pick<EnoughRow, "accounts" | "notServing" | "unread"> & {
+    readonly unreadable?: number;
+    readonly notShown?: number;
+  },
 ) {
   const unreadable = row.unreadable ?? 0;
-  // Unreadable accounts are among the unread: a withheld account carries no windows.
-  const unread = row.unread - unreadable;
+  const notShown = row.notShown ?? 0;
+  const unread = row.unread;
+  // Serving is counted among the accounts shown to this viewer, never among the ones that aren't.
+  const shown = shownCount(row);
   const parts = [
     row.notServing > 0 &&
-      (row.notServing === row.accounts
-        ? row.accounts === 1
-          ? "It isn't serving"
-          : `None of ${row.accounts} is serving`
-        : `${row.notServing} of ${row.accounts} ${row.notServing === 1 ? "isn't" : "aren't"} serving`),
+      (row.notServing === shown
+        ? shown === 1
+          ? row.accounts === 1
+            ? "It isn't serving"
+            : "1 isn't serving"
+          : `None of ${shown} is serving`
+        : `${row.notServing} of ${shown} ${row.notServing === 1 ? "isn't" : "aren't"} serving`),
     unreadable > 0 && `${unreadable} couldn't be read`,
+    notShown > 0 && `${notShown} not shown to you`,
     unread > 0 && `${unread} ${unread === 1 ? "has" : "have"} no weekly reading`,
   ].filter((part): part is string => typeof part === "string");
   return parts.length === 0 ? null : parts.join(" · ");

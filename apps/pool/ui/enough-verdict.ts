@@ -165,16 +165,19 @@ export function labVerdict(input: {
   /** The page's clock: a run-out already past is the last reading's expectation, not a fact. */
   now: number;
   /**
-   * Serving accounts withheld on this load because a read it needed failed. They may well have
-   * room, so no answer that rests on their figures can be given for this load.
+   * Accounts withheld on this load because a read it needed failed. Serving or not, they may well
+   * have room, so no answer that rests on their figures can be given for this load.
    */
   unreadable?: number;
-  /** Serving accounts with no weekly reading, failed reads among them, when `weekly` is null. */
+  /** Shown serving accounts with no weekly reading, when `weekly` is null. */
   unread?: number;
+  /** Accounts this viewer may not read: whether they serve, or have room, isn't shown. */
+  notShown?: number;
 }): LabVerdict | null {
   const { lab, weekly, capacity, summary } = input;
   const unreadable = input.unreadable ?? 0;
-  const unread = weekly?.unread ?? input.unread ?? unreadable;
+  const notShown = input.notShown ?? 0;
+  const unread = weekly?.unread ?? input.unread ?? 0;
   // No "just now": nothing re-reads on a timer, so this can stay on screen long after the check.
   const lost =
     unreadable === 0
@@ -188,10 +191,10 @@ export function labVerdict(input: {
   // Only "every serving account read 0 left" rests on the figures this page reads. Every other
   // answer is the pool's forecast, made from the pool's own readings, which this viewer's reads
   // never change. So failed reads leave the answer unknown while that one could still be it
-  // (nothing else is unread, and every serving account that was read has 0 left), unless the
-  // forecast's own answer is Tight as well.
+  // (nothing else is unread or not shown, and every serving account that was read has 0 left),
+  // unless the forecast's own answer is Tight as well.
   const unknown: LabVerdict | null =
-    unreadable > 0 && unread === unreadable && (weekly === null || weekly.left === 0)
+    unreadable > 0 && unread === 0 && notShown === 0 && (weekly === null || weekly.left === 0)
       ? {
           chip: "Unavailable",
           tone: "muted",
@@ -201,7 +204,15 @@ export function labVerdict(input: {
             .join(" "),
         }
       : null;
-  if (weekly !== null && weekly.unread === 0 && weekly.of > 0 && weekly.left === 0)
+  // "Every serving account" can't be claimed while an account's state isn't shown.
+  if (
+    weekly !== null &&
+    weekly.unread === 0 &&
+    unreadable === 0 &&
+    notShown === 0 &&
+    weekly.of > 0 &&
+    weekly.left === 0
+  )
     return {
       chip: "Tight",
       tone: "warn",
