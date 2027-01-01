@@ -20,7 +20,14 @@ HOME_SCHEMA_OWNER_FAILURE_MARKER = "POOL_HOME_SCHEMA_OWNER_UNAVAILABLE "
 HOME_MAINTENANCE_FAILURE_MARKER = "POOL_HOME_MAINTENANCE_FAILURE "
 APP_LOG_PRIVACY_AUDIT_MARKER = "POOL_APP_LOG_PRIVACY_AUDIT "
 APP_LOG_WRITE_FAILURE_MARKER = "POOL_APP_LOG_WRITE_FAILURE "
+# App-log rows Home held and had to drop: past its buffer's bound, or unwritten at the stop.
+APP_LOG_DROPPED_MARKER = "POOL_APP_LOG_DROPPED "
 USAGE_WRITE_FAILURE_MARKER = "POOL_USAGE_WRITE_FAILURE "
+# Home's usage queue: its per-minute depth and oldest age, its stop line (what the drain wrote and
+# what it lost), and the payloads it refused. Closed integer fields only.
+USAGE_QUEUE_MARKER = "POOL_USAGE_QUEUE "
+USAGE_QUEUE_STOP_MARKER = "POOL_USAGE_QUEUE_STOP "
+USAGE_QUEUE_REFUSED_MARKER = "POOL_USAGE_QUEUE_REFUSED "
 NATIVE_POLICY_FUSED_MARKER = "POOL_NATIVE_POLICY_FUSED "
 NATIVE_POLICY_PLUGIN_ID = "basalt-native-policy"
 NATIVE_POLICY_PROBE_LOG_PREFIX = "pool-native-policy-probe:"
@@ -50,6 +57,9 @@ PRIVACY_PROGRESS_FIELDS = frozenset({"batches", "rows_updated"})
 PRIVACY_RETRY_FIELDS = frozenset({"attempt", "retry_after_seconds"})
 APP_LOG_PRIVACY_AUDIT_FIELDS = frozenset({"log_rows"})
 APP_LOG_WRITE_FAILURE_FIELDS = frozenset({"count"})
+USAGE_QUEUE_FIELDS = frozenset({"depth", "bytes", "oldest_age_ms", "written", "failed", "refused"})
+USAGE_QUEUE_STOP_FIELDS = frozenset({"written", "lost", "oldest_age_ms", "write_failed", "wait_ended"})
+USAGE_QUEUE_REFUSED_FIELDS = frozenset({"count", "stopped"})
 HOME_INIT_FAILURE_CATEGORIES = ("database", "runtime", "listener", "cluster")
 HOME_MAINTENANCE_FAILURE_MESSAGES = {
     "derived_columns": "usage derived-column backfill batch failed",
@@ -299,6 +309,10 @@ def safe_child_output_line(name: str, line: str) -> str | None:
         (PRIVACY_RETRY_MARKER, PRIVACY_RETRY_FIELDS),
         (APP_LOG_PRIVACY_AUDIT_MARKER, APP_LOG_PRIVACY_AUDIT_FIELDS),
         (APP_LOG_WRITE_FAILURE_MARKER, APP_LOG_WRITE_FAILURE_FIELDS),
+        (APP_LOG_DROPPED_MARKER, APP_LOG_WRITE_FAILURE_FIELDS),
+        (USAGE_QUEUE_MARKER, USAGE_QUEUE_FIELDS),
+        (USAGE_QUEUE_STOP_MARKER, USAGE_QUEUE_STOP_FIELDS),
+        (USAGE_QUEUE_REFUSED_MARKER, USAGE_QUEUE_REFUSED_FIELDS),
     ):
         safe = _privacy_signal_line(message, marker, fields)
         if safe is not None:

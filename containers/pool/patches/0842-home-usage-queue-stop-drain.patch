@@ -1,0 +1,774 @@
+diff --git a/cmd/home/basalt_usage_stop_drain_wiring_test.go b/cmd/home/basalt_usage_stop_drain_wiring_test.go
+new file mode 100644
+index 0000000..539ef69
+--- /dev/null
++++ b/cmd/home/basalt_usage_stop_drain_wiring_test.go
+@@ -0,0 +1,54 @@
++package main
++
++import (
++	"go/ast"
++	"go/parser"
++	"go/token"
++	"testing"
++)
++
++// TestRunDrainsTheUsageQueueBesideTheRefreshDrainBeforeItRetires holds the stop sequence: run
++// defers the usage drain's start after the refresh drain, so it starts first, and its wait between
++// the incarnation retire and the refresh drain, so both drains finish before Home retires.
++func TestRunDrainsTheUsageQueueBesideTheRefreshDrainBeforeItRetires(t *testing.T) {
++	file, errParse := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
++	if errParse != nil {
++		t.Fatal(errParse)
++	}
++	var run *ast.FuncDecl
++	for _, decl := range file.Decls {
++		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "run" {
++			run = fn
++		}
++	}
++	if run == nil {
++		t.Fatal("run not found")
++	}
++	deferred := func(name string) []token.Pos {
++		var at []token.Pos
++		ast.Inspect(run.Body, func(n ast.Node) bool {
++			statement, ok := n.(*ast.DeferStmt)
++			if !ok {
++				return true
++			}
++			ast.Inspect(statement, func(inner ast.Node) bool {
++				if call, ok := inner.(*ast.CallExpr); ok {
++					if selector, ok := call.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == name {
++						at = append(at, statement.Pos())
++					}
++				}
++				return true
++			})
++			return true
++		})
++		return at
++	}
++	retire, wait, drain, begin := deferred("RetireHomeIncarnation"), deferred("WaitUsageStopDrain"), deferred("DrainRefreshes"), deferred("BeginUsageStopDrain")
++	if len(retire) != 1 || len(wait) != 1 || len(drain) != 1 || len(begin) != 1 {
++		t.Fatalf("deferred retire %d, usage wait %d, refresh drain %d, usage begin %d; want one each", len(retire), len(wait), len(drain), len(begin))
++	}
++	// Deferred calls run last first: begin, refresh drain, usage wait, retire.
++	if !(retire[0] < wait[0] && wait[0] < drain[0] && drain[0] < begin[0]) {
++		t.Fatal("run must defer the retire, then the usage wait, then the refresh drain, then the usage begin")
++	}
++}
+diff --git a/cmd/home/main.go b/cmd/home/main.go
+index 79b0e9e..8bdf6c3 100644
+--- a/cmd/home/main.go
++++ b/cmd/home/main.go
+@@ -520,12 +520,19 @@ func run() int {
+ 			}
+ 		}()
+ 	}
++	// Runs after the refresh drain below and before the retire above: the usage the calls handed
++	// over reaches the database, or is counted on the stop line, before Home stops.
++	defer rt.WaitUsageStopDrain()
+ 	// Runs before the retire above: a claimed refresh finishes its write-back before Home stops.
+ 	defer func() {
+ 		if !cluster.DrainRefreshes(refreshDrainTimeout) {
+ 			log.Warnf("credential refresh drain timed out in_flight=%d", cluster.RefreshesInFlight())
+ 		}
+ 	}()
++	// Runs first: the usage queue's writer empties it while the refresh drain runs, within the same
++	// bound, so a stop takes no longer than before and Home still ends inside the supervisor's 60 s
++	// child stop grace (containers/pool/supervisor.py CHILD_STOP_GRACE_SECONDS).
++	defer rt.BeginUsageStopDrain(refreshDrainTimeout)
+ 
+ 	baseListener, errListen := net.Listen("tcp", addr)
+ 	if errListen != nil {
+diff --git a/internal/home/basalt_usage_stop_drain_test.go b/internal/home/basalt_usage_stop_drain_test.go
+new file mode 100644
+index 0000000..e6748a9
+--- /dev/null
++++ b/internal/home/basalt_usage_stop_drain_test.go
+@@ -0,0 +1,313 @@
++package home
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++// usageLines captures Home's log output for one test.
++func usageLines(t *testing.T) *lockedBuffer {
++	t.Helper()
++	buffer := &lockedBuffer{}
++	logger := log.StandardLogger()
++	previous, previousFormatter := logger.Out, logger.Formatter
++	log.SetOutput(buffer)
++	log.SetFormatter(plainFormatter{})
++	t.Cleanup(func() {
++		log.SetOutput(previous)
++		log.SetFormatter(previousFormatter)
++	})
++	return buffer
++}
++
++// plainFormatter writes the level and the message as Home's line format does, without quoting.
++type plainFormatter struct{}
++
++func (plainFormatter) Format(entry *log.Entry) ([]byte, error) {
++	return []byte(fmt.Sprintf("level=%s %s\n", entry.Level, entry.Message)), nil
++}
++
++type lockedBuffer struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (l *lockedBuffer) Write(p []byte) (int, error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.b.Write(p)
++}
++
++func (l *lockedBuffer) lines(marker string) []string {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	var found []string
++	for _, line := range strings.Split(l.b.String(), "\n") {
++		if strings.Contains(line, marker) {
++			found = append(found, line)
++		}
++	}
++	return found
++}
++
++// gatedUsageStore holds every write until released, then answers with err.
++type gatedUsageStore struct {
++	mu      sync.Mutex
++	gate    chan struct{}
++	err     error
++	written []string
++}
++
++func (s *gatedUsageStore) StoreUsagePayload(ctx context.Context, payload string, _ time.Time) error {
++	select {
++	case <-s.gate:
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++	if s.err != nil {
++		return s.err
++	}
++	s.mu.Lock()
++	s.written = append(s.written, payload)
++	s.mu.Unlock()
++	return nil
++}
++
++func (s *gatedUsageStore) payloads() []string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([]string(nil), s.written...)
++}
++
++// startUsageWriterForTest wires a Runtime's usage queue and writer as startClusterUsageWriter does.
++func startUsageWriterForTest(t *testing.T, store clusterUsageStore) *Runtime {
++	t.Helper()
++	r := &Runtime{}
++	queue := newUsagePayloadQueue()
++	r.clusterUsageQueue = queue
++	r.clusterUsageWriterDone = make(chan struct{})
++	done := r.clusterUsageWriterDone
++	go func() {
++		defer close(done)
++		r.runClusterUsageWriter(context.Background(), store, queue)
++	}()
++	t.Cleanup(r.stopClusterUsageWriter)
++	return r
++}
++
++func queueUsage(t *testing.T, r *Runtime, count int) []string {
++	t.Helper()
++	payloads := make([]string, count)
++	for i := range payloads {
++		payloads[i] = fmt.Sprintf(`{"request_id":"call-%d"}`, i)
++		if !r.getClusterUsageQueue().Push(payloads[i], time.Now()) {
++			t.Fatalf("payload %d refused", i)
++		}
++	}
++	return payloads
++}
++
++func TestUsageStopDrainWritesEveryQueuedPayloadBeforeHomeStops(t *testing.T) {
++	lines := usageLines(t)
++	store := &gatedUsageStore{gate: make(chan struct{})}
++	r := startUsageWriterForTest(t, store)
++	payloads := queueUsage(t, r, 25)
++
++	r.BeginUsageStopDrain(5 * time.Second)
++	if r.getClusterUsageQueue().Push(`{"request_id":"late"}`, time.Now()) {
++		t.Fatal("the queue took a payload after the stop's drain began")
++	}
++	close(store.gate)
++	r.WaitUsageStopDrain()
++
++	if got := store.payloads(); strings.Join(got, ",") != strings.Join(payloads, ",") {
++		t.Fatalf("written %d payloads %v, want all %d in order", len(got), got, len(payloads))
++	}
++	stop := lines.lines("POOL_USAGE_QUEUE_STOP")
++	if len(stop) != 1 || !strings.Contains(stop[0], `{"written":25,"lost":0,"oldest_age_ms":0,"write_failed":0,"wait_ended":0}`) {
++		t.Fatalf("stop line %v, want one with written 25 and lost 0", stop)
++	}
++}
++
++func TestUsageStopDrainCountsEveryPayloadWhenTheDatabaseIsAway(t *testing.T) {
++	lines := usageLines(t)
++	store := &gatedUsageStore{gate: make(chan struct{}), err: errors.New("connection refused")}
++	r := startUsageWriterForTest(t, store)
++	queueUsage(t, r, 12)
++	// Every write fails once the stop's drain has begun: the database went away before the stop.
++	r.BeginUsageStopDrain(5 * time.Second)
++	close(store.gate)
++	r.WaitUsageStopDrain()
++
++	if got := store.payloads(); len(got) != 0 {
++		t.Fatalf("written %v with the database away", got)
++	}
++	stop := lines.lines("POOL_USAGE_QUEUE_STOP")
++	if len(stop) != 1 || !strings.Contains(stop[0], `"written":0,"lost":12,`) || !strings.Contains(stop[0], `"write_failed":12,"wait_ended":0}`) ||
++		!strings.Contains(stop[0], "level=error") {
++		t.Fatalf("stop line %v, want one error line with lost 12", stop)
++	}
++}
++
++func TestUsageStopDrainCountsWhatItsWaitLeavesUnwritten(t *testing.T) {
++	lines := usageLines(t)
++	store := &gatedUsageStore{gate: make(chan struct{})}
++	t.Cleanup(func() { close(store.gate) })
++	r := startUsageWriterForTest(t, store)
++	queueUsage(t, r, 7)
++	// The writer holds one payload in a write that does not return within the wait.
++	queue := r.getClusterUsageQueue()
++	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
++		queue.mu.Lock()
++		inFlight := queue.inFlight != nil
++		queue.mu.Unlock()
++		if inFlight {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("the writer never took a payload")
++		}
++	}
++
++	r.BeginUsageStopDrain(50 * time.Millisecond)
++	r.WaitUsageStopDrain()
++
++	stop := lines.lines("POOL_USAGE_QUEUE_STOP")
++	if len(stop) != 1 || !strings.Contains(stop[0], `"written":0,"lost":7,`) || !strings.Contains(stop[0], `"write_failed":0,"wait_ended":1}`) {
++		t.Fatalf("stop line %v, want lost 7 with the wait ended", stop)
++	}
++}
++
++func TestUsageAfterTheQueueStoppedIsCountedNotAcceptedInSilence(t *testing.T) {
++	lines := usageLines(t)
++	store := &gatedUsageStore{gate: make(chan struct{})}
++	close(store.gate)
++	r := startUsageWriterForTest(t, store)
++	r.BeginUsageStopDrain(time.Second)
++	r.WaitUsageStopDrain()
++
++	queue := r.getClusterUsageQueue()
++	if reason := queue.push(`{"request_id":"after"}`, time.Now()); reason != usageRefusedStopped {
++		t.Fatalf("push after the stop = %v, want refused as stopped", reason)
++	}
++	queue.refusalLine(usageRefusedStopped, time.Now())
++	if refused := lines.lines(`POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}`); len(refused) != 1 {
++		t.Fatalf("refusal lines %v, want one counted line for the payload after the stop", refused)
++	}
++}
++
++func TestUsageQueueRefusesPastItsBoundsAndCountsThem(t *testing.T) {
++	lines := usageLines(t)
++	queue := newUsagePayloadQueue()
++	for i := 0; i < usageQueueMaxItems; i++ {
++		if queue.push("{}", time.Now()) != usageQueued {
++			t.Fatalf("payload %d refused below the bound", i)
++		}
++	}
++	now := time.Now()
++	for i := 0; i < 3; i++ {
++		if reason := queue.push("{}", now); reason != usageRefusedFull {
++			t.Fatalf("push past the item bound = %v, want refused as full", reason)
++		}
++		queue.refusalLine(usageRefusedFull, now)
++	}
++	if refused := lines.lines(`POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":0}`); len(refused) != 1 {
++		t.Fatalf("refusal lines %v, want the first counted at once and the rest folded", refused)
++	}
++	queue.refusalLine(usageRefusedFull, now.Add(usageQueueRefusalLineInterval))
++	if refused := lines.lines(`POOL_USAGE_QUEUE_REFUSED {"count":2,"stopped":0}`); len(refused) != 1 {
++		t.Fatalf("refusal lines %v, want the folded two counted after the interval", lines.lines("POOL_USAGE_QUEUE_REFUSED"))
++	}
++
++	bytesQueue := newUsagePayloadQueue()
++	if reason := bytesQueue.push(strings.Repeat("x", usageQueueMaxBytes+1), time.Now()); reason != usageRefusedFull {
++		t.Fatalf("payload past the byte bound = %v, want refused as full", reason)
++	}
++	queue.gaugeLine(time.Now())
++	if gauge := lines.lines(`"depth":20000,`); len(gauge) != 1 || !strings.Contains(gauge[0], `"refused":3}`) {
++		t.Fatalf("gauge %v, want depth 20000 and 3 refused", lines.lines("POOL_USAGE_QUEUE "))
++	}
++}
++
++func TestUsageQueueStopCountsRefusalsFoldedSinceTheLastLine(t *testing.T) {
++	lines := usageLines(t)
++	store := &gatedUsageStore{gate: make(chan struct{})}
++	t.Cleanup(func() { close(store.gate) })
++	r := startUsageWriterForTest(t, store)
++	queue := r.getClusterUsageQueue()
++	now := time.Now()
++	queue.mu.Lock()
++	// Two refusals past the bound, folded after a refusal line that has just been written.
++	queue.refusedLine, queue.lastRefusalLine = 2, now
++	queue.mu.Unlock()
++	r.BeginUsageStopDrain(50 * time.Millisecond)
++	r.WaitUsageStopDrain()
++	if refused := lines.lines(`POOL_USAGE_QUEUE_REFUSED {"count":2,"stopped":0}`); len(refused) != 1 {
++		t.Fatalf("refusal lines %v, want the two folded refusals counted at the stop", lines.lines("POOL_USAGE_QUEUE_REFUSED"))
++	}
++}
++
++// enabledUsageAdapter is a cluster adapter that stores usage and nothing else.
++type enabledUsageAdapter struct {
++	ClusterAdapter
++	store *gatedUsageStore
++}
++
++func (enabledUsageAdapter) Enabled() bool { return true }
++
++func (a enabledUsageAdapter) StoreUsagePayload(ctx context.Context, payload string, receivedAt time.Time) error {
++	return a.store.StoreUsagePayload(ctx, payload, receivedAt)
++}
++
++func TestUsageStopDrainWritesAfterTheRunsContextEnded(t *testing.T) {
++	lines := usageLines(t)
++	store := &gatedUsageStore{gate: make(chan struct{})}
++	r := &Runtime{clusterAdapter: enabledUsageAdapter{store: store}}
++	runCtx, cancelRun := context.WithCancel(context.Background())
++	r.startClusterUsageWriter(runCtx)
++	t.Cleanup(r.stopClusterUsageWriter)
++	for i := 0; i < 5; i++ {
++		if ok, errPersist := r.PersistClusterUsagePayload(runCtx, fmt.Sprintf(`{"request_id":"call-%d"}`, i), time.Now()); !ok || errPersist != nil {
++			t.Fatalf("persist %d = (%v, %v)", i, ok, errPersist)
++		}
++	}
++	// Home cancels the run's context before its deferred stop steps run.
++	cancelRun()
++	r.BeginUsageStopDrain(5 * time.Second)
++	close(store.gate)
++	r.WaitUsageStopDrain()
++	if got := store.payloads(); len(got) != 5 {
++		t.Fatalf("written %d payloads after the run's context ended, want 5", len(got))
++	}
++	if stop := lines.lines("POOL_USAGE_QUEUE_STOP"); len(stop) != 1 || !strings.Contains(stop[0], `{"written":5,"lost":0,`) {
++		t.Fatalf("stop line %v, want written 5 and lost 0", stop)
++	}
++
++	r.stopClusterUsageWriter()
++	if ok, errPersist := r.PersistClusterUsagePayload(context.Background(), `{"request_id":"after"}`, time.Now()); !ok || errPersist != nil {
++		t.Fatalf("persist after the stop = (%v, %v), want accepted for the call", ok, errPersist)
++	}
++	if refused := lines.lines(`POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}`); len(refused) != 1 {
++		t.Fatalf("refusal lines %v, want the payload after the stop counted", lines.lines("POOL_USAGE_QUEUE_REFUSED"))
++	}
++}
++
++func TestUsageQueueGaugeReadsTheOldestPayloadsAge(t *testing.T) {
++	lines := usageLines(t)
++	queue := newUsagePayloadQueue()
++	start := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
++	queue.push(`{"a":1}`, start)
++	queue.push(`{"b":2}`, start.Add(time.Second))
++	queue.gaugeLine(start.Add(3 * time.Second))
++	if gauge := lines.lines(`POOL_USAGE_QUEUE {"depth":2,"bytes":14,"oldest_age_ms":3000,"written":0,"failed":0,"refused":0}`); len(gauge) != 1 {
++		t.Fatalf("gauge %v, want depth 2 with the oldest 3 s old", lines.lines("POOL_USAGE_QUEUE"))
++	}
++}
+diff --git a/internal/home/runtime.go b/internal/home/runtime.go
+index 532eb47..da40458 100644
+--- a/internal/home/runtime.go
++++ b/internal/home/runtime.go
+@@ -69,6 +69,11 @@ type Runtime struct {
+ 
+ 	clusterUsageQueueMu sync.Mutex
+ 	clusterUsageQueue   *usagePayloadQueue
++	// Closed when the usage writer returns; the stop's drain waits on it until usageStopDeadline.
++	clusterUsageWriterDone chan struct{}
++	usageStopDeadline      time.Time
++	usageStopWrittenBefore int64
++	usageStopFailedBefore  int64
+ 
+ 	cancel context.CancelFunc
+ 
+@@ -554,12 +559,15 @@ func (r *Runtime) PersistClusterUsagePayload(ctx context.Context, payload string
+ 	if r == nil || r.clusterAdapter == nil || !r.clusterAdapter.Enabled() {
+ 		return false, nil
+ 	}
++	// A call is never blocked or failed because of usage: a payload the queue does not take is
++	// counted on a line instead of being accepted in silence.
+ 	queue := r.getClusterUsageQueue()
+ 	if queue == nil {
++		log.Errorf(`POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}`)
+ 		return true, nil
+ 	}
+-	if ok := queue.Push(payload, receivedAt); !ok {
+-		log.Warnf("cluster usage queue is stopped; accepting usage without persistence")
++	if reason := queue.push(payload, receivedAt); reason != usageQueued {
++		queue.refusalLine(reason, time.Now())
+ 	}
+ 	return true, nil
+ }
+diff --git a/internal/home/usage_queue.go b/internal/home/usage_queue.go
+index 5f9bbc2..92b6d03 100644
+--- a/internal/home/usage_queue.go
++++ b/internal/home/usage_queue.go
+@@ -9,6 +9,21 @@ import (
+ 	log "github.com/sirupsen/logrus"
+ )
+ 
++// A call hands its usage to this queue and one writer stores it after the call. The queue is
++// bounded so a database that is away cannot grow Home's memory without end; past the bound a
++// payload is refused and counted, never waited for, so a call is never blocked or failed by usage.
++const (
++	usageQueueMaxItems = 20_000
++	usageQueueMaxBytes = 32 << 20
++	// One write outlives the run's context, which is cancelled before the stop's drain, but not a
++	// database that hangs.
++	usageWriteTimeout = 10 * time.Second
++	// The per-minute line reads whether one writer keeps up: its depth and its oldest payload's age.
++	usageQueueGaugeInterval = time.Minute
++	// Refusals are counted on a line at most this often, not one line per refused call.
++	usageQueueRefusalLineInterval = 10 * time.Second
++)
++
+ type usagePayloadItem struct {
+ 	payload    string
+ 	receivedAt time.Time
+@@ -19,7 +34,18 @@ type usagePayloadQueue struct {
+ 	cond   *sync.Cond
+ 	items  []usagePayloadItem
+ 	head   int
++	bytes  int
+ 	closed bool
++	// Intake stopped: no new payloads, the writer empties what is queued and returns.
++	draining bool
++	// The payload the writer holds, until its write returns.
++	inFlight *usagePayloadItem
++
++	// Totals since the queue started; the gauge prints the change since its last line.
++	written, failed, refused int64
++	gaugeWritten, gaugeFailed, gaugeRefused int64
++	refusedLine     int64
++	lastRefusalLine time.Time
+ }
+ 
+ func newUsagePayloadQueue() *usagePayloadQueue {
+@@ -28,9 +54,22 @@ func newUsagePayloadQueue() *usagePayloadQueue {
+ 	return q
+ }
+ 
++// usageRefusal says why a payload was not queued.
++type usageRefusal int
++
++const (
++	usageQueued usageRefusal = iota
++	usageRefusedFull
++	usageRefusedStopped
++)
++
+ func (q *usagePayloadQueue) Push(payload string, receivedAt time.Time) bool {
++	return q.push(payload, receivedAt) == usageQueued
++}
++
++func (q *usagePayloadQueue) push(payload string, receivedAt time.Time) usageRefusal {
+ 	if q == nil {
+-		return false
++		return usageRefusedStopped
+ 	}
+ 	if receivedAt.IsZero() {
+ 		receivedAt = time.Now().UTC()
+@@ -40,14 +79,23 @@ func (q *usagePayloadQueue) Push(payload string, receivedAt time.Time) bool {
+ 
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+-	if q.closed {
+-		return false
++	if q.closed || q.draining {
++		q.refused++
++		return usageRefusedStopped
++	}
++	if len(q.items)-q.head >= usageQueueMaxItems || q.bytes+len(payload) > usageQueueMaxBytes {
++		q.refused++
++		q.refusedLine++
++		return usageRefusedFull
+ 	}
+ 	q.items = append(q.items, usagePayloadItem{payload: payload, receivedAt: receivedAt})
++	q.bytes += len(payload)
+ 	q.cond.Signal()
+-	return true
++	return usageQueued
+ }
+ 
++// Pop hands the writer the next payload. It returns false once the queue is closed, or once intake
++// has stopped and nothing is left.
+ func (q *usagePayloadQueue) Pop() (usagePayloadItem, bool) {
+ 	if q == nil {
+ 		return usagePayloadItem{}, false
+@@ -55,20 +103,46 @@ func (q *usagePayloadQueue) Pop() (usagePayloadItem, bool) {
+ 
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+-	for q.head >= len(q.items) && !q.closed {
++	for q.head >= len(q.items) && !q.closed && !q.draining {
+ 		q.cond.Wait()
+ 	}
+-	if q.closed {
++	if q.closed || q.head >= len(q.items) {
+ 		return usagePayloadItem{}, false
+ 	}
+ 
+ 	item := q.items[q.head]
+ 	q.items[q.head] = usagePayloadItem{}
+ 	q.head++
++	q.bytes -= len(item.payload)
++	q.inFlight = &item
+ 	q.compactLocked()
+ 	return item, true
+ }
+ 
++// done records the end of the in-flight write.
++func (q *usagePayloadQueue) done(ok bool) {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	q.inFlight = nil
++	if ok {
++		q.written++
++	} else {
++		q.failed++
++	}
++	q.cond.Broadcast()
++}
++
++// stopIntake refuses new payloads and lets the writer empty the queue.
++func (q *usagePayloadQueue) stopIntake() {
++	if q == nil {
++		return
++	}
++	q.mu.Lock()
++	q.draining = true
++	q.cond.Broadcast()
++	q.mu.Unlock()
++}
++
+ func (q *usagePayloadQueue) Close() {
+ 	if q == nil {
+ 		return
+@@ -78,6 +152,7 @@ func (q *usagePayloadQueue) Close() {
+ 	q.closed = true
+ 	q.items = nil
+ 	q.head = 0
++	q.bytes = 0
+ 	q.cond.Broadcast()
+ 	q.mu.Unlock()
+ }
+@@ -91,6 +166,61 @@ func (q *usagePayloadQueue) compactLocked() {
+ 	q.head = 0
+ }
+ 
++// usageQueueState is what the queue holds now: queued and in-flight payloads and the oldest age.
++type usageQueueState struct {
++	depth, bytes, oldestAgeMS int64
++}
++
++func (q *usagePayloadQueue) stateLocked(now time.Time) usageQueueState {
++	state := usageQueueState{depth: int64(len(q.items) - q.head), bytes: int64(q.bytes)}
++	var oldest time.Time
++	if q.inFlight != nil {
++		state.depth++
++		state.bytes += int64(len(q.inFlight.payload))
++		oldest = q.inFlight.receivedAt
++	}
++	if q.head < len(q.items) && (oldest.IsZero() || q.items[q.head].receivedAt.Before(oldest)) {
++		oldest = q.items[q.head].receivedAt
++	}
++	if !oldest.IsZero() {
++		state.oldestAgeMS = max(0, now.Sub(oldest).Milliseconds())
++	}
++	return state
++}
++
++// gaugeLine is the per-minute line: what is queued now and what was written, failed and refused
++// since the last line.
++func (q *usagePayloadQueue) gaugeLine(now time.Time) {
++	q.mu.Lock()
++	state := q.stateLocked(now)
++	written, failed, refused := q.written-q.gaugeWritten, q.failed-q.gaugeFailed, q.refused-q.gaugeRefused
++	q.gaugeWritten, q.gaugeFailed, q.gaugeRefused = q.written, q.failed, q.refused
++	q.mu.Unlock()
++	log.Infof(`POOL_USAGE_QUEUE {"depth":%d,"bytes":%d,"oldest_age_ms":%d,"written":%d,"failed":%d,"refused":%d}`,
++		state.depth, state.bytes, state.oldestAgeMS, written, failed, refused)
++}
++
++// refusalLine counts payloads refused by the bound since the last such line, at most every
++// usageQueueRefusalLineInterval; a payload refused because the queue has stopped is counted at once.
++func (q *usagePayloadQueue) refusalLine(reason usageRefusal, now time.Time) {
++	if reason == usageRefusedStopped {
++		log.Errorf(`POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}`)
++		return
++	}
++	q.mu.Lock()
++	if now.Sub(q.lastRefusalLine) < usageQueueRefusalLineInterval {
++		q.mu.Unlock()
++		return
++	}
++	count := q.refusedLine
++	q.refusedLine = 0
++	q.lastRefusalLine = now
++	q.mu.Unlock()
++	if count > 0 {
++		log.Errorf(`POOL_USAGE_QUEUE_REFUSED {"count":%d,"stopped":0}`, count)
++	}
++}
++
+ func (r *Runtime) startClusterUsageWriter(ctx context.Context) {
+ 	if r == nil || r.clusterAdapter == nil || !r.clusterAdapter.Enabled() {
+ 		return
+@@ -111,13 +241,99 @@ func (r *Runtime) startClusterUsageWriter(ctx context.Context) {
+ 		return
+ 	}
+ 	r.clusterUsageQueue = queue
++	r.clusterUsageWriterDone = make(chan struct{})
++	writerDone := r.clusterUsageWriterDone
+ 	r.clusterUsageQueueMu.Unlock()
+ 
++	// The run's context ends before the stop's drain: the writer keeps writing until the queue
++	// empties or closes, so a clean stop's drain is not cut short by it.
+ 	go func() {
+-		<-ctx.Done()
+-		queue.Close()
++		defer close(writerDone)
++		r.runClusterUsageWriter(context.WithoutCancel(ctx), store, queue)
+ 	}()
+-	go r.runClusterUsageWriter(ctx, store, queue)
++	go runUsageQueueGauge(ctx, queue, writerDone)
++}
++
++func runUsageQueueGauge(ctx context.Context, queue *usagePayloadQueue, writerDone <-chan struct{}) {
++	ticker := time.NewTicker(usageQueueGaugeInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-writerDone:
++			return
++		case now := <-ticker.C:
++			queue.gaugeLine(now)
++		}
++	}
++}
++
++// BeginUsageStopDrain stops the usage queue's intake so its writer empties it. Home's stop calls
++// it before the refresh drain and waits with WaitUsageStopDrain before it retires, so the usage
++// calls handed over reaches the database, or is counted on the stop line, before Home stops. A
++// crash skips both: what is queued then is lost.
++func (r *Runtime) BeginUsageStopDrain(timeout time.Duration) {
++	if r == nil {
++		return
++	}
++	r.clusterUsageQueueMu.Lock()
++	queue := r.clusterUsageQueue
++	if queue == nil || !r.usageStopDeadline.IsZero() {
++		r.clusterUsageQueueMu.Unlock()
++		return
++	}
++	r.usageStopDeadline = time.Now().Add(timeout)
++	r.clusterUsageQueueMu.Unlock()
++	queue.mu.Lock()
++	r.usageStopWrittenBefore, r.usageStopFailedBefore = queue.written, queue.failed
++	queue.mu.Unlock()
++	queue.stopIntake()
++}
++
++// WaitUsageStopDrain waits until the writer has emptied the queue or the stop's wait has ended,
++// then writes the stop line: how many payloads the drain wrote and how many it could not, with
++// the oldest unwritten payload's age and why. It always writes the line, at error level when any
++// payload is lost.
++func (r *Runtime) WaitUsageStopDrain() {
++	if r == nil {
++		return
++	}
++	r.clusterUsageQueueMu.Lock()
++	queue, writerDone, deadline := r.clusterUsageQueue, r.clusterUsageWriterDone, r.usageStopDeadline
++	r.clusterUsageQueueMu.Unlock()
++	if queue == nil || deadline.IsZero() || writerDone == nil {
++		return
++	}
++	waitEnded := 0
++	timer := time.NewTimer(max(0, time.Until(deadline)))
++	select {
++	case <-writerDone:
++		timer.Stop()
++	case <-timer.C:
++		waitEnded = 1
++	}
++	queue.mu.Lock()
++	state := queue.stateLocked(time.Now())
++	written := queue.written - r.usageStopWrittenBefore
++	failed := queue.failed - r.usageStopFailedBefore
++	// Refusals past the bound folded since the last refusal line would otherwise reach no line: the
++	// gauge has ended with the run's context.
++	folded := queue.refusedLine
++	queue.refusedLine = 0
++	queue.mu.Unlock()
++	if folded > 0 {
++		log.Errorf(`POOL_USAGE_QUEUE_REFUSED {"count":%d,"stopped":0}`, folded)
++	}
++	// Lost: the payloads still queued or in flight when the wait ended, and those whose write failed
++	// during the drain (most often a database that is away).
++	lost := state.depth + failed
++	line := `POOL_USAGE_QUEUE_STOP {"written":%d,"lost":%d,"oldest_age_ms":%d,"write_failed":%d,"wait_ended":%d}`
++	if lost > 0 {
++		log.Errorf(line, written, lost, state.oldestAgeMS, failed, waitEnded)
++	} else {
++		log.Infof(line, written, lost, state.oldestAgeMS, failed, waitEnded)
++	}
+ }
+ 
+ func (r *Runtime) stopClusterUsageWriter() {
+@@ -155,10 +371,17 @@ func (r *Runtime) runClusterUsageWriter(ctx context.Context, store clusterUsageS
+ 			return
+ 		}
+ 		if strings.TrimSpace(item.payload) == "" {
++			queue.done(true)
+ 			continue
+ 		}
+-		if errStoreUsagePayload := store.StoreUsagePayload(ctx, item.payload, item.receivedAt); errStoreUsagePayload != nil {
++		// A failed write is not retried: a write whose commit landed but whose answer was lost would
++		// otherwise come back as a second usage row. It is counted as failed, and as lost on the stop line.
++		writeCtx, cancel := context.WithTimeout(ctx, usageWriteTimeout)
++		errStoreUsagePayload := store.StoreUsagePayload(writeCtx, item.payload, item.receivedAt)
++		cancel()
++		if errStoreUsagePayload != nil {
+ 			log.Errorf("usage database async write error: %v", errStoreUsagePayload)
+ 		}
++		queue.done(errStoreUsagePayload == nil)
+ 	}
+ }

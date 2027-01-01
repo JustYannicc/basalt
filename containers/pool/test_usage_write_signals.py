@@ -57,3 +57,28 @@ class UsageWriteSignalTests(unittest.TestCase):
         self.assertIsNone(safe_child_output_line("node", line))
         self.assertIsNone(safe_child_output_line("home", "unrelated provider error: private"))
         self.assertIsNone(safe_child_output_line("home", "usage database async write error-ish: private"))
+
+
+class UsageQueueSignalTests(unittest.TestCase):
+    def test_the_usage_queue_lines_pass_with_closed_integer_fields_only(self):
+        lines = {
+            'POOL_USAGE_QUEUE {"depth":3,"bytes":420,"oldest_age_ms":1500,"written":40,"failed":0,"refused":0}':
+                'POOL_USAGE_QUEUE {"bytes":420,"depth":3,"failed":0,"oldest_age_ms":1500,"refused":0,"written":40}',
+            'POOL_USAGE_QUEUE_STOP {"written":0,"lost":12,"oldest_age_ms":900,"write_failed":12,"wait_ended":0}':
+                'POOL_USAGE_QUEUE_STOP {"lost":12,"oldest_age_ms":900,"wait_ended":0,"write_failed":12,"written":0}',
+            'POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}': 'POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1}',
+            'POOL_APP_LOG_DROPPED {"count":3}': 'POOL_APP_LOG_DROPPED {"count":3}',
+        }
+        for message, forwarded in lines.items():
+            with self.subTest(message=message):
+                line = f"[CLIProxyAPIHome] [2026-11-29 10:00:00] [--------] [error] [usage_queue.go:300] {message}"
+                self.assertEqual(safe_child_output_line("home", line), forwarded)
+                self.assertIsNone(safe_child_output_line("node", line))
+        for refused in (
+            'POOL_USAGE_QUEUE_STOP {"written":0,"lost":12}',
+            'POOL_USAGE_QUEUE_STOP {"written":0,"lost":"12","oldest_age_ms":0,"write_failed":0,"wait_ended":0}',
+            'POOL_USAGE_QUEUE_REFUSED {"count":1,"stopped":1,"payload":"private"}',
+            'POOL_USAGE_QUEUE {"depth":-1,"bytes":0,"oldest_age_ms":0,"written":0,"failed":0,"refused":0}',
+        ):
+            with self.subTest(refused=refused):
+                self.assertIsNone(safe_child_output_line("home", refused))

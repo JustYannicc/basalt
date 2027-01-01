@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "Home holds the node's app-log rows and writes them once a second as multi-row inserts without a wrapping transaction; the console line the supervisor counts from is written in the push, so only the diagnostic row waits. Each Home's rows keep their push order and the push's time. The buffer is bounded in rows and bytes and drops its oldest rows past the bound, counted; a push never waits on the database. A clean stop flushes the rows before Home retires, through the same stop hook as the usage drain. Usage, billing, history and counters never ride this path."
+    }
+  }
+}

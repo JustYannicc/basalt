@@ -1,0 +1,7 @@
+model {
+  extend basalt.poolRuntime {
+    metadata {
+      constraint "On a clean stop Home drains its usage queue before it retires, beside the refresh drain and within its bound: every usage payload a call handed over is written, or counted on one stop line. A payload the queue refuses, past its bound or after it stopped, is counted and never accepted in silence; a call is never blocked or failed by usage. A failed usage write is not retried, so no usage row is written twice, and the billing charge stays unique per payload. A per-minute line reads the queue's depth and its oldest payload's age. A crash still loses what is queued."
+    }
+  }
+}

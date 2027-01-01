@@ -1,0 +1,692 @@
+diff --git a/cmd/home/basalt_usage_stop_drain_wiring_test.go b/cmd/home/basalt_usage_stop_drain_wiring_test.go
+index 539ef69..96de482 100644
+--- a/cmd/home/basalt_usage_stop_drain_wiring_test.go
++++ b/cmd/home/basalt_usage_stop_drain_wiring_test.go
+@@ -43,12 +43,12 @@ func TestRunDrainsTheUsageQueueBesideTheRefreshDrainBeforeItRetires(t *testing.T
+ 		})
+ 		return at
+ 	}
+-	retire, wait, drain, begin := deferred("RetireHomeIncarnation"), deferred("WaitUsageStopDrain"), deferred("DrainRefreshes"), deferred("BeginUsageStopDrain")
++	retire, wait, drain, begin := deferred("RetireHomeIncarnation"), deferred("WaitStopWrites"), deferred("DrainRefreshes"), deferred("BeginStopWrites")
+ 	if len(retire) != 1 || len(wait) != 1 || len(drain) != 1 || len(begin) != 1 {
+-		t.Fatalf("deferred retire %d, usage wait %d, refresh drain %d, usage begin %d; want one each", len(retire), len(wait), len(drain), len(begin))
++		t.Fatalf("deferred retire %d, stop-writes wait %d, refresh drain %d, stop-writes begin %d; want one each", len(retire), len(wait), len(drain), len(begin))
+ 	}
+ 	// Deferred calls run last first: begin, refresh drain, usage wait, retire.
+ 	if !(retire[0] < wait[0] && wait[0] < drain[0] && drain[0] < begin[0]) {
+-		t.Fatal("run must defer the retire, then the usage wait, then the refresh drain, then the usage begin")
++		t.Fatal("run must defer the retire, then the stop-writes wait, then the refresh drain, then the stop-writes begin")
+ 	}
+ }
+diff --git a/cmd/home/main.go b/cmd/home/main.go
+index 8bdf6c3..e652d2b 100644
+--- a/cmd/home/main.go
++++ b/cmd/home/main.go
+@@ -521,18 +521,19 @@ func run() int {
+ 		}()
+ 	}
+ 	// Runs after the refresh drain below and before the retire above: the usage the calls handed
+-	// over reaches the database, or is counted on the stop line, before Home stops.
+-	defer rt.WaitUsageStopDrain()
++	// over and the app-log rows Home holds reach the database, or are counted, before Home stops.
++	defer rt.WaitStopWrites()
+ 	// Runs before the retire above: a claimed refresh finishes its write-back before Home stops.
+ 	defer func() {
+ 		if !cluster.DrainRefreshes(refreshDrainTimeout) {
+ 			log.Warnf("credential refresh drain timed out in_flight=%d", cluster.RefreshesInFlight())
+ 		}
+ 	}()
+-	// Runs first: the usage queue's writer empties it while the refresh drain runs, within the same
+-	// bound, so a stop takes no longer than before and Home still ends inside the supervisor's 60 s
+-	// child stop grace (containers/pool/supervisor.py CHILD_STOP_GRACE_SECONDS).
+-	defer rt.BeginUsageStopDrain(refreshDrainTimeout)
++	// Runs first: the usage queue's writer empties it and the app-log rows are flushed while the
++	// refresh drain runs, within the same bound, so a stop takes no longer than before and Home still
++	// ends inside the supervisor's 60 s child stop grace (containers/pool/supervisor.py
++	// CHILD_STOP_GRACE_SECONDS).
++	defer rt.BeginStopWrites(refreshDrainTimeout)
+ 
+ 	baseListener, errListen := net.Listen("tcp", addr)
+ 	if errListen != nil {
+diff --git a/internal/cluster/app_log.go b/internal/cluster/app_log.go
+index d5befed..14309b5 100644
+--- a/internal/cluster/app_log.go
++++ b/internal/cluster/app_log.go
+@@ -46,6 +46,11 @@ type AppLogQueryResult struct {
+ 
+ var ErrAppLogCursorNotFound = errors.New("app log cursor no longer exists; refresh the log list")
+ 
++// Bytes is the row's size, for Home's app-log buffer bound.
++func (r *AppLogRecord) Bytes() int {
++	return len(r.Line) + len(r.RequestID) + len(r.ClientIP) + len(r.HomeIP) + len(r.Level) + 64
++}
++
+ // TableName returns the database table name.
+ func (AppLogRecord) TableName() string {
+ 	return "log"
+@@ -108,6 +113,38 @@ func (r *Repository) AppendAppLog(ctx context.Context, clientIP string, homeIP s
+ 	return record, nil
+ }
+ 
++// appLogInsertBatch bounds the rows one INSERT carries: eight values a row stays far under
++// Postgres's 65535 bind parameters.
++const appLogInsertBatch = 500
++
++// AppendAppLogRecords writes records in their order as multi-row INSERTs without a wrapping
++// transaction, one statement for each appLogInsertBatch rows. It returns how many rows were written
++// before a failure, so the caller can keep the rest.
++func (r *Repository) AppendAppLogRecords(ctx context.Context, records []*AppLogRecord) (int, error) {
++	if len(records) == 0 {
++		return 0, nil
++	}
++	db, errDB := r.database()
++	if errDB != nil {
++		return 0, errDB
++	}
++	session := db.WithContext(contextOrBackground(ctx)).Session(&gorm.Session{SkipDefaultTransaction: true})
++	written := 0
++	for written < len(records) {
++		end := min(written+appLogInsertBatch, len(records))
++		if errCreate := session.Create(records[written:end]).Error; errCreate != nil {
++			// The chunk rolled back: ids the driver may have set on it must not come back as conflicts
++			// when the rows are written again.
++			for _, record := range records[written:end] {
++				record.ID = 0
++			}
++			return written, errCreate
++		}
++		written = end
++	}
++	return written, nil
++}
++
+ // DeleteAppLogs deletes all CPA application log records.
+ func (r *Repository) DeleteAppLogs(ctx context.Context) (int64, error) {
+ 	db, errDB := r.database()
+diff --git a/internal/cluster/basalt_app_log_batch_postgres_test.go b/internal/cluster/basalt_app_log_batch_postgres_test.go
+new file mode 100644
+index 0000000..dd5c713
+--- /dev/null
++++ b/internal/cluster/basalt_app_log_batch_postgres_test.go
+@@ -0,0 +1,47 @@
++package cluster
++
++import (
++	"fmt"
++	"testing"
++	"time"
++
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++)
++
++// Home's held app-log rows reach Postgres as one INSERT for each batch of rows, in their push order.
++func TestHomeDBPoolAppLogRowsAreOneInsertPerBatch(t *testing.T) {
++	repo := newPostgresQuiescenceRepository(t)
++	counter := &lifecycleSQLCounter{Interface: logger.Default.LogMode(logger.Silent)}
++	repo.db = repo.db.Session(&gorm.Session{Logger: counter})
++	pushed := time.Now().UTC().Add(-time.Second).Truncate(time.Microsecond)
++	for _, tc := range []struct {
++		rows, statements int
++	}{{10, 1}, {appLogInsertBatch + 100, 2}} {
++		records := make([]*AppLogRecord, tc.rows)
++		for i := range records {
++			records[i] = &AppLogRecord{Timestamp: pushed, ClientIP: "node", RequestID: fmt.Sprintf("req-%d-%d", tc.rows, i),
++				HomeIP: "home", Level: "info", Line: fmt.Sprintf("line %d", i), CreatedAt: pushed}
++		}
++		counter.statements.Store(0)
++		written, errAppend := repo.AppendAppLogRecords(t.Context(), records)
++		if errAppend != nil || written != tc.rows {
++			t.Fatalf("%d rows: written %d, %v", tc.rows, written, errAppend)
++		}
++		if count := counter.statements.Load(); count != int64(tc.statements) {
++			t.Fatalf("%d rows: SQL statements=%d, want %d", tc.rows, count, tc.statements)
++		}
++		var stored []AppLogRecord
++		if errRead := repo.db.Where("request_id LIKE ?", fmt.Sprintf("req-%d-%%", tc.rows)).Order("id").Find(&stored).Error; errRead != nil {
++			t.Fatal(errRead)
++		}
++		if len(stored) != tc.rows {
++			t.Fatalf("%d rows: stored %d", tc.rows, len(stored))
++		}
++		for i, row := range stored {
++			if row.RequestID != fmt.Sprintf("req-%d-%d", tc.rows, i) || !row.CreatedAt.Equal(pushed) {
++				t.Fatalf("%d rows: row %d is %s created %v, want push order and the push's time %v", tc.rows, i, row.RequestID, row.CreatedAt, pushed)
++			}
++		}
++	}
++}
+diff --git a/internal/cluster/runtime.go b/internal/cluster/runtime.go
+index 9fe66f7..ff65ff8 100644
+--- a/internal/cluster/runtime.go
++++ b/internal/cluster/runtime.go
+@@ -155,6 +155,31 @@ func (a *RuntimeAdapter) StoreAppLogPayload(ctx context.Context, clientIP string
+ 	return errAppend
+ }
+ 
++// BuildAppLogRow validates a CPA app log payload into the row this Home writes, stamped with the
++// push's time, without writing it.
++func (a *RuntimeAdapter) BuildAppLogRow(clientIP string, payload string) (home.AppLogRow, error) {
++	if !a.Enabled() {
++		return nil, fmt.Errorf("cluster runtime adapter is disabled")
++	}
++	return AppLogRecordFromPayload(clientIP, a.homeIP, payload)
++}
++
++// StoreAppLogRows writes app log rows in their order as multi-row INSERTs.
++func (a *RuntimeAdapter) StoreAppLogRows(ctx context.Context, rows []home.AppLogRow) (int, error) {
++	if !a.Enabled() {
++		return 0, fmt.Errorf("cluster runtime adapter is disabled")
++	}
++	records := make([]*AppLogRecord, 0, len(rows))
++	for _, row := range rows {
++		record, ok := row.(*AppLogRecord)
++		if !ok {
++			return 0, fmt.Errorf("app log row is not a cluster record")
++		}
++		records = append(records, record)
++	}
++	return a.repo.AppendAppLogRecords(ctx, records)
++}
++
+ // KVGet returns an active KV value.
+ func (a *RuntimeAdapter) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
+ 	if !a.Enabled() {
+diff --git a/internal/home/app_log_buffer.go b/internal/home/app_log_buffer.go
+new file mode 100644
+index 0000000..5b97992
+--- /dev/null
++++ b/internal/home/app_log_buffer.go
+@@ -0,0 +1,216 @@
++package home
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++// Home writes the node's app-log rows once a second, as multi-row INSERTs, instead of a transaction
++// per line. The rows are diagnostic only: the console line the supervisor's signal parsers count
++// from is still written in the push, so only the database row waits. Each Home's rows keep their push
++// order inside the INSERT, and each row keeps the push's time. A crash loses at most the rows held
++// since the last flush; a clean stop flushes them before Home retires.
++const (
++	appLogFlushInterval  = time.Second
++	appLogBufferMaxRows  = 4096
++	appLogBufferMaxBytes = 4 << 20
++	appLogWriteTimeout   = 10 * time.Second
++)
++
++// AppLogRow is one app-log row the cluster store built and will write; Home only holds it.
++type AppLogRow interface {
++	// Bytes is the row's size, for the buffer's byte bound.
++	Bytes() int
++}
++
++type appLogBatchStore interface {
++	BuildAppLogRow(clientIP string, payload string) (AppLogRow, error)
++	StoreAppLogRows(ctx context.Context, rows []AppLogRow) (int, error)
++}
++
++type appLogBuffer struct {
++	store appLogBatchStore
++
++	mu      sync.Mutex
++	rows    []AppLogRow
++	bytes   int
++	dropped int64
++	stopped bool
++
++	// One flush at a time, so rows reach the database in their order.
++	flushMu sync.Mutex
++	// Closed when the final flush has returned.
++	final chan struct{}
++}
++
++func newAppLogBuffer(store appLogBatchStore) *appLogBuffer {
++	return &appLogBuffer{store: store, final: make(chan struct{})}
++}
++
++// push holds a row for the next flush and never waits on the database. Past either bound the oldest
++// rows go, counted on the next flush's line. It returns false once the buffer has stopped.
++func (b *appLogBuffer) push(record AppLogRow) bool {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.stopped {
++		return false
++	}
++	b.rows = append(b.rows, record)
++	b.bytes += record.Bytes()
++	b.trimLocked()
++	return true
++}
++
++func (b *appLogBuffer) trimLocked() {
++	drop := 0
++	for len(b.rows)-drop > appLogBufferMaxRows || (b.bytes > appLogBufferMaxBytes && len(b.rows)-drop > 0) {
++		b.bytes -= b.rows[drop].Bytes()
++		b.rows[drop] = nil
++		drop++
++	}
++	if drop > 0 {
++		b.rows = b.rows[drop:]
++		b.dropped += int64(drop)
++	}
++}
++
++func (b *appLogBuffer) take() ([]AppLogRow, int64) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	rows, dropped := b.rows, b.dropped
++	b.rows, b.bytes, b.dropped = nil, 0, 0
++	return rows, dropped
++}
++
++// requeue puts back the rows a failed flush did not write, ahead of the rows pushed since, within the
++// same bounds: what no longer fits is the oldest, and is counted.
++func (b *appLogBuffer) requeue(rows []AppLogRow) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	merged := make([]AppLogRow, 0, len(rows)+len(b.rows))
++	merged = append(append(merged, rows...), b.rows...)
++	b.rows = merged
++	b.bytes = 0
++	for _, row := range b.rows {
++		b.bytes += row.Bytes()
++	}
++	b.trimLocked()
++}
++
++// flush writes the rows held now. Rows a periodic flush could not write go back ahead of newer ones,
++// under the same lock, so the final flush always sees them; the final flush counts them as dropped.
++func (b *appLogBuffer) flush(ctx context.Context, final bool) {
++	b.flushMu.Lock()
++	defer b.flushMu.Unlock()
++	rows, dropped := b.take()
++	if dropped > 0 {
++		log.Errorf(`POOL_APP_LOG_DROPPED {"count":%d}`, dropped)
++	}
++	if len(rows) == 0 {
++		return
++	}
++	writeCtx, cancel := context.WithTimeout(ctx, appLogWriteTimeout)
++	written, errStore := b.store.StoreAppLogRows(writeCtx, rows)
++	cancel()
++	if errStore == nil {
++		return
++	}
++	// Counts only: a database error can carry row text, which a metadata-only Home never prints.
++	log.Errorf(`POOL_APP_LOG_WRITE_FAILURE {"count":%d}`, len(rows)-written)
++	if final {
++		log.Errorf(`POOL_APP_LOG_DROPPED {"count":%d}`, len(rows)-written)
++		return
++	}
++	b.requeue(rows[written:])
++}
++
++// run flushes once a second until the run's context ends; the stop's final flush takes what is
++// left. Rows a flush could not write wait for the next one.
++func (b *appLogBuffer) run(ctx context.Context) {
++	ticker := time.NewTicker(appLogFlushInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++			b.flush(context.WithoutCancel(ctx), false)
++		}
++	}
++}
++
++// beginFinal stops the buffer taking rows, so a push after it writes its row at once, and writes
++// what is held within the timeout. What it cannot write is counted on POOL_APP_LOG_DROPPED.
++func (b *appLogBuffer) beginFinal(timeout time.Duration) {
++	b.mu.Lock()
++	if b.stopped {
++		b.mu.Unlock()
++		return
++	}
++	b.stopped = true
++	b.mu.Unlock()
++	go func() {
++		defer close(b.final)
++		ctx, cancel := context.WithTimeout(context.Background(), timeout)
++		defer cancel()
++		b.flush(ctx, true)
++	}()
++}
++
++func (b *appLogBuffer) waitFinal() {
++	b.mu.Lock()
++	stopped := b.stopped
++	b.mu.Unlock()
++	if stopped {
++		<-b.final
++	}
++}
++
++func (r *Runtime) startAppLogWriter(ctx context.Context) {
++	if r == nil || r.clusterAdapter == nil || !r.clusterAdapter.Enabled() {
++		return
++	}
++	store, ok := r.clusterAdapter.(appLogBatchStore)
++	if !ok || store == nil {
++		return
++	}
++	buffer := newAppLogBuffer(store)
++	r.appLogMu.Lock()
++	if r.appLog != nil {
++		r.appLogMu.Unlock()
++		return
++	}
++	r.appLog = buffer
++	r.appLogMu.Unlock()
++	go buffer.run(ctx)
++}
++
++func (r *Runtime) getAppLogBuffer() *appLogBuffer {
++	if r == nil {
++		return nil
++	}
++	r.appLogMu.Lock()
++	defer r.appLogMu.Unlock()
++	return r.appLog
++}
++
++// BeginStopWrites starts every write Home owes before it retires, within the timeout: the usage
++// queue's drain (carry 0842) and the app-log rows' final flush. Home's stop calls it before the
++// refresh drain and waits with WaitStopWrites before it retires.
++func (r *Runtime) BeginStopWrites(timeout time.Duration) {
++	r.BeginUsageStopDrain(timeout)
++	if buffer := r.getAppLogBuffer(); buffer != nil {
++		buffer.beginFinal(timeout)
++	}
++}
++
++// WaitStopWrites waits for the writes BeginStopWrites started and writes the usage stop line.
++func (r *Runtime) WaitStopWrites() {
++	r.WaitUsageStopDrain()
++	if buffer := r.getAppLogBuffer(); buffer != nil {
++		buffer.waitFinal()
++	}
++}
+diff --git a/internal/home/basalt_app_log_buffer_test.go b/internal/home/basalt_app_log_buffer_test.go
+new file mode 100644
+index 0000000..b03143b
+--- /dev/null
++++ b/internal/home/basalt_app_log_buffer_test.go
+@@ -0,0 +1,225 @@
++package home
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++type testAppLogRow struct {
++	id   string
++	size int
++}
++
++func (r testAppLogRow) Bytes() int { return r.size }
++
++// batchAppLogStore records each write's rows; it fails the next writes with failWith, writing
++// failWritten rows of each first, and waits on gate when one is set.
++type batchAppLogStore struct {
++	mu          sync.Mutex
++	batches     [][]string
++	failWith    error
++	failWritten int
++	fails       int
++	gate        chan struct{}
++	entered     chan struct{}
++}
++
++func (s *batchAppLogStore) BuildAppLogRow(_ string, payload string) (AppLogRow, error) {
++	if payload == "" {
++		return nil, errors.New("app log payload is empty")
++	}
++	return testAppLogRow{id: payload, size: 64}, nil
++}
++
++func (s *batchAppLogStore) StoreAppLogRows(ctx context.Context, rows []AppLogRow) (int, error) {
++	if s.entered != nil {
++		s.entered <- struct{}{}
++	}
++	if s.gate != nil {
++		select {
++		case <-s.gate:
++		case <-ctx.Done():
++			return 0, ctx.Err()
++		}
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	written := len(rows)
++	var err error
++	if s.fails > 0 {
++		s.fails--
++		written, err = min(s.failWritten, len(rows)), s.failWith
++	}
++	ids := make([]string, 0, written)
++	for _, row := range rows[:written] {
++		ids = append(ids, row.(testAppLogRow).id)
++	}
++	if written > 0 {
++		s.batches = append(s.batches, ids)
++	}
++	return written, err
++}
++
++func (s *batchAppLogStore) written() [][]string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([][]string(nil), s.batches...)
++}
++
++func pushAppLogRows(t *testing.T, buffer *appLogBuffer, ids ...string) {
++	t.Helper()
++	for _, id := range ids {
++		if !buffer.push(testAppLogRow{id: id, size: 64}) {
++			t.Fatalf("row %s refused", id)
++		}
++	}
++}
++
++func TestAppLogBufferWritesEachFlushAsOneBatchInPushOrder(t *testing.T) {
++	store := &batchAppLogStore{}
++	buffer := newAppLogBuffer(store)
++	pushAppLogRows(t, buffer, "a", "b", "c")
++	buffer.flush(context.Background(), false)
++	pushAppLogRows(t, buffer, "d")
++	buffer.flush(context.Background(), false)
++	buffer.flush(context.Background(), false)
++	if got := fmt.Sprint(store.written()); got != "[[a b c] [d]]" {
++		t.Fatalf("batches %s, want one batch per flush in push order", got)
++	}
++}
++
++func TestAppLogBufferNeverWaitsOnTheDatabase(t *testing.T) {
++	store := &batchAppLogStore{gate: make(chan struct{}), entered: make(chan struct{}, 1)}
++	buffer := newAppLogBuffer(store)
++	pushAppLogRows(t, buffer, "held")
++	done := make(chan struct{})
++	go func() {
++		buffer.flush(context.Background(), false)
++		close(done)
++	}()
++	<-store.entered
++	// The database holds the write; pushes go on.
++	for i := 0; i < 100; i++ {
++		pushAppLogRows(t, buffer, fmt.Sprintf("row-%d", i))
++	}
++	close(store.gate)
++	<-done
++	store.gate = nil
++	store.entered = nil
++	buffer.flush(context.Background(), false)
++	if batches := store.written(); len(batches) != 2 || len(batches[1]) != 100 {
++		t.Fatalf("batches %v, want the held row then the 100 pushed during its write", batches)
++	}
++}
++
++func TestAppLogBufferDropsTheOldestPastItsBoundsAndCountsThem(t *testing.T) {
++	lines := usageLines(t)
++	store := &batchAppLogStore{}
++	buffer := newAppLogBuffer(store)
++	for i := 0; i < appLogBufferMaxRows+3; i++ {
++		pushAppLogRows(t, buffer, fmt.Sprintf("row-%d", i))
++	}
++	buffer.flush(context.Background(), false)
++	batches := store.written()
++	if len(batches) != 1 || len(batches[0]) != appLogBufferMaxRows || batches[0][0] != "row-3" {
++		t.Fatalf("wrote %d rows starting %v, want the newest %d", len(batches[0]), batches[0][:1], appLogBufferMaxRows)
++	}
++	if dropped := lines.lines(`POOL_APP_LOG_DROPPED {"count":3}`); len(dropped) != 1 {
++		t.Fatalf("drop lines %v, want the three oldest counted", lines.lines("POOL_APP_LOG_DROPPED"))
++	}
++
++	bytesBuffer := newAppLogBuffer(store)
++	bytesBuffer.push(testAppLogRow{id: "big", size: appLogBufferMaxBytes})
++	bytesBuffer.push(testAppLogRow{id: "next", size: 64})
++	rows, dropped := bytesBuffer.take()
++	if len(rows) != 1 || rows[0].(testAppLogRow).id != "next" || dropped != 1 {
++		t.Fatalf("byte bound kept %v and dropped %d, want only the newest row", rows, dropped)
++	}
++}
++
++func TestAppLogBufferKeepsWhatAFailedFlushDidNotWriteAheadOfNewerRows(t *testing.T) {
++	lines := usageLines(t)
++	store := &batchAppLogStore{fails: 1, failWritten: 1, failWith: errors.New("connection refused: line secret")}
++	buffer := newAppLogBuffer(store)
++	pushAppLogRows(t, buffer, "a", "b", "c")
++	buffer.flush(context.Background(), false)
++	pushAppLogRows(t, buffer, "d")
++	buffer.flush(context.Background(), false)
++	if got := fmt.Sprint(store.written()); got != "[[a] [b c d]]" {
++		t.Fatalf("batches %s, want the unwritten rows ahead of the newer one", got)
++	}
++	failure := lines.lines(`POOL_APP_LOG_WRITE_FAILURE {"count":2}`)
++	if len(failure) != 1 || strings.Contains(strings.Join(lines.lines("POOL_APP_LOG"), "\n"), "secret") {
++		t.Fatalf("failure lines %v, want one counted line and no error text", lines.lines("POOL_APP_LOG"))
++	}
++}
++
++func TestAppLogBufferFinalFlushWritesWhatItHoldsAndThenTakesNoRows(t *testing.T) {
++	store := &batchAppLogStore{}
++	buffer := newAppLogBuffer(store)
++	pushAppLogRows(t, buffer, "a", "b")
++	buffer.beginFinal(time.Second)
++	if buffer.push(testAppLogRow{id: "late", size: 64}) {
++		t.Fatal("the buffer took a row after its final flush began")
++	}
++	buffer.waitFinal()
++	if got := fmt.Sprint(store.written()); got != "[[a b]]" {
++		t.Fatalf("batches %s, want every held row written by the final flush", got)
++	}
++}
++
++func TestAppLogBufferFinalFlushCountsWhatTheDatabaseRefused(t *testing.T) {
++	lines := usageLines(t)
++	store := &batchAppLogStore{fails: 1, failWith: errors.New("database away")}
++	buffer := newAppLogBuffer(store)
++	pushAppLogRows(t, buffer, "a", "b", "c")
++	buffer.beginFinal(time.Second)
++	buffer.waitFinal()
++	if dropped := lines.lines(`POOL_APP_LOG_DROPPED {"count":3}`); len(dropped) != 1 {
++		t.Fatalf("drop lines %v, want the three rows the final flush could not write counted", lines.lines("POOL_APP_LOG"))
++	}
++}
++
++// appLogAdapter is a cluster adapter that builds and stores app-log rows, and writes one row at once.
++type appLogAdapter struct {
++	ClusterAdapter
++	*batchAppLogStore
++	direct []string
++}
++
++func (*appLogAdapter) Enabled() bool { return true }
++
++func (a *appLogAdapter) StoreAppLogPayload(_ context.Context, _ string, payload string) error {
++	a.direct = append(a.direct, payload)
++	return nil
++}
++
++func TestAppLogPushesAreHeldUntilTheStopThenWrittenAtOnce(t *testing.T) {
++	adapter := &appLogAdapter{batchAppLogStore: &batchAppLogStore{}}
++	r := &Runtime{clusterAdapter: adapter}
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	r.startAppLogWriter(ctx)
++	for _, payload := range []string{"one", "two"} {
++		if ok, errPersist := r.PersistAppLogPayload(ctx, "node", payload); !ok || errPersist != nil {
++			t.Fatalf("persist %s = (%v, %v)", payload, ok, errPersist)
++		}
++	}
++	if ok, errPersist := r.PersistAppLogPayload(ctx, "node", ""); !ok || errPersist == nil {
++		t.Fatalf("an invalid payload = (%v, %v), want refused in the push", ok, errPersist)
++	}
++	cancel()
++	r.BeginStopWrites(time.Second)
++	r.WaitStopWrites()
++	if got := fmt.Sprint(adapter.written()); got != "[[one two]]" || len(adapter.direct) != 0 {
++		t.Fatalf("batches %s and direct %v, want both rows in the stop's flush", got, adapter.direct)
++	}
++	if ok, errPersist := r.PersistAppLogPayload(context.Background(), "node", "after"); !ok || errPersist != nil || fmt.Sprint(adapter.direct) != "[after]" {
++		t.Fatalf("persist after the stop = (%v, %v), direct %v; want the row written at once", ok, errPersist, adapter.direct)
++	}
++}
+diff --git a/internal/home/runtime.go b/internal/home/runtime.go
+index da40458..a9b1a4e 100644
+--- a/internal/home/runtime.go
++++ b/internal/home/runtime.go
+@@ -74,6 +74,8 @@ type Runtime struct {
+ 	usageStopDeadline      time.Time
+ 	usageStopWrittenBefore int64
+ 	usageStopFailedBefore  int64
++	appLogMu               sync.Mutex
++	appLog                 *appLogBuffer
+ 
+ 	cancel context.CancelFunc
+ 
+@@ -361,6 +363,7 @@ func (r *Runtime) Start(ctx context.Context, configPath string) error {
+ 	runCtx, cancel := context.WithCancel(ctx)
+ 	r.cancel = cancel
+ 	r.startClusterUsageWriter(runCtx)
++	r.startAppLogWriter(runCtx)
+ 
+ 	if !r.clusterAutoRefreshGated() && strings.TrimSpace(r.authDir) != "" {
+ 		if errEnsureAuthDir := os.MkdirAll(r.authDir, 0o755); errEnsureAuthDir != nil {
+@@ -572,11 +575,22 @@ func (r *Runtime) PersistClusterUsagePayload(ctx context.Context, payload string
+ 	return true, nil
+ }
+ 
+-// PersistAppLogPayload stores a CPA app log payload in the runtime database.
++// PersistAppLogPayload hands a CPA app log payload to the runtime database: held for the next flush,
++// or written at once once the stop's final flush has begun.
+ func (r *Runtime) PersistAppLogPayload(ctx context.Context, clientIP string, payload string) (bool, error) {
+ 	if r == nil || r.clusterAdapter == nil || !r.clusterAdapter.Enabled() {
+ 		return false, nil
+ 	}
++	// Held for the next once-a-second flush; once the stop's final flush has begun, written at once.
++	if buffer := r.getAppLogBuffer(); buffer != nil {
++		record, errRecord := buffer.store.BuildAppLogRow(clientIP, payload)
++		if errRecord != nil {
++			return true, errRecord
++		}
++		if buffer.push(record) {
++			return true, nil
++		}
++	}
+ 	store, ok := r.clusterAdapter.(appLogStore)
+ 	if !ok || store == nil {
+ 		return false, fmt.Errorf("app log store is unavailable")
