@@ -356,6 +356,15 @@
             "mode": "manual",
             "requires": "Carry 0770 queues one forced quota reading for a Claude or Codex account whose call on a model was refused 429, so its reading shows the limit and the funding filter ranks it behind every account with quota left until its reset. Retire when the pinned Home refreshes a limited subscription account's quota reading on its 429 without making the report wait, at most once per account and model in 5 minutes once the collector accepted the reading and apart from the funding refusal's refresh, and passes the limit-reading, non-blocking-report, own-window, accepted-reading and per-model regressions."
           }
+        },
+        {
+          "identity": "cliproxy-home-admission-one-statement",
+          "file": "0829-home-admission-one-statement.patch",
+          "sha256": "3ea91cf00869b0f63db875c5adb9d6822d34369b211d8caf5bb976faa6b02060",
+          "retirement": {
+            "mode": "manual",
+            "requires": "Carry 0829 admits a call for a credential without a concurrency policy row in one Postgres statement instead of a transaction of six: it locks the node's membership and its Home incarnation for key share for the statement, so a lifecycle transition that locks them first is waited for, reads the policy row, and makes the session binding's compare-and-swap only when both are active and no policy row exists. A first policy activation writes the Homes it locks, so an admission that waited on it hands off to the transaction and is counted against the new limit. A credential with a policy row, and SQLite, run the transaction unchanged; a credential once seen with a policy row is remembered (at most 10 000) and goes to the transaction without the statement, and a stale entry either way costs time, never an answer. The refusals are the transaction's, in its order. Retire when the pinned Home admits a call without limits in one round trip and passes the one-statement count, same-refusals, lifecycle-change, session-key race, first-policy race and remembered-policy regressions."
+          }
         }
       ]
     },

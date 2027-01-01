@@ -18,7 +18,8 @@ const Receipt = Schema.Struct({
   imageHash: Schema.String,
   release: Schema.String,
   previousBootId: Schema.String,
-  status: Schema.Literals(["started", "ready", "failed"]),
+  // An expired receipt is retained like any other that isn't ready: an inspection, never a refusal.
+  status: Schema.Literals(["started", "ready", "failed", "expired"]),
   startedAt: Schema.Number,
   finishedAt: Schema.optional(Schema.Number),
   bootId: Schema.optional(Schema.String),
@@ -176,6 +177,8 @@ export async function runReviewedRecovery(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ envelope }),
+        // Only how long this run waits before it reports. A reply past it reads as unconfirmed;
+        // whether recovery may go on stays the Worker's, decided from the receipt.
         signal: AbortSignal.timeout(legacyRestartReplyMs),
       }),
     );
