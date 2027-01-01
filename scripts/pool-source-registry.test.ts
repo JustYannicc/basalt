@@ -566,6 +566,21 @@ test("pool carries bind the exact source, patch bytes and manual retirement proo
           patch.retirement.requires,
           /provider-time, high-backoff, floor, open-window and usage-payload regressions/,
         );
+      } else if (patch.identity === "cliproxy-home-admission-one-statement") {
+        assert.equal(name, "home");
+        assert.equal(patch.file, "0829-home-admission-one-statement.patch");
+        assert.match(
+          patch.retirement.requires,
+          /in one Postgres statement instead of a transaction of six/,
+        );
+        assert.match(
+          patch.retirement.requires,
+          /one-statement count, same-refusals, lifecycle-change, session-key race, first-policy race and remembered-policy regressions/,
+        );
+        assert.match(
+          patch.retirement.requires,
+          /a stale entry either way costs time, never an answer/,
+        );
       } else if (patch.identity === "cliproxy-home-limit-reading") {
         assert.equal(name, "home");
         assert.equal(patch.file, "0770-home-limit-reading.patch");
