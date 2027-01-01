@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { automaticRecoveryAuthority } from "./automatic-authority.ts";
+import { automaticBudgetKey, automaticRecoveryAuthority } from "./automatic-authority.ts";
 import {
   RuntimeRecovery,
   handleRuntimeRecovery,
+  legacyRestartReplyMs,
   runtimeRecoveryPrefix,
 } from "./runtime-recovery.ts";
 import type { AutomaticApproval } from "./recovery-approval.ts";
@@ -162,19 +163,39 @@ test("stale evidence and invalid selection refuse even with a healthy current bo
   }
 });
 
-test("a lost started-receipt write leaves the automatic attempt consumed across reconstruction", async () => {
+// Changed on purpose: an attempt whose started receipt was never written used to hold automatic
+// recovery for ever. It still holds it across reconstruction until the restart path's bound, and
+// then ends without a receipt, as its own outcome.
+test("a lost started-receipt write holds the automatic attempt across reconstruction until its bound, then expires without a receipt", async (t) => {
+  const lines: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => void lines.push(args));
   const f = fixture();
   const put = f.storage.put;
   f.storage.put = async (key, value) => {
-    if (key !== "runtime-recovery-v1:automatic-budget")
-      throw new Error("receipt write unavailable");
+    if (key !== automaticBudgetKey) throw new Error("receipt write unavailable");
     return put(key, value);
   };
   const value = f.approval();
   assert.equal((await f.call(value)).status, 503);
   assert.equal(f.records.has(`runtime-recovery-v1:${value.operationId}`), false);
-  f.storage.put = put;
-  f.advance(31 * 60_000);
-  await assert.rejects(f.construct().run(f.approval()), /uncertain/);
   assert.equal(f.stops(), 0);
+  f.storage.put = put;
+  f.advance(legacyRestartReplyMs);
+  await assert.rejects(f.construct().run(f.approval()), /uncertain/);
+  f.advance(1);
+  await assert.rejects(f.construct().run(f.approval()), /cooldown/);
+  const budget = f.records.get(automaticBudgetKey) as {
+    attempts: { operationId: string; status: string }[];
+  };
+  assert.deepEqual(
+    budget.attempts.map((attempt) => [attempt.operationId, attempt.status]),
+    [[value.operationId, "expired-without-receipt"]],
+  );
+  f.advance(30 * 60_000);
+  assert.equal((await f.construct().run(f.approval())).status, "ready");
+  assert.equal(f.stops(), 1);
+  assert.deepEqual(
+    lines.filter((line) => line[0] === "POOL_RECOVERY_ATTEMPT_EXPIRED"),
+    [["POOL_RECOVERY_ATTEMPT_EXPIRED", { operationId: value.operationId }]],
+  );
 });

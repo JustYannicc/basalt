@@ -216,3 +216,42 @@ test("an expired plan keeps the row that last decided, not the latest fetched", 
   });
   assert.equal(contradicted.known, false);
 });
+
+test("a live calibration from the pool's own accounts still outranks a value kept past its age", () => {
+  const now = clock + 30 * 86_400_000;
+  const base = {
+    vendor: "openai",
+    plan: "promax",
+    windowSeconds: 604_800,
+    unit: { id: "chatgpt-plus-equivalent", label: "Plus-eq" },
+    sources: ["https://example.test/allowances.json"],
+  };
+  const aged = {
+    ...base,
+    full: 50,
+    kind: "dataset" as const,
+    verification: "reported" as const,
+    checkedAt: clock - 86_400_000,
+    fetchedAt: now,
+    expiresAt: clock + 86_400_000,
+    revision: "synthetic-dataset-50",
+  };
+  const calibrated = {
+    ...base,
+    full: 44,
+    kind: "account-calibration" as const,
+    verification: "verified" as const,
+    checkedAt: now - 3_600_000,
+    fetchedAt: now - 3_600_000,
+    expiresAt: now + 86_400_000,
+    revision: "synthetic-calibration-44",
+  };
+  const kept = capacityWeight("codex", "promax", 604_800, { catalog: { entries: [aged] }, now });
+  assert.equal([kept.known, kept.multiplier].join(), "true,50");
+  const weight = capacityWeight("codex", "promax", 604_800, {
+    catalog: { entries: [aged, calibrated] },
+    now,
+  });
+  assert.equal(weight.source, "account-calibration");
+  assert.equal(weight.multiplier, 44);
+});
