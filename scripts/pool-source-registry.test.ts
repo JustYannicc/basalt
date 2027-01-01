@@ -574,6 +574,15 @@ test("pool carries bind the exact source, patch bytes and manual retirement proo
           patch.retirement.requires,
           /limit-reading, non-blocking-report, own-window, accepted-reading and per-model regressions/,
         );
+      } else if (patch.identity === "cliproxy-home-usage-queue-stop-drain") {
+        assert.equal(name, "home");
+        assert.equal(patch.file, "0842-home-usage-queue-stop-drain.patch");
+        assert.match(patch.retirement.requires, /drains Home's usage queue before Home retires/);
+        assert.match(patch.retirement.requires, /a usage row is never written twice/);
+        assert.match(
+          patch.retirement.requires,
+          /stop-drain, database-away, wait-ended, after-stop, bound and gauge regressions/,
+        );
       } else if (patch.identity === "cliproxy-node-limit-failover") {
         assert.equal(name, "node");
         assert.equal(patch.file, "0769-node-limit-failover.patch");
