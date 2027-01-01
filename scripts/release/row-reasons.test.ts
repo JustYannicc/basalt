@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -16,13 +16,21 @@ import * as Path from "effect/Path";
 import {
   carryTargets,
   changedFiles,
+  nestedTargets,
   deployedCommit,
   perReleaseFiles,
   type ChangedFiles,
 } from "./changed-files.ts";
 import { planDigest } from "./plan-check.ts";
 import { changedRows } from "./plan-summary.ts";
-import { planReasonLines, reasonLines, rowReasons, type ReasonInput } from "./row-reasons.ts";
+import {
+  dependencyModule,
+  patchedPackage,
+  planReasonLines,
+  reasonLines,
+  rowReasons,
+  type ReasonInput,
+} from "./row-reasons.ts";
 import { calledRows, makePlan, productionRows } from "./test/plan-fixture.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -31,6 +39,16 @@ const changes = (...files: string[]): ChangedFiles => ({
   deployed,
   files: new Set(files),
   upstreamPin: false,
+  dependencyPatches: new Map(),
+  counts: { byCommit: files.length, fromCarries: 0, stamps: 0 },
+});
+/** As `changes`, with what changed carries change inside each dependency patch they rewrite. */
+const patchChanges = (
+  patches: Record<string, { files: string[]; unknown: boolean }>,
+  ...files: string[]
+): ChangedFiles => ({
+  ...changes(...Object.keys(patches), ...files),
+  dependencyPatches: new Map(Object.entries(patches)),
 });
 const provide: ReasonInput["provide"] = (effect) =>
   effect.pipe(
@@ -146,6 +164,10 @@ test("a Worker names the changed files its bundle's source map reaches, or says 
     ),
     reached.join("\n"),
   );
+  assert.equal(
+    reached[0],
+    `Changed files since the deployed commit ${deployed.slice(0, 12)}: 2 (2 by commit, 0 per-release stamps)`,
+  );
   const none = await reasons(planned, changes("README.md"));
   assert.ok(none.includes("Api: no changed file reaches this Worker"), none.join("\n"));
   assert.ok(!none.some((line) => line.includes("README.md")));
@@ -157,6 +179,166 @@ test("a Worker names the changed files its bundle's source map reaches, or says 
     ),
     lock.join("\n"),
   );
+});
+
+test("a Worker the plan built no bundle for says what its row names, or that the files are not known", async (context) => {
+  const planned = await workerPlan(context);
+  const read = (changedProps: string[]) =>
+    rowReasons({
+      plan: planned.plan,
+      rows: [
+        { fqn: "Api", type: "Cloudflare.Worker", action: "update", changedProps, bindings: [] },
+      ],
+      root,
+      changed: changes("README.md"),
+      artifacts: new Map(),
+      provide,
+    });
+  assert.ok(
+    (await read(["env"])).includes(
+      "Api: plans on the props and bindings its row names; the plan built no bundle for it",
+    ),
+  );
+  assert.ok(
+    (await read([])).includes(
+      "Api: the plan built no bundle for it, so which changed files reach it is not known",
+    ),
+  );
+});
+
+test("a carry that rewrites a dependency patch names the package files its changed lines fall in", () => {
+  // The real carry that patched the deploy library's planner and container provider.
+  const carry = readFileSync(
+    join(root, "patches/0814-alchemy-container-diff-reason.patch"),
+    "utf8",
+  );
+  const [target] = carryTargets(undefined, carry);
+  assert.match(target ?? "", /^patches\/alchemy@[^/]+\.patch$/u);
+  assert.deepEqual(nestedTargets(undefined, carry, target!), {
+    files: [
+      "lib/Cloudflare/Containers/ContainerProvider.js",
+      "lib/Plan.js",
+      "src/Cloudflare/Containers/ContainerProvider.ts",
+      "src/Plan.ts",
+    ],
+    unknown: false,
+  });
+  // Unchanged between two versions: nothing; one nested file's lines changed: that file only.
+  assert.deepEqual(nestedTargets(carry, carry, target!), { files: [], unknown: false });
+  const edited = carry.replace(
+    "+  providerReason?: string;",
+    "+  providerReason?: string | undefined;",
+  );
+  assert.notEqual(edited, carry);
+  assert.deepEqual(nestedTargets(carry, edited, target!), {
+    files: ["src/Plan.ts"],
+    unknown: false,
+  });
+  // A carry without git headers names its target, but not which files inside it change.
+  const plain = `--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n+diff --git a/lib/Plan.js b/lib/Plan.js\n`;
+  assert.deepEqual(nestedTargets(undefined, plain, target!), { files: [], unknown: true });
+  // A hunk that shows no nested header leaves its changed line's file unknown.
+  const headless = `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n context\n+ added line\n`;
+  assert.deepEqual(nestedTargets(undefined, headless, target!), { files: [], unknown: true });
+});
+
+test("a bundled dependency is named by package, store version and module, and a patch by its package", () => {
+  assert.deepEqual(
+    dependencyModule(
+      "/x/node_modules/.bun/alchemy@2.0.0-beta.80+088b6a62/node_modules/alchemy/lib/Util/data.js",
+    ),
+    { name: "alchemy", version: "2.0.0-beta.80", module: "Util/data" },
+  );
+  assert.deepEqual(
+    dependencyModule(
+      "/x/node_modules/.bun/@effect+platform@1.2.3/node_modules/@effect/platform/dist/esm/Http.js",
+    ),
+    { name: "@effect/platform", version: "1.2.3", module: "esm/Http" },
+  );
+  // Outside the package store no version is known, so a patch matches by name.
+  assert.deepEqual(dependencyModule("/x/node_modules/kysely/dist/index.js"), {
+    name: "kysely",
+    version: undefined,
+    module: "index",
+  });
+  assert.equal(dependencyModule("/x/src/worker.ts"), undefined);
+  assert.equal(dependencyModule("/x/node_modules/"), undefined);
+  assert.deepEqual(patchedPackage(".upstream/patches/alchemy@2.0.0-beta.80.patch"), {
+    file: ".upstream/patches/alchemy@2.0.0-beta.80.patch",
+    name: "alchemy",
+    version: "2.0.0-beta.80",
+  });
+  for (const scoped of [
+    "patches/@effect+platform@1.2.3.patch",
+    "patches/@effect%2Fplatform@1.2.3.patch",
+  ])
+    assert.equal(patchedPackage(scoped)?.name, "@effect/platform", scoped);
+  // A carry's numbered patch names no package.
+  assert.equal(patchedPackage("patches/0814-alchemy-container-diff-reason.patch"), undefined);
+});
+
+test("a Worker that bundles a patched dependency names the changed patch and the modules it reaches", async (context) => {
+  // The credentials Worker built from an entry that imports one deploy library module.
+  const credentials = {
+    main: fileURLToPath(new URL("./test/plan-worker-dependency.ts", import.meta.url)),
+  };
+  const settled = await makePlan(context, {
+    rows: { ...productionRows(), ...calledRows() },
+    declared: { credentials },
+    settle: ["Api", "Catalog", "ArtifactsCredentials"],
+  });
+  const planned = await makePlan(context, {
+    rows: withHash(settled.rows, "ArtifactsCredentials", { bundle: "f".repeat(64) }),
+    declared: { credentials },
+  });
+  assert.equal(planned.plan.resources.ArtifactsCredentials?.action, "update");
+  const { version } = JSON.parse(
+    readFileSync(join(realpathSync(join(root, "node_modules/alchemy")), "package.json"), "utf8"),
+  ) as { version: string };
+  // A carry that patches the library rewrites this file of the prepared tree.
+  const patch = `.upstream/patches/alchemy@${version}.patch`;
+  const read = async (change: { files: string[]; unknown: boolean }) => {
+    const lines = await reasons(planned, patchChanges({ [patch]: change }, "README.md"));
+    return lines.find(
+      (line) => line.startsWith("ArtifactsCredentials: ") && !line.includes("provider's own diff"),
+    );
+  };
+  // The carry changes a module this Worker uploads: named, with that module only.
+  assert.equal(
+    await read({ files: ["lib/Util/data.js", "lib/Plan.js", "src/Util/data.ts"], unknown: false }),
+    `ArtifactsCredentials: a changed dependency patch reaches this Worker: ${patch} (alchemy: Util/data)`,
+  );
+  // It changes only modules this Worker does not upload, as a planner carry for a Worker that
+  // bundles other parts of the library: the patch does not reach it.
+  assert.equal(
+    await read({ files: ["lib/Plan.js", "src/Plan.ts"], unknown: false }),
+    "ArtifactsCredentials: no changed file reaches this Worker",
+  );
+  // Which files it changes is not known: it may reach the Worker, and the line says only that.
+  assert.equal(
+    await read({ files: [], unknown: true }),
+    `ArtifactsCredentials: a changed dependency patch may reach this Worker: ${patch} (which alchemy modules it changes is not known)`,
+  );
+  const all = await reasons(
+    planned,
+    patchChanges({ [patch]: { files: ["lib/Util/data.js"], unknown: false } }),
+  );
+  // Names only: no store path, version hash or absolute path reaches the line.
+  assert.ok(!all.some((line) => /node_modules|\.bun|\+[0-9a-f]{8,}|^\//u.test(line)));
+  // A patch of a package the Worker does not bundle, or of another version, does not reach it.
+  for (const other of [
+    ".upstream/patches/kysely@0.28.0.patch",
+    ".upstream/patches/alchemy@0.0.0.patch",
+  ]) {
+    const unrelated = await reasons(
+      planned,
+      patchChanges({ [other]: { files: ["lib/Util/data.js"], unknown: false } }),
+    );
+    assert.ok(
+      unrelated.includes("ArtifactsCredentials: no changed file reaches this Worker"),
+      unrelated.join("\n"),
+    );
+  }
 });
 
 test("a Worker the provider alone changes names the bundle hash that differs, both shortened", async (context) => {
@@ -348,6 +530,40 @@ test("the changed files are git's, with each changed carry's files and the per-r
   );
   assert.equal(result?.deployed, from);
   assert.equal(result?.upstreamPin, false);
+  // A carry that rewrites no dependency patch records none.
+  assert.equal(result?.dependencyPatches.size, 0);
+  // The count line breaks the total down by where each file came from.
+  assert.deepEqual(result?.counts, {
+    byCommit: 2,
+    fromCarries: 2,
+    stamps: perReleaseFiles.length,
+  });
+});
+
+test("the changed files record which package files a changed carry rewrites in a dependency patch", (context) => {
+  const repo = mkdtempSync(join(tmpdir(), "row-reasons-dependency-git-"));
+  context.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      encoding: "utf8",
+    }).trim();
+  const dependency = "patches/pkg@1.0.0.patch";
+  // A carry patching the dependency patch: its added section patches lib/changed.js.
+  const carry = (file: string) =>
+    `diff --git a/${dependency} b/${dependency}\n--- a/${dependency}\n+++ b/${dependency}\n@@ -1 +1,4 @@\n context\n+diff --git a/${file} b/${file}\n+--- a/${file}\n++++ b/${file}\n`;
+  git("init", "-q");
+  mkdirSync(join(repo, "patches"));
+  writeFileSync(join(repo, "patches/0001-carry.patch"), carry("lib/kept.js"));
+  git("add", ".");
+  git("commit", "-qm", "one");
+  const from = git("rev-parse", "HEAD");
+  writeFileSync(join(repo, "patches/0001-carry.patch"), carry("lib/changed.js"));
+  git("commit", "-qam", "two");
+  const result = changedFiles(repo, from, git("rev-parse", "HEAD"));
+  assert.deepEqual(
+    [...(result?.dependencyPatches ?? [])],
+    [[`.upstream/${dependency}`, { files: ["lib/changed.js", "lib/kept.js"], unknown: false }]],
+  );
 });
 
 test("a changed carry names only the files whose section really differs", () => {
@@ -451,7 +667,10 @@ test("the entry's reasons read a real plan's State and session and change neithe
     root,
     candidate: head,
   });
-  assert.equal(lines[0], `Changed files since the deployed commit ${head.slice(0, 12)}: 0`);
+  assert.equal(
+    lines[0],
+    `Changed files since the deployed commit ${head.slice(0, 12)}: 0 (0 by commit, 0 per-release stamps)`,
+  );
   // The bundle came from the session's artifact store, so its source map was read.
   assert.ok(lines.includes("Api: no changed file reaches this Worker"), lines.join("\n"));
   assert.equal(planDigest(planned.plan), digest);
