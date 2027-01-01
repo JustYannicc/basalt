@@ -31,6 +31,7 @@ const changes = (...files: string[]): ChangedFiles => ({
   deployed,
   files: new Set(files),
   upstreamPin: false,
+  counts: { byCommit: files.length, fromCarries: 0, stamps: 0 },
 });
 const provide: ReasonInput["provide"] = (effect) =>
   effect.pipe(
@@ -146,6 +147,10 @@ test("a Worker names the changed files its bundle's source map reaches, or says 
     ),
     reached.join("\n"),
   );
+  assert.equal(
+    reached[0],
+    `Changed files since the deployed commit ${deployed.slice(0, 12)}: 2 (2 by commit, 0 per-release stamps)`,
+  );
   const none = await reasons(planned, changes("README.md"));
   assert.ok(none.includes("Api: no changed file reaches this Worker"), none.join("\n"));
   assert.ok(!none.some((line) => line.includes("README.md")));
@@ -156,6 +161,31 @@ test("a Worker names the changed files its bundle's source map reaches, or says 
       "Api: no changed source file reaches this Worker; dependencies or build configuration changed: bun.lock",
     ),
     lock.join("\n"),
+  );
+});
+
+test("a Worker the plan built no bundle for says what its row names, or that the files are not known", async (context) => {
+  const planned = await workerPlan(context);
+  const read = (changedProps: string[]) =>
+    rowReasons({
+      plan: planned.plan,
+      rows: [
+        { fqn: "Api", type: "Cloudflare.Worker", action: "update", changedProps, bindings: [] },
+      ],
+      root,
+      changed: changes("README.md"),
+      artifacts: new Map(),
+      provide,
+    });
+  assert.ok(
+    (await read(["env"])).includes(
+      "Api: plans on the props and bindings its row names; the plan built no bundle for it",
+    ),
+  );
+  assert.ok(
+    (await read([])).includes(
+      "Api: the plan built no bundle for it, so which changed files reach it is not known",
+    ),
   );
 });
 
@@ -348,6 +378,12 @@ test("the changed files are git's, with each changed carry's files and the per-r
   );
   assert.equal(result?.deployed, from);
   assert.equal(result?.upstreamPin, false);
+  // The count line breaks the total down by where each file came from.
+  assert.deepEqual(result?.counts, {
+    byCommit: 2,
+    fromCarries: 2,
+    stamps: perReleaseFiles.length,
+  });
 });
 
 test("a changed carry names only the files whose section really differs", () => {
@@ -451,7 +487,10 @@ test("the entry's reasons read a real plan's State and session and change neithe
     root,
     candidate: head,
   });
-  assert.equal(lines[0], `Changed files since the deployed commit ${head.slice(0, 12)}: 0`);
+  assert.equal(
+    lines[0],
+    `Changed files since the deployed commit ${head.slice(0, 12)}: 0 (0 by commit, 0 per-release stamps)`,
+  );
   // The bundle came from the session's artifact store, so its source map was read.
   assert.ok(lines.includes("Api: no changed file reaches this Worker"), lines.join("\n"));
   assert.equal(planDigest(planned.plan), digest);

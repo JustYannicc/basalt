@@ -12,6 +12,12 @@ export interface ChangedFiles {
   readonly files: ReadonlySet<string>;
   /** The upstream pin moved, so prepared files no patch names can differ too. */
   readonly upstreamPin: boolean;
+  /** Where `files` came from: the commits' own diff, changed carries' targets, the stamps. */
+  readonly counts: {
+    readonly byCommit: number;
+    readonly fromCarries: number;
+    readonly stamps: number;
+  };
 }
 
 const SHA = /^[a-f0-9]{40}$/u;
@@ -165,8 +171,18 @@ export function changedFiles(
     // Out of time: a partial set would name too few files, so none is named.
     return undefined;
   }
+  const fromCarries = files.size - names.length;
   if (from !== to) for (const file of perReleaseFiles) files.add(file);
-  return { deployed: from, files, upstreamPin: names.includes("upstream.json") };
+  return {
+    deployed: from,
+    files,
+    upstreamPin: names.includes("upstream.json"),
+    counts: {
+      byCommit: names.length,
+      fromCarries,
+      stamps: files.size - names.length - fromCarries,
+    },
+  };
 }
 
 function carries(
