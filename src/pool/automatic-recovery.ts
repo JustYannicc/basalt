@@ -27,10 +27,15 @@ const Attempt = Schema.Struct({
   operationId: uuid,
   instanceId: hex,
   at: timestamp,
-  status: Schema.Literals(["started", "ready", "failed"]),
+  // `expired`: its receipt aged past the restart path's bound. `expired-without-receipt`: its
+  // receipt was never written. A Worker from before these reads either as invalid state and
+  // refuses automatic restarts until a Worker that knows them is released again, which reads the
+  // attempt as closed; meanwhile a reviewed restart still runs, as it never reads this budget.
+  status: Schema.Literals(["started", "ready", "failed", "expired", "expired-without-receipt"]),
 });
 const Budget = Schema.Struct({ lastAt: timestamp, attempts: Schema.Array(Attempt) });
 export type AutomaticBudget = typeof Budget.Type;
+export type AttemptOutcome = Exclude<AutomaticBudget["attempts"][number]["status"], "started">;
 
 export function automaticEvidence(samples: readonly AutomaticSample[], now: number) {
   if (samples.length !== 3) return "insufficient-failures";
@@ -77,6 +82,10 @@ export function consumeAutomaticAttempt(
     throw new Error("automatic-recovery-already-consumed");
   if (state.attempts.some((a) => a.status === "started"))
     throw new Error("automatic-recovery-uncertain");
+  // Both limits count every attempt in the day whatever it ended as, an expired one too. A
+  // receipt expires minutes after its start, well inside the half hour, so restarts that resets
+  // keep cutting off follow each other at least half an hour apart on one instance, and the
+  // third in a rolling day ends the run until the oldest leaves the day.
   const recent = state.attempts.filter((a) => now - a.at < day);
   if (recent.some((a) => a.instanceId === target.instanceId && now - a.at < 30 * minute))
     throw new Error("automatic-recovery-cooldown");
@@ -87,13 +96,16 @@ export function consumeAutomaticAttempt(
 export function finishAutomaticAttempt(
   retained: unknown,
   operationId: string,
-  status: "ready" | "failed",
+  status: AttemptOutcome,
 ): AutomaticBudget {
   const state = decodeAutomaticBudget(retained);
   if (!state.attempts.some((a) => a.operationId === operationId))
     throw new Error("automatic-recovery-unknown-operation");
+  // Only a started attempt closes, so an outcome that arrives after its expiry can't reopen it.
   return {
     ...state,
-    attempts: state.attempts.map((a) => (a.operationId === operationId ? { ...a, status } : a)),
+    attempts: state.attempts.map((a) =>
+      a.operationId === operationId && a.status === "started" ? { ...a, status } : a,
+    ),
   };
 }
