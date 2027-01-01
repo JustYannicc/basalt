@@ -19,7 +19,41 @@ interface FigureBounds {
   heatmapFrom: string;
   heatmapTo: string;
   models: boolean;
+  /** Also each UTC hour's Home requests, which the capture check compares with its stored counts. */
+  captureHours?: boolean;
 }
+
+/** The keys `rollupAggregates` groups or filters on, besides the ones the daily part derives. */
+const dayKeys = [
+  "failed",
+  "limited",
+  "account",
+  "source",
+  "attribution",
+  "token_quality",
+  "cost_basis",
+  "currency",
+  "price_class",
+  "token_count_estimate",
+  "public_price_version",
+  "public_price_as_of",
+  "public_price_basis",
+  "public_price_refresh_failed",
+];
+/**
+ * The values `rollupAggregates` reads, each with the aggregate that merges an hour's into its day.
+ * Every sum is of exact numerics, so a day's sum of its hours' sums is the sum of the hours.
+ */
+const dayValues = [
+  ["requests", "sum"],
+  ["last_at", "max"],
+  ...["input", "output", "cache_read", "cache_write", "reasoning", "total"].flatMap((name) => [
+    [`${name}_tokens_sum`, "sum"],
+    [`${name}_tokens_known`, "sum"],
+  ]),
+  ["cost_sum", "sum"],
+  ["api_cost", "sum"],
+] as const;
 
 /**
  * A rolled summary's coverage, daily figures and hourly figures as one statement over one read of
@@ -37,7 +71,7 @@ export function rollupFiguresQuery(selection: Selection, bounds: FigureBounds) {
   const key = `CASE WHEN GROUPING(mv)=1 THEN jsonb_build_object('currency',NULL,'provider',pv)
     ELSE jsonb_build_object('currency',NULL,'provider',pv,'model',mv) END::text COLLATE "C"`;
   return {
-    text: `${selection.text}, ${rollupPricedSql()},
+    text: `${selection.text}, ${rollupPricedSql(undefined, undefined, true)},
       coverage AS (
         SELECT source,min(first_at) AS first_at,max(last_at) AS last_at,
           ${utcSql("max(ingested_at)")} AS ingested_at,
@@ -52,18 +86,27 @@ export function rollupFiguresQuery(selection: Selection, bounds: FigureBounds) {
           ${count("NOT counts_only AND cost_basis<>'unpriced' AND NOT has_version")} AS missing_version
         FROM selected GROUP BY source ORDER BY source LIMIT 501
       ), daily_keyed AS (
-        SELECT *,CASE WHEN counts_only THEN NULL ELSE provider END AS pv,
-          CASE WHEN counts_only THEN NULL ELSE model END AS mv,
+        SELECT CASE WHEN counts_only THEN NULL ELSE provider END AS pv,
+          CASE WHEN counts_only THEN NULL ELSE model END AS mv,counts_only,
           first_at >= $9::text AS eligible,
           CASE WHEN first_at >= $9::text THEN 'current'
             WHEN first_at >= $10::text THEN 'previous' ELSE 'training' END AS range_kind,
           date_trunc('day',hour AT TIME ZONE 'Europe/Zurich') AT TIME ZONE 'Europe/Zurich' AS bucket_at,
-          (date_trunc('day',hour AT TIME ZONE 'Europe/Zurich') + interval '1 day') AT TIME ZONE 'Europe/Zurich' AS bucket_end
+          (date_trunc('day',hour AT TIME ZONE 'Europe/Zurich') + interval '1 day') AT TIME ZONE 'Europe/Zurich' AS bucket_end,
+          ${dayKeys.join(",")},${dayValues.map(([name]) => name).join(",")}
         FROM priced
+      ), day_groups AS (
+        -- Each hour's priced groups summed into their day by every key a daily figure groups or
+        -- filters on, so the figures below sum far fewer rows. Its price version and price class
+        -- decide whether a group has a cost, so a priced and an unpriced group never share a sum.
+        SELECT pv,mv,counts_only,eligible,range_kind,bucket_at,bucket_end,${dayKeys.join(",")},
+          ${dayValues.map(([name, merge]) => `${merge}(${name}) AS ${name}`).join(",")}
+        FROM daily_keyed
+        GROUP BY pv,mv,counts_only,eligible,range_kind,bucket_at,bucket_end,${dayKeys.join(",")}
       ), daily AS (
         SELECT ${kind} AS scope,${key} AS group_key,bucket_at,bucket_end,
           ${rollupAggregates().join(",\n")}
-        FROM daily_keyed GROUP BY GROUPING SETS (
+        FROM day_groups GROUP BY GROUPING SETS (
           (counts_only,pv,bucket_at,bucket_end),
           (counts_only,pv,range_kind,bucket_at,bucket_end),
           (counts_only,pv,mv,eligible)${modelDaily}
@@ -116,7 +159,14 @@ export function rollupFiguresQuery(selection: Selection, bounds: FigureBounds) {
           SELECT *,${utcSql("hour_at")} AS at FROM hour_ranked
           WHERE row_number <= CASE kind WHEN 'heatmap' THEN ${maxHeatmapCells + 1}
             ELSE ${maxSummaryNativeHours + 1} END
-        ) h
+        ) h${
+          bounds.captureHours
+            ? `
+      UNION ALL SELECT 'capture',row_number() OVER (ORDER BY s.hour),
+        json_build_object('hour',${utcSql("s.hour")},'n',sum(s.requests)::text)::text
+        FROM selected s WHERE s.source=$5 GROUP BY s.hour`
+            : ""
+        }
       ORDER BY part,ord`,
     values: [
       ...selection.values,
@@ -135,11 +185,16 @@ export async function rollupFigures(
   bounds: FigureBounds,
 ) {
   const query = rollupFiguresQuery(selection, bounds);
-  const parts = { coverage: [] as Row[], daily: [] as Row[], hourly: [] as Row[] };
+  const parts = {
+    coverage: [] as Row[],
+    daily: [] as Row[],
+    hourly: [] as Row[],
+    capture: [] as { hour: string; n: string }[],
+  };
   for (const row of (await db.query(query.text, query.values)).rows) {
     const name = String(row.part);
     if (!Object.hasOwn(parts, name)) throw new Error("Unknown summary figure part");
-    parts[name as keyof typeof parts].push(JSON.parse(String(row.row)) as Row);
+    (parts[name as keyof typeof parts] as Row[]).push(JSON.parse(String(row.row)) as Row);
   }
   return parts;
 }

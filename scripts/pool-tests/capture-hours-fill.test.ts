@@ -8,6 +8,8 @@ import {
 import { historyCaptureHoursVersion } from "../../src/pool/model-history/capture-hours-schema.ts";
 import type { HistoryDatabase } from "../../src/pool/model-history/schema.ts";
 import { poolUsageSummary } from "../../src/pool/model-history/summary.ts";
+import { digest } from "../../src/pool/backend-users.ts";
+import { timestamp } from "../../src/pool/model-history/record.ts";
 import { captureFixture, fillByTicks, hourMs } from "./capture-hours-fixture.ts";
 import { pool, seriesFixture } from "./series-fixture.ts";
 import { summaryPrices } from "./usage-summary-fixture.ts";
@@ -186,5 +188,92 @@ test("a row check past its own limit reads its hours unproven and the summary pa
     );
     const missedHour = Math.floor((now - 10 * dayMs + 1_800_000) / hourMs) * hourMs;
     assert.ok(!complete.has(missedHour), "the counted hour with a missed row stays incomplete");
+  });
+});
+
+/** The row check's ranges in a summary's statements, as [from, to) epoch milliseconds. */
+function checkedRanges(ran: readonly { text: string; values?: unknown[] }[]) {
+  const read = ran.filter((entry) => rowCheck(entry.text));
+  assert.equal(read.length, 1, "one row check");
+  return rowCheckRanges(read[0]!.values!).map(
+    (range) => [Date.parse(range.f), Date.parse(range.t)] as const,
+  );
+}
+
+/** The database's settle horizon: the hour before which a count can be settled. */
+async function horizonMs(f: Fixture) {
+  return Number(
+    (
+      await f.db.query(
+        "SELECT extract(epoch FROM date_trunc('hour',now() - interval '2 hours','UTC'))*1000 AS ms",
+      )
+    ).rows[0]!.ms,
+  );
+}
+
+test("a window that ended a week ago still proves the hours after its end by their counts", async () => {
+  await seriesFixture(async (f) => {
+    const now = Date.now();
+    const c = await fillData(f, now);
+    await fillByTicks(f.db, 30 * 24);
+    const horizon = await horizonMs(f);
+    const to = Math.floor((now - 7 * dayMs) / hourMs) * hourMs + 1_234;
+    const ran: { text: string; values?: unknown[] }[] = [];
+    const result = await poolUsageSummary(
+      {
+        query: (text, values) => {
+          ran.push({ text, values });
+          return f.db.query(text, values);
+        },
+      },
+      {
+        pool,
+        from: new Date(to - 14 * dayMs).toISOString(),
+        to: new Date(to).toISOString(),
+        authority: c.authority,
+      },
+      async () => ({ prices: summaryPrices, issues: [] }),
+      now,
+    );
+    // The capture check runs past the window's end, to the capture's position; the summary's
+    // figures stop at that end, so every counted hour after it must still be proven by its count.
+    const afterEnd = checkedRanges(ran).filter(
+      ([from, until]) => from >= to - (to % hourMs) + hourMs && until <= horizon,
+    );
+    assert.deepEqual(afterEnd, [], "no counted hour after the window's end is read row by row");
+    assert.ok(result.homeCapture.completeHours.length > 0);
+  });
+});
+
+test("the counts the summary compares are Home's requests in each hour: two in one, another source beside", async () => {
+  await seriesFixture(async (f) => {
+    const now = Date.now();
+    const c = await fillData(f, now);
+    const hour = Math.floor((now - 3 * dayMs) / hourMs) * hourMs;
+    // Two Home requests in one hour, one group of two on the rollup.
+    await c.native(new Date(hour + 10 * 60_000).toISOString());
+    await c.native(new Date(hour + 20 * 60_000).toISOString());
+    // A Home request and an imported one in another hour: only the Home one is Home's.
+    await c.native(new Date(hour + 3 * hourMs + 10 * 60_000).toISOString());
+    await f.insert({
+      source: await digest("fixture-import"),
+      attribution: "import-owner",
+      account: `i:${"e".repeat(62)}`,
+      timestamp: timestamp(new Date(hour + 3 * hourMs + 20 * 60_000).toISOString()),
+      provider: "fixture-lab",
+      model: "fixture-model-0",
+    });
+    await fillByTicks(f.db, 30 * 24);
+    const horizon = await horizonMs(f);
+    const { ran } = await summarize(f, c, now)();
+    const missedHour = Math.floor((now - 10 * dayMs + 1_800_000) / hourMs) * hourMs;
+    const inCounted = checkedRanges(ran).filter(
+      ([from, until]) => from >= horizon - 30 * dayMs && until <= horizon,
+    );
+    assert.deepEqual(
+      inCounted,
+      [[missedHour, missedHour + hourMs]],
+      "inside the counts, only the hour whose count found a missed row",
+    );
   });
 });

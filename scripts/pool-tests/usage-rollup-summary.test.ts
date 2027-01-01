@@ -112,7 +112,7 @@ async function summary(
 }
 
 /** Recomputes the fixture's days into one rollup and marks the pool ready on it. */
-async function backfill(db: HistoryDatabase, target: UsageRollupTarget) {
+async function backfill(db: HistoryDatabase, target: UsageRollupTarget, captureHours = false) {
   const poolId = (await digest(pool)).slice(0, 16);
   const rollup = usageRollupTargets[target];
   for (let day = 0; day < 10; day++)
@@ -125,7 +125,7 @@ async function backfill(db: HistoryDatabase, target: UsageRollupTarget) {
     poolId,
     "2026-01-10T00:00:00Z",
   ]);
-  if (target === "v16") await withoutCaptureHours(db);
+  if (target === "v16" && !captureHours) await withoutCaptureHours(db);
 }
 
 /** Both summaries, counting the statements the second one ran. */
@@ -223,6 +223,104 @@ for (const target of ["v15", "v16"] as const)
       );
     });
   });
+
+/** Rows a plan read from `table`: what each scan returned and what its filter dropped, every loop. */
+function tableRows(node: Record<string, unknown>, table: string): number {
+  const own =
+    node["Relation Name"] === table
+      ? (Number(node["Actual Rows"]) + Number(node["Rows Removed by Filter"] ?? 0)) *
+        Number(node["Actual Loops"])
+      : 0;
+  return ((node.Plans as Record<string, unknown>[] | undefined) ?? []).reduce(
+    (sum, child) => sum + tableRows(child, table),
+    own,
+  );
+}
+
+test("one summary on the v16 rollup, capture check included, reads its window's groups at most twice", async () => {
+  await seriesFixture(async (f) => {
+    const fixture = await history(f);
+    await backfill(f.db, "v16", true);
+    const hourly = usageRollupTargets.v16.hourly;
+    const statements: { text: string; values?: unknown[] }[] = [];
+    const read = await summary(
+      {
+        query: (text, values) => {
+          statements.push({ text, values });
+          return f.db.query(text, values);
+        },
+      },
+      fixture.authority,
+      "provider",
+    );
+    assert.ok(statements.some(({ text }) => text.includes("basalt_model_capture_hours")));
+    assert.ok(read.homeCapture.status !== "unavailable", "the counted capture check ran");
+    let scanned = 0;
+    for (const { text, values } of statements.filter(({ text }) =>
+      /^\s*(WITH|SELECT)/.test(text),
+    )) {
+      const plan = (await f.db.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${text}`, values)).rows[0]!;
+      scanned += tableRows(
+        (plan["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan,
+        hourly,
+      );
+    }
+    const poolId = (await digest(pool)).slice(0, 16);
+    const groups = Number(
+      (await f.db.query(`SELECT count(*)::int AS n FROM ${hourly} WHERE pool=$1`, [poolId]))
+        .rows[0]!.n,
+    );
+    // The targets read the window once for its bound and its pairs, the figures once for every
+    // figure and the capture check's hour counts; nothing else reads a group.
+    assert.ok(
+      scanned <= 2 * groups,
+      `the summary read ${scanned} rollup rows across its statements, for ${groups} groups`,
+    );
+  });
+});
+
+test("a pool with no capture position, read a moment after its end, still reads its groups at most twice", async () => {
+  await seriesFixture(async (f) => {
+    const fixture = await history(f);
+    await backfill(f.db, "v16", true);
+    // No capture position: the capture check runs to the server's clock, just past the ask's end.
+    await f.db.query("DELETE FROM basalt_model_history_cursor");
+    const hourly = usageRollupTargets.v16.hourly;
+    const statements: { text: string; values?: unknown[] }[] = [];
+    const to = "2026-01-09T13:37:12.000000123Z";
+    await poolUsageSummary(
+      {
+        query: (text, values) => {
+          statements.push({ text, values });
+          return f.db.query(text, values);
+        },
+      },
+      { pool, from: "2026-01-02T23:00:00Z", to, by: "provider", authority: fixture.authority },
+      async () => ({ prices, issues: [] }),
+      Date.parse(to) + 2_000,
+    );
+    assert.ok(statements.some(({ text }) => text.includes("basalt_model_capture_hours")));
+    let scanned = 0;
+    for (const { text, values } of statements.filter(({ text }) =>
+      /^\s*(WITH|SELECT)/.test(text),
+    )) {
+      const plan = (await f.db.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${text}`, values)).rows[0]!;
+      scanned += tableRows(
+        (plan["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan,
+        hourly,
+      );
+    }
+    const poolId = (await digest(pool)).slice(0, 16);
+    const groups = Number(
+      (await f.db.query(`SELECT count(*)::int AS n FROM ${hourly} WHERE pool=$1`, [poolId]))
+        .rows[0]!.n,
+    );
+    assert.ok(
+      scanned <= 2 * groups,
+      `the summary read ${scanned} rollup rows across its statements, for ${groups} groups`,
+    );
+  });
+});
 
 test("a pool ready on v15 keeps reading v15 until its v16 backfill is complete, then reads v16", async () => {
   await seriesFixture(async (f) => {
@@ -423,9 +521,9 @@ test("a v16 summary plans each selection's cut hours as one partitioned read and
     );
     assert.equal(figures!.people, 1, "the figures read the people rollup once");
     // The targets statement builds the raw selection, each rollup's selection and the raw window
-    // count, one partitioned read each, and reads the v16 window's groups twice: once to count
-    // them, once to select them.
+    // count, one partitioned read each, and reads the v16 window's groups once: that bounded read
+    // is both their count and their pairs.
     assert.equal(targets!.partitions, 4 * partitions);
-    assert.equal(targets!.people, 2);
+    assert.equal(targets!.people, 1);
   });
 });
