@@ -78,8 +78,8 @@ export interface CrashInput {
 }
 
 /**
- * The production restart proof (R3): hard-kill one ready cell that is not the primary while a
- * request loop runs. The controller refuses while another pool's call, or one whose pool it can't
+ * The production restart proof (R3): hard-kill one ready cell that is not the primary, below or at
+ * its target, while a request loop runs. The controller refuses while another pool's call, or one whose pool it can't
  * name, is in flight on the cell, and the cell refuses in-process when its Home is the elected
  * master. The fleet inspect doesn't say whose calls a cell holds, so the lane tries the ready cells
  * in order and the controller's refusal is what keeps other pools' calls whole. That refusal spends
@@ -108,12 +108,16 @@ export const crashReadyCell = (input: CrashInput) =>
           row.identity &&
           row.target.instanceId !== primary.instanceId,
       );
-    const ready = cells(fleet.resources).filter((row) => row.active < targetActive);
+    // At peak every cell runs at its target, and the controller proves a sibling's capacity itself,
+    // so a cell at its target may be killed too; one below it goes first, holding fewer calls.
+    const below = cells(fleet.resources).filter((row) => row.active < targetActive);
+    const atTarget = cells(fleet.resources).filter((row) => row.active === targetActive);
+    const ready = [...below, ...atTarget];
     if (!fleet.permission?.enabled || !ready.length)
       return yield* Effect.fail(
         refuse(
           "no-ready-cell",
-          `fleet enabled=${fleet.permission?.enabled ?? "absent"}, ready non-primary cells below targetActive=${ready.length}; the crash proof needs one.`,
+          `fleet enabled=${fleet.permission?.enabled ?? "absent"}, targetActive=${fleet.permission ? targetActive : "absent"}, ready non-primary cells below it=${below.length}, at it=${atTarget.length}; the crash proof needs one.`,
           "Run configure-and-accept first, or send traffic so a cell starts, then rerun.",
         ),
       );
