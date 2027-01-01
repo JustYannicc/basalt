@@ -19,6 +19,17 @@ class PeerRefused(RuntimeError):
     pass
 
 
+def forwarding(connection: socket.socket) -> socket.socket:
+    """Sends each write on a socket the relays forward through at once."""
+    # A forwarded write is often one piece of a larger message: a RESP command split across TLS
+    # records, one event of a stream, a credit frame after a data frame. With Nagle's algorithm a
+    # piece waits until the far end acknowledges the piece before it, and a far end that delays its
+    # acknowledgement holds it about 40 ms. A unix socket has no such wait and refuses the option.
+    if connection.family != socket.AF_UNIX:
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return connection
+
+
 class PeerWire:
     def __init__(self, connection: socket.socket):
         self.connection = connection
@@ -27,7 +38,7 @@ class PeerWire:
 
     @classmethod
     def connect(cls, ordinal: int) -> "PeerWire":
-        connection = socket.create_connection((PEER_HOST, 80), timeout=10)
+        connection = forwarding(socket.create_connection((PEER_HOST, 80), timeout=10))
         wire = cls(connection)
         try:
             nonce = base64.b64encode(os.urandom(16)).decode("ascii")

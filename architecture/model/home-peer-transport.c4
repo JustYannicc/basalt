@@ -2,7 +2,7 @@ model {
   basalt.poolRuntime -[sync]-> basalt.modelGateway "private Home peer byte transport"
   extend basalt.modelGateway {
     metadata {
-      constraint "Private Home peer transport carries opaque end-to-end authenticated bytes. Each direction has at most 64 KiB of outstanding credit and 16 KiB WebSocket messages. Credit returns only after the destination TCP write completes; protocol violations and unknown disconnects close the peer without replay. Independent half closes preserve a reply after the sender finishes. This transport alone does not establish runtime ownership, admission or a safe legacy transition."
+      constraint "Private Home peer transport carries opaque end-to-end authenticated bytes. Each direction has at most 64 KiB of outstanding credit and 16 KiB WebSocket messages. Credit returns only after the destination TCP write completes; protocol violations and unknown disconnects close the peer without replay. Independent half closes preserve a reply after the sender finishes. This transport alone does not establish runtime ownership, admission or a safe legacy transition. Every TCP socket the pool's relays forward through, toward a Home, another cell or a route, sends each write at once instead of holding it for the previous one's acknowledgement; unix socket pairs keep their defaults."
     }
   }
   extend basalt.poolRuntime {
